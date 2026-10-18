@@ -56,12 +56,11 @@ async fn load_custom_openai_transcript_config<R: Runtime>(
     app: &AppHandle<R>,
 ) -> Result<super::openai_compat_provider::TranscriptCustomOpenAIConfig, String> {
     let state = app.state::<crate::state::AppState>();
-    crate::database::repositories::setting::SettingsRepository::get_transcript_custom_openai_config(
-        state.db_manager.pool(),
-    )
-    .await
-    .map_err(|e| format!("Failed to load remote transcription config: {}", e))?
-    .ok_or_else(|| {
+    let pool = state.db_manager.pool();
+    let config = crate::database::repositories::setting::SettingsRepository::get_transcript_custom_openai_config(pool)
+        .await
+        .map_err(|e| format!("Failed to load remote transcription config: {}", e))?;
+    config.ok_or_else(|| {
         "Remote transcription server is not configured. Open Settings → Transcription → Custom Server.".to_string()
     })
 }

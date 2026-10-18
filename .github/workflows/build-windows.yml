@@ -505,6 +505,8 @@ jobs:
         shell: pwsh
         env:
           PORTABLE_BUILD_PROFILE: ${{ steps.build-profile.outputs.profile }}
+          # Forks don't have Meetily's updater signing key; without it tauri build fails
+          HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
         run: |
           $cmakeHook = (Join-Path $env:GITHUB_WORKSPACE ".github/force-portable-ggml.cmake").Replace('\', '/')
           "CMAKE_PROJECT_INCLUDE=$cmakeHook" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -512,14 +514,19 @@ jobs:
 
           $buildDirectory = "target/x86_64-pc-windows-msvc/$env:PORTABLE_BUILD_PROFILE"
           $configPath = (Join-Path $env:RUNNER_TEMP "tauri.windows-portable.conf.json").Replace('\', '/')
-          @{
+          $portableConfig = @{
             build = @{
               beforeBundleCommand = @{
                 script = "node .github/verify-portable-ggml.cjs $buildDirectory"
                 cwd = $env:GITHUB_WORKSPACE
               }
             }
-          } | ConvertTo-Json -Depth 4 | Set-Content -Path $configPath -Encoding utf8
+          }
+          if ($env:HAS_UPDATER_KEY -ne 'true') {
+            Write-Host "No TAURI_SIGNING_PRIVATE_KEY secret - building without updater artifacts"
+            $portableConfig.bundle = @{ createUpdaterArtifacts = $false }
+          }
+          $portableConfig | ConvertTo-Json -Depth 4 | Set-Content -Path $configPath -Encoding utf8
           "args=--config `"$configPath`"" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Rust cache
