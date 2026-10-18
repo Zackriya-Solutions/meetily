@@ -221,6 +221,49 @@ pub async fn complete_onboarding<R: Runtime>(
     Ok(())
 }
 
+/// Complete onboarding for a standalone (closed) network.
+///
+/// The frontend saves the remote summary + transcription configs first; this command
+/// only marks onboarding as complete WITHOUT downloading or selecting local models.
+#[tauri::command]
+pub async fn complete_onboarding_standalone<R: Runtime>(
+    app: AppHandle<R>,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    info!("Completing onboarding for standalone network (remote models, no downloads)");
+    let pool = state.db_manager.pool();
+
+    // Safety check: both remote configs must already be saved
+    let transcript = SettingsRepository::get_transcript_custom_openai_config(pool)
+        .await
+        .map_err(|e| format!("Failed to read transcription config: {}", e))?;
+    if transcript.is_none() {
+        return Err("Remote transcription server is not configured".to_string());
+    }
+    let summary = SettingsRepository::get_custom_openai_config(pool)
+        .await
+        .map_err(|e| format!("Failed to read summary config: {}", e))?;
+    if summary.is_none() {
+        return Err("Remote summary server is not configured".to_string());
+    }
+
+    let mut status = load_onboarding_status(&app)
+        .await
+        .map_err(|e| format!("Failed to load onboarding status: {}", e))?;
+    status.completed = true;
+    status.current_step = 4;
+    status.model_status.parakeet = "remote".to_string();
+    status.model_status.summary = "remote".to_string();
+    status.model_status.selected_summary_model = None;
+
+    save_onboarding_status(&app, &status)
+        .await
+        .map_err(|e| format!("Failed to save completed onboarding status: {}", e))?;
+
+    info!("Standalone onboarding completed");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

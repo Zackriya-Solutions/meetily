@@ -1,5 +1,6 @@
 use crate::database::models::{Setting, TranscriptSetting};
 use crate::summary::CustomOpenAIConfig;
+use crate::audio::transcription::TranscriptCustomOpenAIConfig;
 use sqlx::SqlitePool;
 
 #[derive(serde::Deserialize, Debug)]
@@ -180,6 +181,7 @@ impl SettingsRepository {
         let api_key_column = match provider {
             "localWhisper" => "whisperApiKey",
             "parakeet" => return Ok(()), // Parakeet doesn't need an API key, return early
+            "custom-openai" => return Ok(()), // Key lives in customOpenAIConfig JSON
             "deepgram" => "deepgramApiKey",
             "elevenLabs" => "elevenLabsApiKey",
             "groq" => "groqApiKey",
@@ -212,6 +214,11 @@ impl SettingsRepository {
         let api_key_column = match provider {
             "localWhisper" => "whisperApiKey",
             "parakeet" => return Ok(None), // Parakeet doesn't need an API key
+            "custom-openai" => {
+                return Ok(Self::get_transcript_custom_openai_config(pool)
+                    .await?
+                    .and_then(|c| c.api_key));
+            }
             "deepgram" => "deepgramApiKey",
             "elevenLabs" => "elevenLabsApiKey",
             "groq" => "groqApiKey",
@@ -335,6 +342,53 @@ impl SettingsRepository {
             INSERT INTO settings (id, provider, model, whisperModel, customOpenAIConfig)
             VALUES ('1', 'custom-openai', $1, 'large-v3', $2)
             ON CONFLICT(id) DO UPDATE SET
+                customOpenAIConfig = excluded.customOpenAIConfig
+            "#,
+        )
+        .bind(&config.model)
+        .bind(config_json)
+        .execute(pool)
+        .await?;
+
+        Ok(())
+    }
+
+    /// Gets the OpenAI-compatible remote transcription config (standalone network)
+    pub async fn get_transcript_custom_openai_config(
+        pool: &SqlitePool,
+    ) -> std::result::Result<Option<TranscriptCustomOpenAIConfig>, sqlx::Error> {
+        let json: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT customOpenAIConfig FROM transcript_settings WHERE id = '1' LIMIT 1",
+        )
+        .fetch_optional(pool)
+        .await?;
+
+        match json.flatten() {
+            Some(json) => serde_json::from_str(&json).map(Some).map_err(|e| {
+                sqlx::Error::Protocol(
+                    format!("Invalid JSON in transcript customOpenAIConfig: {}", e).into(),
+                )
+            }),
+            None => Ok(None),
+        }
+    }
+
+    /// Saves the remote transcription config and selects it as the active provider
+    pub async fn save_transcript_custom_openai_config(
+        pool: &SqlitePool,
+        config: &TranscriptCustomOpenAIConfig,
+    ) -> std::result::Result<(), sqlx::Error> {
+        let config_json = serde_json::to_string(config).map_err(|e| {
+            sqlx::Error::Protocol(format!("Failed to serialize config to JSON: {}", e).into())
+        })?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO transcript_settings (id, provider, model, customOpenAIConfig)
+            VALUES ('1', 'custom-openai', $1, $2)
+            ON CONFLICT(id) DO UPDATE SET
+                provider = 'custom-openai',
+                model = excluded.model,
                 customOpenAIConfig = excluded.customOpenAIConfig
             "#,
         )

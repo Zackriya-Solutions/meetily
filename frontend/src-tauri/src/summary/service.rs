@@ -543,7 +543,10 @@ impl SummaryService {
             }),
         };
 
-        let client = reqwest::Client::new();
+        // Trusts the optional internal CA bundle (standalone networks), see network_ca.rs
+        let client = crate::network_ca::http_client_builder()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         let result = generate_meeting_summary(
             &client,
             &provider,

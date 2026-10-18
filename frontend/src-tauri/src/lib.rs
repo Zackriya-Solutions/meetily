@@ -41,6 +41,7 @@ pub mod audio;
 pub mod config;
 pub mod console_utils;
 pub mod database;
+pub mod network_ca;
 pub mod notifications;
 pub mod ollama;
 pub mod onboarding;
@@ -739,6 +740,10 @@ pub fn run() {
             api::api_save_custom_openai_config,
             api::api_get_custom_openai_config,
             api::api_test_custom_openai_connection,
+            api::api_save_transcript_custom_openai_config,
+            api::api_get_transcript_custom_openai_config,
+            api::api_test_transcript_custom_openai_connection,
+            api::api_list_custom_openai_models,
             // Summary commands
             summary::commands::api_process_transcript,
             summary::commands::api_get_summary,
@@ -817,6 +822,7 @@ pub fn run() {
             onboarding::save_onboarding_status_cmd,
             onboarding::reset_onboarding_status_cmd,
             onboarding::complete_onboarding,
+            onboarding::complete_onboarding_standalone,
             // System settings commands
             #[cfg(target_os = "macos")]
             utils::open_system_settings,

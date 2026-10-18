@@ -82,6 +82,11 @@ export function useRecordingStart(
   const checkTranscriptionModelReady = useCallback(async (): Promise<boolean> => {
     try {
       const provider = await getTranscriptionProvider();
+      // Remote server on the standalone network: nothing to download/load locally.
+      // The Rust recording command validates the saved server config before capture.
+      if (provider === 'custom-openai') {
+        return true;
+      }
       const commands = getProviderCommands(provider);
 
       if (commands) {

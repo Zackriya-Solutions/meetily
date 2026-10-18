@@ -3,6 +3,7 @@ import { Info } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { OnboardingContainer } from '../OnboardingContainer';
 import { useOnboarding } from '@/contexts/OnboardingContext';
+import { StandaloneSetupStep } from './StandaloneSetupStep';
 import {
   Tooltip,
   TooltipContent,
@@ -13,6 +14,7 @@ import {
 export function SetupOverviewStep() {
   const { goNext } = useOnboarding();
   const [isMac, setIsMac] = useState(false);
+  const [standalone, setStandalone] = useState(false);
 
   useEffect(() => {
     const checkPlatform = async () => {
@@ -42,6 +44,11 @@ export function SetupOverviewStep() {
   const handleContinue = () => {
     goNext();
   };
+
+  // Closed / standalone network: configure remote models instead of downloading
+  if (standalone) {
+    return <StandaloneSetupStep onBack={() => setStandalone(false)} totalSteps={isMac ? 4 : 3} />;
+  }
 
   return (
     <OnboardingContainer
@@ -95,6 +102,13 @@ export function SetupOverviewStep() {
             className="w-full h-11 bg-gray-900 hover:bg-gray-800 text-white"
           >
             Let's Go
+          </Button>
+          <Button
+            variant="outline"
+            onClick={() => setStandalone(true)}
+            className="w-full h-11"
+          >
+            Standalone network (use my organization's models)
           </Button>
           <div className="text-center">
             <a

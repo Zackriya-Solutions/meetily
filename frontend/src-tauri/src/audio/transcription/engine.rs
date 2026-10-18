@@ -51,6 +51,21 @@ impl TranscriptionEngine {
 // MODEL VALIDATION AND INITIALIZATION
 // ============================================================================
 
+/// Load the remote transcription config (standalone network) from the database
+async fn load_custom_openai_transcript_config<R: Runtime>(
+    app: &AppHandle<R>,
+) -> Result<super::openai_compat_provider::TranscriptCustomOpenAIConfig, String> {
+    let state = app.state::<crate::state::AppState>();
+    crate::database::repositories::setting::SettingsRepository::get_transcript_custom_openai_config(
+        state.db_manager.pool(),
+    )
+    .await
+    .map_err(|e| format!("Failed to load remote transcription config: {}", e))?
+    .ok_or_else(|| {
+        "Remote transcription server is not configured. Open Settings → Transcription → Custom Server.".to_string()
+    })
+}
+
 /// Validate that transcription models (Whisper or Parakeet) are ready before starting recording
 pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     // Check transcript configuration to determine which engine to validate
@@ -135,6 +150,13 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>) 
                 }
             }
         }
+        "custom-openai" => {
+            info!("🔍 Validating remote (OpenAI-compatible) transcription config...");
+            let config = load_custom_openai_transcript_config(app).await?;
+            super::openai_compat_provider::validate_config(&config)?;
+            info!("✅ Remote transcription configured: {} (model: {})", config.url(), config.model);
+            Ok(())
+        }
         other => {
             warn!("❌ Unsupported transcription provider for local recording: {}", other);
             Err(format!(
@@ -211,6 +233,14 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
                     Err("Parakeet engine not initialized. This should not happen after validation.".to_string())
                 }
             }
+        }
+        "custom-openai" => {
+            info!("🌐 Initializing remote (OpenAI-compatible) transcription provider");
+            let config = load_custom_openai_transcript_config(app).await?;
+            super::openai_compat_provider::validate_config(&config)?;
+            Ok(TranscriptionEngine::Provider(Arc::new(
+                super::openai_compat_provider::OpenAICompatProvider::new(config),
+            )))
         }
         "localWhisper" | _ => {
             info!("🎤 Initializing Whisper transcription engine");

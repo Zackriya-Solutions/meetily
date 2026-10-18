@@ -1303,7 +1303,7 @@ pub async fn api_test_custom_openai_connection<R: Runtime>(
         "max_tokens": 5
     });
 
-    let client = reqwest::Client::builder()
+    let client = crate::network_ca::http_client_builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
@@ -1380,4 +1380,92 @@ pub async fn api_test_custom_openai_connection<R: Runtime>(
             }
         }
     }
+}
+
+// ============================================================================
+// STANDALONE NETWORK: OpenAI-compatible remote transcription server
+// ============================================================================
+
+/// Saves the remote transcription server config and makes it the active transcription provider
+#[tauri::command]
+pub async fn api_save_transcript_custom_openai_config<R: Runtime>(
+    _app: AppHandle<R>,
+    state: tauri::State<'_, AppState>,
+    endpoint: String,
+    api_key: Option<String>,
+    model: String,
+    path: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let config = crate::audio::transcription::TranscriptCustomOpenAIConfig {
+        endpoint: endpoint.trim().to_string(),
+        api_key: api_key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()),
+        model: model.trim().to_string(),
+        path: path.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()),
+    };
+    crate::audio::transcription::openai_compat_provider::validate_config(&config)?;
+
+    log_info!(
+        "api_save_transcript_custom_openai_config: url='{}', model='{}'",
+        config.url(),
+        &config.model
+    );
+
+    SettingsRepository::save_transcript_custom_openai_config(state.db_manager.pool(), &config)
+        .await
+        .map_err(|e| format!("Failed to save remote transcription configuration: {}", e))?;
+
+    Ok(serde_json::json!({
+        "status": "success",
+        "message": "Remote transcription configuration saved"
+    }))
+}
+
+/// Gets the remote transcription server config (if any)
+#[tauri::command]
+pub async fn api_get_transcript_custom_openai_config<R: Runtime>(
+    _app: AppHandle<R>,
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<crate::audio::transcription::TranscriptCustomOpenAIConfig>, String> {
+    SettingsRepository::get_transcript_custom_openai_config(state.db_manager.pool())
+        .await
+        .map_err(|e| format!("Failed to get remote transcription configuration: {}", e))
+}
+
+/// Tests the remote transcription server by sending one second of audio
+#[tauri::command]
+pub async fn api_test_transcript_custom_openai_connection<R: Runtime>(
+    _app: AppHandle<R>,
+    endpoint: String,
+    api_key: Option<String>,
+    model: String,
+    path: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let config = crate::audio::transcription::TranscriptCustomOpenAIConfig {
+        endpoint,
+        api_key,
+        model,
+        path,
+    };
+    let url = config.url();
+    match crate::audio::transcription::openai_compat_provider::test_connection(config).await {
+        Ok(_) => Ok(serde_json::json!({
+            "status": "success",
+            "message": format!("Transcription server responded successfully ({})", url)
+        })),
+        Err(e) => {
+            log_warn!("Remote transcription test failed for {}: {}", url, e);
+            Err(e)
+        }
+    }
+}
+
+/// Lists model ids exposed by an OpenAI-compatible server (`GET {endpoint}/models`)
+#[tauri::command]
+pub async fn api_list_custom_openai_models<R: Runtime>(
+    _app: AppHandle<R>,
+    endpoint: String,
+    api_key: Option<String>,
+) -> Result<Vec<String>, String> {
+    crate::audio::transcription::openai_compat_provider::list_models(&endpoint, api_key.as_deref())
+        .await
 }
