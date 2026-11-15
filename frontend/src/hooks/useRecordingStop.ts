@@ -31,18 +31,61 @@ interface StoppedPayload {
 
 /**
  * Shared by every mounted copy of this hook (app/page.tsx and RecordingPostProcessingProvider
- * both mount it): a per-copy guard let one copy clear the folder another copy's stop still needed.
+ * both mount it). Stops are told apart by their recording's folder (the `recording-stopped`
+ * payload): a stop of another recording runs even while an earlier one is still saving, and only
+ * a second stop of the same recording is dropped.
  */
-const shared: { stopInProgress: boolean; stopped: StoppedPayload | null } = {
-  stopInProgress: false,
-  /** Latest `recording-stopped` payload no stop has taken yet. */
-  stopped: null,
-};
+const shared: {
+  /** Stops running now (any copy). */
+  active: number;
+  /** Folders whose stop is running. */
+  stopping: Set<string>;
+  /** `recording-stopped` payloads no stop has taken yet, oldest first. */
+  queue: StoppedPayload[];
+  /** Stops waiting for their payload, oldest first: the next payload goes to the first. */
+  waiters: Array<(payload: StoppedPayload) => void>;
+  /** Payloads already offered since the last `recording-started` (every copy hears each event). */
+  offered: Set<string>;
+} = { active: 0, stopping: new Set(), queue: [], waiters: [], offered: new Set() };
 
 /** Test hook: module state outlives mounted components. */
 export function resetRecordingStopState(): void {
-  shared.stopInProgress = false;
-  shared.stopped = null;
+  shared.active = 0;
+  shared.stopping.clear();
+  shared.queue = [];
+  shared.waiters = [];
+  shared.offered.clear();
+}
+
+function offerStopped(payload: StoppedPayload) {
+  const key = payload.folder_path ?? `\0${payload.meeting_name ?? ''}`;
+  if (shared.offered.has(key)) return; // the same event, heard by another copy
+  shared.offered.add(key);
+  const waiter = shared.waiters.shift();
+  if (waiter) waiter(payload);
+  else shared.queue.push(payload);
+}
+
+/** The next payload no stop owns: at once if one is queued, else the next to arrive (or null). */
+function waitStopped(timeoutMs: number): Promise<StoppedPayload | null> {
+  const queued = shared.queue.shift();
+  if (queued) return Promise.resolve(queued);
+  return new Promise((resolve) => {
+    const waiter = (payload: StoppedPayload) => { clearTimeout(timer); resolve(payload); };
+    const timer = setTimeout(() => {
+      shared.waiters = shared.waiters.filter(w => w !== waiter);
+      resolve(null);
+    }, timeoutMs);
+    shared.waiters.push(waiter);
+  });
+}
+
+function stoppedRecordingFolderKey(): string | null {
+  try {
+    return sessionStorage.getItem(FOLDER_PATH_KEY);
+  } catch {
+    return null;
+  }
 }
 
 function clearStoppedRecordingKeys() {
@@ -111,42 +154,17 @@ export function useRecordingStop(
 
   const router = useRouter();
 
-  // Guard to prevent duplicate/concurrent stop calls (e.g., from UI and tray simultaneously)
-  const stopInProgressRef = useRef(false);
-
-  // Promise to track recording-stopped event data (fixes race condition with recording-stop-complete)
-  const recordingStoppedDataRef = useRef<Promise<void> | null>(null);
-
-  // Whether `recording-stopped` has arrived for the current recording, and who is waiting for it.
-  // Event and stop_recording response order is not guaranteed, so a stop may have to wait.
-  const stoppedEventSeenRef = useRef(false);
-  const stoppedEventWaitersRef = useRef<Array<() => void>>([]);
-
-  const waitForStoppedEvent = useCallback(async (timeoutMs: number) => {
-    if (stoppedEventSeenRef.current) return;
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(done, timeoutMs);
-      function done() {
-        clearTimeout(timer);
-        stoppedEventWaitersRef.current = stoppedEventWaitersRef.current.filter(w => w !== done);
-        resolve();
-      }
-      stoppedEventWaitersRef.current.push(done);
-    });
-  }, []);
-
-  // A new recording invalidates whatever the previous stop left behind.
+  // A new recording invalidates whatever no stop took (e.g. a cancelled Meet recording's
+  // payload). A stop already running keeps the payload it took; one still waiting for its own
+  // payload keeps the session keys as its fallback.
   useEffect(() => {
     let unlistenFn: (() => void) | undefined;
     let cancelled = false;
     listen('recording-started', () => {
-      // A stop still saving (e.g. a tray start during the live wait) owns the keys and
-      // clears them itself when it finishes, whichever mounted copy runs it.
-      if (stopInProgressRef.current || shared.stopInProgress) return;
-      shared.stopped = null;
+      shared.offered.clear();
+      if (shared.waiters.length > 0) return;
+      shared.queue = [];
       clearStoppedRecordingKeys();
-      recordingStoppedDataRef.current = null;
-      stoppedEventSeenRef.current = false;
     })
       .then((fn) => { if (cancelled) fn(); else unlistenFn = fn; })
       .catch((error) => console.error('Failed to setup recording started listener:', error));
@@ -164,31 +182,22 @@ export function useRecordingStop(
           message: string;
           folder_path?: string;
           meeting_name?: string;
-        }>('recording-stopped', async (event) => {
-          // Create promise that resolves when sessionStorage is set (prevents race condition)
-          shared.stopped = { folder_path: event.payload?.folder_path ?? null, meeting_name: event.payload?.meeting_name ?? null };
-          recordingStoppedDataRef.current = (async () => {
-            const { folder_path, meeting_name } = event.payload;
-
-            // Store folder_path and meeting_name for later use in handleRecordingStop.
-            // A missing value clears the key so an older recording's folder is never reused.
-            if (folder_path) {
-              sessionStorage.setItem(FOLDER_PATH_KEY, folder_path);
-            } else {
-              sessionStorage.removeItem(FOLDER_PATH_KEY);
-            }
-            if (meeting_name) {
-              sessionStorage.setItem(MEETING_NAME_KEY, meeting_name);
-            } else {
-              sessionStorage.removeItem(MEETING_NAME_KEY);
-            }
-          })();
-
-          stoppedEventSeenRef.current = true;
-          const waiters = stoppedEventWaitersRef.current;
-          stoppedEventWaitersRef.current = [];
-          void recordingStoppedDataRef.current.finally(() => waiters.forEach(w => w()));
-
+        }>('recording-stopped', (event) => {
+          const folder_path = event.payload?.folder_path ?? null;
+          const meeting_name = event.payload?.meeting_name ?? null;
+          // Session keys: fallback for a stop that never gets a payload. A missing value clears
+          // the key so an older recording's folder is never reused.
+          if (folder_path) {
+            sessionStorage.setItem(FOLDER_PATH_KEY, folder_path);
+          } else {
+            sessionStorage.removeItem(FOLDER_PATH_KEY);
+          }
+          if (meeting_name) {
+            sessionStorage.setItem(MEETING_NAME_KEY, meeting_name);
+          } else {
+            sessionStorage.removeItem(MEETING_NAME_KEY);
+          }
+          offerStopped({ folder_path, meeting_name });
         });
         console.log('Recording stopped listener setup complete');
       } catch (error) {
@@ -208,20 +217,26 @@ export function useRecordingStop(
 
   // Main recording stop handler
   const handleRecordingStop = useCallback(async (isCallApi: boolean) => {
-    if (recordingStoppedDataRef.current) {
-      await recordingStoppedDataRef.current;
+    // This stop's `recording-stopped` payload: the oldest no stop owns, or the next to arrive
+    // (event and stop_recording response order is not guaranteed). Owned from now on, so a
+    // later recording's event can never replace it.
+    let thisStop: StoppedPayload | null = shared.queue.shift() ?? null;
+    let pendingStop: Promise<StoppedPayload | null> | null = null;
+    if (thisStop === null) {
+      if (shared.active > 0) {
+        // Another stop is running: only a payload of its own tells this stop apart from a
+        // second stop of the same recording (first wins).
+        thisStop = await waitStopped(STOPPED_EVENT_WAIT_MS);
+        if (thisStop === null) return;
+      } else {
+        pendingStop = waitStopped(STOPPED_EVENT_WAIT_MS);
+      }
     }
-
-    // Guard: prevent duplicate/concurrent stop calls, across every mounted copy too
-    if (stopInProgressRef.current || shared.stopInProgress) {
-      return;
-    }
-    stopInProgressRef.current = true;
-    shared.stopInProgress = true;
-    // This stop's `recording-stopped` payload, taken now so a later recording's event can
-    // never replace it (taken at save time instead if it has not arrived yet).
-    let thisStop: StoppedPayload | null = shared.stopped;
-    shared.stopped = null;
+    // A second stop of a recording whose stop is already running.
+    if (thisStop?.folder_path && shared.stopping.has(thisStop.folder_path)) return;
+    let ownFolder: string | null = thisStop?.folder_path ?? null;
+    if (ownFolder) shared.stopping.add(ownFolder);
+    shared.active += 1;
 
     // Was live transcription on when the recording ended? Taken from what the recording used
     // (remembered at start / on every switch), because the native slot is gone after stop.
@@ -362,19 +377,16 @@ export function useRecordingStop(
 
         // Without a live wait we save right away, so this recording's recording-stopped event may
         // not have arrived yet (waiting for live transcription takes seconds, which hides the race).
-        if (skipTranscriptionWait) {
-          await waitForStoppedEvent(STOPPED_EVENT_WAIT_MS);
-          if (recordingStoppedDataRef.current) {
-            await recordingStoppedDataRef.current;
+        if (thisStop === null && pendingStop) {
+          thisStop = await pendingStop;
+          if (thisStop?.folder_path) {
+            ownFolder = thisStop.folder_path;
+            shared.stopping.add(ownFolder);
           }
         }
 
         // Get folder_path and meeting_name from this stop's recording-stopped event; the
         // session keys are only a fallback when no payload was captured.
-        if (thisStop === null && shared.stopped !== null) {
-          thisStop = shared.stopped;
-          shared.stopped = null;
-        }
         const folderPath = thisStop ? thisStop.folder_path ?? null : sessionStorage.getItem(FOLDER_PATH_KEY);
         const savedMeetingName = thisStop ? thisStop.meeting_name ?? null : sessionStorage.getItem(MEETING_NAME_KEY);
 
@@ -430,8 +442,8 @@ export function useRecordingStop(
           // Mark meeting as saved in IndexedDB (for recovery system)
           await markMeetingAsSaved();
 
-          // Clean up session storage
-          clearStoppedRecordingKeys();
+          // Clean up session storage (unless they already name a newer recording)
+          if (thisStop === null || stoppedRecordingFolderKey() === folderPath) clearStoppedRecordingKeys();
           // Clean up IndexedDB meeting ID (redundant with markMeetingAsSaved cleanup, but ensures cleanup)
           sessionStorage.removeItem('indexeddb_current_meeting_id');
 
@@ -564,11 +576,12 @@ export function useRecordingStop(
       setIsRecordingDisabled(false);
     } finally {
       // This recording's folder is consumed (or abandoned): never let a later stop reuse it.
-      clearStoppedRecordingKeys();
-      stoppedEventSeenRef.current = false;
-      // Always reset the guard flag when done
-      stopInProgressRef.current = false;
-      shared.stopInProgress = false;
+      // Keys that already name a newer recording (stopped meanwhile) stay for its stop.
+      if (thisStop === null || stoppedRecordingFolderKey() === (thisStop.folder_path ?? null)) {
+        clearStoppedRecordingKeys();
+      }
+      if (ownFolder) shared.stopping.delete(ownFolder);
+      shared.active -= 1;
     }
   }, [
     setIsRecording,
@@ -587,7 +600,6 @@ export function useRecordingStop(
     router,
     selectedLanguage,
     transcriptModelConfig,
-    waitForStoppedEvent,
   ]);
 
   // Expose handleRecordingStop function to window for Rust callbacks

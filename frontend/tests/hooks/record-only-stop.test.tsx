@@ -355,6 +355,63 @@ describe('record-only stop flow', () => {
     expect(saveMeeting.mock.calls[0]?.[0]).toBe('Live');
   }, 15000);
 
+  /** Mount `copies` hook copies with a fresh shared state; returns their stop handlers. */
+  async function mountCopies(copies: number) {
+    store.clear();
+    handlers.clear();
+    resetRecordingStopState();
+    engine.rememberLiveSelection(LIVE);
+    transcriptsRef.current = [LIVE_TRANSCRIPT];
+    for (const m of [saveMeeting, getTranscriptionStatus]) m.mockClear();
+    const win = { localStorage: storage, sessionStorage: storage, addEventListener() {}, removeEventListener() {} };
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: win });
+    Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: storage });
+    const handles: Array<(callApi: boolean) => Promise<void>> = [];
+    const Probe = ({ i }: { i: number }) => { handles[i] = useRecordingStop(() => {}, () => {}).handleRecordingStop; return null; };
+    await act(async () => { create(<>{Array.from({ length: copies }, (_, i) => <Probe key={i} i={i} />)}</>); });
+    return handles;
+  }
+  const savedPairs = () => saveMeeting.mock.calls.map(c => [c[0], c[2]]).sort();
+  const later = (ms: number, fn: () => unknown) => new Promise<void>(r => setTimeout(async () => { await fn(); r(); }, ms));
+
+  // Recording 1 (live) is still being saved by its stop when recording 2 starts and is stopped
+  // from the tray (record-only, so it saves at once).
+  async function overlappingStops(copyFor2: 0 | 1, opts: { lateEvent2: boolean }) {
+    const handles = await mountCopies(2);
+    await act(async () => { await emit('recording-stopped', { folder_path: '/rec/1', meeting_name: 'One' }); });
+    const first = handles[0](true);
+    const second = later(100, async () => {
+      await emit('recording-started', {});
+      engine.rememberLiveSelection(null);
+      if (!opts.lateEvent2) await emit('recording-stopped', { folder_path: '/rec/2', meeting_name: 'Two' });
+      else setTimeout(() => { void emit('recording-stopped', { folder_path: '/rec/2', meeting_name: 'Two' }); }, 50);
+      await handles[copyFor2](true);
+    });
+    await act(async () => { await Promise.all([first, second]); });
+  }
+
+  test('two copies: a tray stop of recording 2 while copy A still saves recording 1 saves both', async () => {
+    await overlappingStops(1, { lateEvent2: false });
+    expect(savedPairs()).toEqual([['One', '/rec/1'], ['Two', '/rec/2']]);
+  }, 15000);
+
+  test('one copy: it stops recording 2 while it still saves recording 1', async () => {
+    await overlappingStops(0, { lateEvent2: false });
+    expect(savedPairs()).toEqual([['One', '/rec/1'], ['Two', '/rec/2']]);
+  }, 15000);
+
+  test('two copies: a live-off stop of recording 2 by copy B waits for its own stopped event', async () => {
+    await overlappingStops(1, { lateEvent2: true });
+    expect(savedPairs()).toEqual([['One', '/rec/1'], ['Two', '/rec/2']]);
+  }, 15000);
+
+  test('a duplicate stop of the same recording saves it once', async () => {
+    const handles = await mountCopies(2);
+    await act(async () => { await emit('recording-stopped', { folder_path: '/rec/1', meeting_name: 'One' }); });
+    await act(async () => { await Promise.all([handles[0](true), handles[1](true)]); });
+    expect(savedPairs()).toEqual([['One', '/rec/1']]);
+  }, 15000);
+
   test('a recording started while the previous stop is still saving does not drop its folder', async () => {
     // Live stop: the folder event has arrived; a new recording starts (e.g. from the tray)
     // during the live wait, before the earlier meeting is saved.
