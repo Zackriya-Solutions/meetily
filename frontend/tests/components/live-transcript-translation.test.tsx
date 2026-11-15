@@ -176,6 +176,12 @@ describe('arabic under english lines', () => {
     await emit('translation-error', { kind: 'startup', message: 'Add your Anthropic API key in Settings' });
     expect(JSON.stringify(toastError.mock.calls[1])).toContain('Add your Anthropic API key in Settings');
   });
+
+  test('a post-meeting translation error (with meeting_id) is left to the meeting page', async () => {
+    toastError.mockClear();
+    await emit('translation-error', { kind: 'auth', message: 'Anthropic rejected the API key', meeting_id: 'm1' });
+    expect(toastError).not.toHaveBeenCalled();
+  });
 });
 
 describe('copy', () => {
