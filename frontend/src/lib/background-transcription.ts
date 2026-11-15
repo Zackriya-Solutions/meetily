@@ -9,6 +9,49 @@ import { toast } from 'sonner';
 
 export const AUTO_TRANSCRIBE_MEETING_KEY = 'auto_transcribe_meeting_id';
 
+const AUTO_SUMMARY_MEETINGS_KEY = 'auto_summary_meeting_ids';
+const AUTO_SUMMARY_MAX_PENDING = 20;
+
+function readAutoSummaryIds(): string[] {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(AUTO_SUMMARY_MEETINGS_KEY) ?? '[]');
+    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeAutoSummaryIds(ids: string[]): void {
+  try {
+    if (ids.length === 0) localStorage.removeItem(AUTO_SUMMARY_MEETINGS_KEY);
+    else localStorage.setItem(AUTO_SUMMARY_MEETINGS_KEY, JSON.stringify(ids.slice(-AUTO_SUMMARY_MAX_PENDING)));
+  } catch {
+    // Non-critical: without the marker the summary is simply not started automatically.
+  }
+}
+
+/**
+ * Mark a meeting whose summary should start by itself once it has its transcript. Persisted
+ * (not per tab session) so a meeting opened later still gets it, and removed when the summary
+ * starts, so the summary runs at most once.
+ */
+export function markAutoSummaryMeeting(meetingId: string): void {
+  const ids = readAutoSummaryIds().filter((id) => id !== meetingId);
+  writeAutoSummaryIds([...ids, meetingId]);
+}
+
+export function isAutoSummaryMeeting(meetingId: string): boolean {
+  return readAutoSummaryIds().includes(meetingId);
+}
+
+/** Remove the marker. True only for the caller that found it, so only one caller starts the summary. */
+export function takeAutoSummaryMeeting(meetingId: string): boolean {
+  const ids = readAutoSummaryIds();
+  if (!ids.includes(meetingId)) return false;
+  writeAutoSummaryIds(ids.filter((id) => id !== meetingId));
+  return true;
+}
+
 export function markAutoTranscribeMeeting(meetingId: string): void {
   try {
     sessionStorage.setItem(AUTO_TRANSCRIBE_MEETING_KEY, meetingId);
@@ -49,6 +92,7 @@ export async function watchAutoTranscription(meetingId: string): Promise<() => v
     if (payload?.meeting_id !== meetingId) return;
     stop();
     clearAutoTranscribeMeeting(meetingId);
+    takeAutoSummaryMeeting(meetingId); // No transcript came out of it: nothing to summarize.
     const message = payload.error ?? 'Unknown error';
     if (/cancel/i.test(message)) return; // A cancellation is not a failure.
     toast.error('Automatic transcription failed', { description: message });

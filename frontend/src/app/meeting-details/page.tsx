@@ -7,7 +7,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import Analytics from "@/lib/analytics";
 import { invoke } from "@tauri-apps/api/core";
 import { LoaderIcon } from "lucide-react";
-import { useConfig } from "@/contexts/ConfigContext";
+import { getEngineSettings } from "@/lib/engine-settings";
 import { usePaginatedTranscripts } from "@/hooks/usePaginatedTranscripts";
 import { parseSummaryContent } from "@/lib/summary-content";
 
@@ -25,7 +25,6 @@ function MeetingDetailsContent() {
   const meetingId = searchParams.get('id');
   const source = searchParams.get('source'); // Check if navigated from recording
   const { setCurrentMeeting, refetchMeetings } = useSidebar();
-  const { isAutoSummary } = useConfig(); // Get auto-summary toggle state
   const router = useRouter();
   const [meetingDetails, setMeetingDetails] = useState<MeetingDetailsResponse | null>(null);
   const [summaryResponse, setSummaryResponse] = useState<SummaryProcessResponse | null>(null);
@@ -74,8 +73,14 @@ function MeetingDetailsContent() {
       return;
     }
 
-    // Respect user's auto-summary toggle preference
-    if (!isAutoSummary) {
+    // Respect the "summarize after each meeting" setting (the old toggle maps onto it)
+    let autoSummarize = false;
+    try {
+      autoSummarize = (await getEngineSettings())?.autoSummarizeAfterStop === true;
+    } catch (error) {
+      console.warn('Could not read the automatic summary setting:', error);
+    }
+    if (!autoSummarize) {
       console.log('Auto-summary is disabled in settings');
       setHasCheckedAutoGen(true);
       return;
@@ -116,7 +121,7 @@ function MeetingDetailsContent() {
     }
 
     setHasCheckedAutoGen(true);
-  }, [hasCheckedAutoGen, checkForGemmaModel, source, isAutoSummary]);
+  }, [hasCheckedAutoGen, checkForGemmaModel, source]);
 
   // Sync meeting metadata from pagination hook to meeting details state
   useEffect(() => {

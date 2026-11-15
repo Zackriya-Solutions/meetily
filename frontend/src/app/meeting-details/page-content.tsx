@@ -16,6 +16,9 @@ import { findActiveSegmentIndex, type TimedSegment } from '@/lib/playback';
 import { MeetingTranslationBar, type TranslationLine } from '@/components/MeetingDetails/MeetingTranslationBar';
 import { readShowTranslation, writeShowTranslation } from '@/lib/translation';
 import { useBackgroundTranscription } from '@/hooks/meeting-details/useBackgroundTranscription';
+import { useAutoSummaryAfterTranscription } from '@/hooks/meeting-details/useAutoSummaryAfterTranscription';
+import { TranscriptGapNotice } from '@/components/MeetingDetails/TranscriptGapNotice';
+import { takeAutoSummaryMeeting } from '@/lib/background-transcription';
 
 // Custom hooks
 import { useMeetingData } from '@/hooks/meeting-details/useMeetingData';
@@ -197,6 +200,17 @@ export default function PageContent({
   // finishes, and report its errors, since no dialog is open for it.
   const backgroundTranscription = useBackgroundTranscription(meeting.id, onRefetchTranscripts);
 
+  // After-stop pipeline: summarize once the meeting has its transcript (marker set at stop).
+  useAutoSummaryAfterTranscription({
+    meetingId: meeting.id,
+    isTranscribing: backgroundTranscription.isTranscribing,
+    summaryStatus: summaryGeneration.summaryStatus,
+    isModelConfigLoading,
+    transcriptCount: meetingData.transcripts?.length ?? 0,
+    startedRef: autoGenerationStartedMeetingIdRef,
+    generate: () => summaryGeneration.handleGenerateSummary(''),
+  });
+
   // Track page view
   useEffect(() => {
     Analytics.trackPageView('meeting_details');
@@ -226,6 +240,7 @@ export default function PageContent({
     }
 
     autoGenerationStartedMeetingIdRef.current = meeting.id;
+    takeAutoSummaryMeeting(meeting.id); // Started here: the after-stop marker is spent.
     console.log(`🤖 Auto-generating summary with ${modelConfig.provider}/${modelConfig.model}...`);
     onAutoGenerateComplete?.();
     void summaryGeneration.handleGenerateSummary('');
@@ -272,6 +287,13 @@ export default function PageContent({
                 onTimeUpdate={setPlaybackTime}
               />
             )}
+            <TranscriptGapNotice
+              meetingId={meeting.id}
+              folderPath={meeting.folder_path}
+              transcriptCount={meetingData.transcripts?.length ?? 0}
+              isTranscribing={backgroundTranscription.isTranscribing}
+              onTranscribed={onRefetchTranscripts}
+            />
             <MeetingTranslationBar
               meetingId={meeting.id}
               lines={translationLines}

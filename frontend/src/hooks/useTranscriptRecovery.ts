@@ -5,6 +5,7 @@
  * Provides functionality to detect, preview, and recover meetings from IndexedDB.
  */
 
+import { runAfterStopPipeline } from '@/lib/after-stop';
 import { useState, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { indexedDBService, MeetingMetadata, StoredTranscript } from '@/services/indexedDBService';
@@ -226,7 +227,17 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         }
       }
 
-      // 9. Remove from recoverable list
+      // 9. Same after-stop work as a normal stop. Coverage is only written at stop, so a
+      // recovered meeting counts as needing a full transcription, when its audio came back.
+      const audioRecovered = audioRecoveryStatus?.status === 'success' && !!audioRecoveryStatus.audio_file_path;
+      await runAfterStopPipeline({
+        meetingId: savedMeetingId,
+        folderPath: audioRecovered ? (folderPath ?? null) : null,
+        transcriptCount: formattedTranscripts.length,
+        recovered: true,
+      });
+
+      // 10. Remove from recoverable list
       setRecoverableMeetings(prev => prev.filter(m => m.meetingId !== meetingId));
 
       return {

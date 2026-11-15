@@ -2631,6 +2631,91 @@ async fn trigger_mic_fallback_to_default<R: Runtime>(
     }
 }
 
+/// What the meeting page needs from a saved recording's `metadata.json` to decide on the
+/// after-stop pipeline (what live transcription left untranscribed).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct RecordingMetadataInfo {
+    pub untranscribed_ranges: Vec<(f64, f64)>,
+    pub live_engine_changes: Vec<super::transcription::live_slot::LiveEngineChange>,
+}
+
+/// Read the live-coverage fields of `<folder>/metadata.json`. A missing, unreadable or older
+/// file yields empty lists (nothing known to be missing), never an error.
+pub fn read_recording_metadata(folder: &std::path::Path) -> RecordingMetadataInfo {
+    let value = std::fs::read_to_string(folder.join("metadata.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    let Some(value) = value else {
+        return RecordingMetadataInfo::default();
+    };
+    RecordingMetadataInfo {
+        // A re-transcription covers the whole recording, whatever live missed.
+        untranscribed_ranges: if value.get("retranscribed_at").is_some_and(|v| !v.is_null()) {
+            Vec::new()
+        } else {
+            value
+                .get("untranscribed_ranges")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default()
+        },
+        live_engine_changes: value
+            .get("live_engine_changes")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default(),
+    }
+}
+
+#[tauri::command]
+pub async fn get_recording_metadata(folder_path: String) -> Result<RecordingMetadataInfo, String> {
+    Ok(read_recording_metadata(std::path::Path::new(&folder_path)))
+}
+
+#[cfg(test)]
+mod recording_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_broken_metadata_means_nothing_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_recording_metadata(dir.path()), RecordingMetadataInfo::default());
+        std::fs::write(dir.path().join("metadata.json"), "not json").unwrap();
+        assert_eq!(read_recording_metadata(dir.path()), RecordingMetadataInfo::default());
+    }
+
+    #[test]
+    fn older_metadata_without_the_new_fields_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("metadata.json"), r#"{"meeting_id":"m"}"#).unwrap();
+        assert_eq!(read_recording_metadata(dir.path()), RecordingMetadataInfo::default());
+    }
+
+    #[test]
+    fn a_retranscribed_meeting_has_no_gaps_left() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("metadata.json"),
+            r#"{"untranscribed_ranges":[[0.0,12.5]],"retranscribed_at":"2026-11-15T10:00:00Z"}"#,
+        )
+        .unwrap();
+        assert!(read_recording_metadata(dir.path()).untranscribed_ranges.is_empty());
+    }
+
+    #[test]
+    fn ranges_and_engine_changes_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("metadata.json"),
+            r#"{"untranscribed_ranges":[[0.0,12.5],[30.0,45.0]],
+                "live_engine_changes":[{"audio_time":0.0,"selection":null}]}"#,
+        )
+        .unwrap();
+        let info = read_recording_metadata(dir.path());
+        assert_eq!(info.untranscribed_ranges, vec![(0.0, 12.5), (30.0, 45.0)]);
+        assert_eq!(info.live_engine_changes.len(), 1);
+        assert!(info.live_engine_changes[0].selection.is_none());
+    }
+}
+
 #[cfg(test)]
 mod device_resolution_tests {
     use super::*;

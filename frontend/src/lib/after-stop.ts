@@ -1,0 +1,114 @@
+/**
+ * What happens to a meeting right after it is saved: transcribe it with the post-meeting
+ * engine when live did not cover it, then summarize it. Used by the stop flow (button, tray
+ * and Google Meet auto-stop all end in `useRecordingStop`) and by crash recovery.
+ */
+
+import { invoke } from '@tauri-apps/api/core';
+import { toast } from 'sonner';
+import { getEngineSettings, type EngineSelection, type EngineSettings } from '@/lib/engine-settings';
+import {
+  clearAutoTranscribeMeeting,
+  markAutoSummaryMeeting,
+  markAutoTranscribeMeeting,
+  takeAutoSummaryMeeting,
+  watchAutoTranscription,
+} from '@/lib/background-transcription';
+
+export type AfterStopAction = 'transcribe' | 'summarize' | 'none';
+
+export interface RecordingMetadataInfo {
+  untranscribed_ranges: Array<[number, number]>;
+  live_engine_changes: unknown[];
+}
+
+export function decideAfterStop(input: {
+  settings: Pick<EngineSettings, 'autoTranscribeAfterStop' | 'autoSummarizeAfterStop' | 'postMeetingEngine'> | null;
+  transcriptCount: number;
+  hasFolder: boolean;
+  /** Parts of the recording no live engine transcribed. */
+  hasUntranscribedRanges: boolean;
+  /** A crash-recovered meeting: its coverage was never written, so it counts as untranscribed. */
+  recovered?: boolean;
+}): AfterStopAction {
+  const { settings, transcriptCount, hasFolder } = input;
+  if (!settings) return 'none';
+  const needsTranscription = transcriptCount === 0 || input.hasUntranscribedRanges || input.recovered === true;
+  if (settings.autoTranscribeAfterStop === true && hasFolder && settings.postMeetingEngine && needsTranscription) {
+    return 'transcribe';
+  }
+  if (settings.autoSummarizeAfterStop === true && transcriptCount > 0) return 'summarize';
+  return 'none';
+}
+
+async function readMetadata(folderPath: string): Promise<RecordingMetadataInfo | null> {
+  try {
+    const info = await invoke<RecordingMetadataInfo | undefined>('get_recording_metadata', { folderPath });
+    return info ?? null;
+  } catch (error) {
+    console.warn('Could not read recording metadata:', error);
+    return null;
+  }
+}
+
+/**
+ * Decide and start the after-stop work for a saved meeting. Never throws: a failure here must
+ * not undo the save. Returns what was started so the caller can pick where to navigate.
+ */
+export async function runAfterStopPipeline(input: {
+  meetingId: string;
+  folderPath: string | null;
+  transcriptCount: number;
+  recovered?: boolean;
+}): Promise<AfterStopAction> {
+  const { meetingId, folderPath, transcriptCount } = input;
+  let settings: EngineSettings | null = null;
+  try {
+    settings = (await getEngineSettings()) ?? null;
+  } catch (error) {
+    console.warn('Could not read engine settings after stop:', error);
+  }
+
+  // Coverage only matters when there is a transcript and a folder to read it from.
+  let hasUntranscribedRanges = false;
+  if (settings?.autoTranscribeAfterStop && folderPath && transcriptCount > 0 && !input.recovered) {
+    const info = await readMetadata(folderPath);
+    hasUntranscribedRanges = (info?.untranscribed_ranges?.length ?? 0) > 0;
+  }
+
+  const action = decideAfterStop({
+    settings,
+    transcriptCount,
+    hasFolder: !!folderPath,
+    hasUntranscribedRanges,
+    recovered: input.recovered,
+  });
+
+  if (action === 'none') return action;
+  if (settings?.autoSummarizeAfterStop) markAutoSummaryMeeting(meetingId);
+  if (action === 'summarize' || !folderPath || !settings) return action;
+
+  // Any engine may run here, cloud included. The native side checks the key and the user's
+  // consent when the job starts and reports a refusal as retranscription-error, which
+  // watchAutoTranscription turns into a toast.
+  markAutoTranscribeMeeting(meetingId);
+  const startArgs = { meetingId, meetingFolderPath: folderPath, selection: settings.postMeetingEngine as EngineSelection };
+  // Listen for the job's failure before it starts, so no early error is missed.
+  let stopWatching: (() => void) | undefined;
+  watchAutoTranscription(meetingId)
+    .then(
+      (stop) => { stopWatching = stop; },
+      (error) => console.warn('Could not watch automatic transcription:', error),
+    )
+    .then(() => invoke('start_retranscription_command', startArgs))
+    .catch((error) => {
+      stopWatching?.();
+      console.error('Failed to start automatic transcription:', error);
+      clearAutoTranscribeMeeting(meetingId);
+      takeAutoSummaryMeeting(meetingId);
+      toast.error('Could not start transcription', {
+        description: typeof error === 'string' ? error : 'Open the meeting and use "Transcribe now" instead.',
+      });
+    });
+  return action;
+}

@@ -8,15 +8,10 @@ import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateCon
 import { storageService } from '@/services/storageService';
 import { transcriptService } from '@/services/transcriptService';
 import Analytics from '@/lib/analytics';
-import { invoke } from '@tauri-apps/api/core';
 import { useConfig } from '@/contexts/ConfigContext';
-import { getEngineSettings, takeLiveSelectionAtStop, type EngineSelection } from '@/lib/engine-settings';
+import { takeLiveSelectionAtStop } from '@/lib/engine-settings';
 import { attachTranslations, FINISHING_TRANSLATIONS_MESSAGE, takeTranslationAtStop } from '@/lib/translation';
-import {
-  clearAutoTranscribeMeeting,
-  markAutoTranscribeMeeting,
-  watchAutoTranscription,
-} from '@/lib/background-transcription';
+import { runAfterStopPipeline } from '@/lib/after-stop';
 import {
   applyPinnedSummaryLanguageToMeeting,
   detectAndCacheSummaryLanguage,
@@ -427,45 +422,13 @@ export function useRecordingStop(
           // Mark as completed
           setStatus(RecordingStatus.COMPLETED);
 
-          // Optionally start transcribing the saved recording in the background
-          let autoTranscribe = false;
-          let postMeetingEngine: EngineSelection | undefined;
-          if (isRecordOnly && folderPath) {
-            try {
-              const engineSettings = await getEngineSettings();
-              autoTranscribe = engineSettings.autoTranscribeAfterStop === true;
-              postMeetingEngine = engineSettings.postMeetingEngine;
-            } catch (error) {
-              console.warn('Could not read automatic transcription setting:', error);
-            }
-          }
-          if (autoTranscribe && folderPath && postMeetingEngine) {
-            // Any engine may run here, cloud included. The native side checks the key and the
-            // user's consent when the job starts and reports a refusal as retranscription-error,
-            // which watchAutoTranscription turns into a toast.
-            markAutoTranscribeMeeting(meetingId);
-            const startArgs = {
-              meetingId,
-              meetingFolderPath: folderPath,
-              selection: postMeetingEngine,
-            };
-            // Listen for the job's failure before it starts, so no early error is missed.
-            let stopWatching: (() => void) | undefined;
-            watchAutoTranscription(meetingId)
-              .then(
-                (stop) => { stopWatching = stop; },
-                (error) => console.warn('Could not watch automatic transcription:', error),
-              )
-              .then(() => invoke('start_retranscription_command', startArgs))
-              .catch((error) => {
-                stopWatching?.();
-                console.error('Failed to start automatic transcription:', error);
-                clearAutoTranscribeMeeting(meetingId);
-                toast.error('Could not start transcription', {
-                  description: typeof error === 'string' ? error : 'Open the meeting and use "Transcribe now" instead.',
-                });
-              });
-          }
+          // Transcribe (when live did not cover the meeting) and summarize, per the settings.
+          // Meet auto-stop and the tray end here too, so every way of stopping gets the same.
+          const afterStop = await runAfterStopPipeline({
+            meetingId,
+            folderPath,
+            transcriptCount: freshTranscripts.length,
+          });
 
           // Show success toast with navigation option
           toast.success('Recording saved successfully!', {
@@ -485,7 +448,9 @@ export function useRecordingStop(
           // Auto-navigate after a short delay with source parameter
           setTimeout(() => {
             // record_only uses a distinct source so no summary is auto-generated from an empty transcript
-            router.push(`/meeting-details?id=${meetingId}&source=${isRecordOnly ? 'record_only' : 'recording'}`);
+            // No transcript yet (or one about to be replaced): the summary waits for the transcription.
+            const source = isRecordOnly || afterStop === 'transcribe' ? 'record_only' : 'recording';
+            router.push(`/meeting-details?id=${meetingId}&source=${source}`);
             clearTranscripts()
             Analytics.trackPageView('meeting_details');
 

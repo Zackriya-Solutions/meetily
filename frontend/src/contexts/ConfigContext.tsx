@@ -6,6 +6,7 @@ import { SelectedDevices } from '@/components/DeviceSelection';
 import { configService, ModelConfig } from '@/services/configService';
 import { invoke } from '@tauri-apps/api/core';
 import Analytics from '@/lib/analytics';
+import { getEngineSettings, updateEngineSettings } from '@/lib/engine-settings';
 import { toast } from 'sonner';
 import { BetaFeatures, BetaFeatureKey, loadBetaFeatures, saveBetaFeatures } from '@/types/betaFeatures';
 
@@ -159,13 +160,15 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   });
 
   // Summary configs
-  const [isAutoSummary, setisAutoSummary] = useState<boolean>(() => {
-    if (typeof window !== 'undefined') {
-      const saved = localStorage.getItem('isAutoSummary');
-      return saved !== null ? saved === 'true' : false
-    }
-    return false;
-  });
+  // Mirrors EngineSettings.autoSummarizeAfterStop (the old toggle now edits that setting).
+  const [isAutoSummary, setisAutoSummary] = useState<boolean>(false);
+  useEffect(() => {
+    let cancelled = false;
+    getEngineSettings()
+      .then((settings) => { if (!cancelled && settings) setisAutoSummary(settings.autoSummarizeAfterStop === true); })
+      .catch((error) => console.warn('Could not load the automatic summary setting:', error));
+    return () => { cancelled = true; };
+  }, []);
 
   // Beta features state (localStorage)
   const [betaFeatures, setBetaFeatures] = useState<BetaFeatures>(() => {
@@ -391,9 +394,8 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
 
   const toggleIsAutoSummary = useCallback((checked: boolean) => {
     setisAutoSummary(checked);
-    if (typeof window !== 'undefined') {
-      localStorage.setItem('isAutoSummary', checked.toString());
-    }
+    updateEngineSettings({ autoSummarizeAfterStop: checked })
+      .catch((error) => console.error('Failed to save the automatic summary setting:', error));
   }, [])
 
   // Toggle beta feature with localStorage persistence and analytics
