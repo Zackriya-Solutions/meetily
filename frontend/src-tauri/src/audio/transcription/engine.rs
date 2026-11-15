@@ -2,6 +2,9 @@
 //
 // TranscriptionEngine enum and model initialization/validation logic.
 
+use super::engine_selection::{
+    EngineSelection, TranscriptLanguage, PROVIDER_LOCAL_WHISPER, PROVIDER_PARAKEET,
+};
 use super::provider::TranscriptionProvider;
 use log::{info, warn};
 use std::sync::Arc;
@@ -12,6 +15,8 @@ use tauri::{AppHandle, Manager, Runtime};
 // ============================================================================
 
 // Transcription engine abstraction to support multiple providers
+// Clone is cheap: every variant holds an Arc.
+#[derive(Clone)]
 pub enum TranscriptionEngine {
     Whisper(Arc<crate::whisper_engine::WhisperEngine>),  // Direct access (backward compat)
     Parakeet(Arc<crate::parakeet_engine::ParakeetEngine>), // Direct access (backward compat)
@@ -355,6 +360,16 @@ pub async fn get_or_init_whisper<R: Runtime>(
         };
 
     info!("Selected model to load: {}", model_to_load);
+    load_whisper_model(&engine, &model_to_load).await?;
+    Ok(engine)
+}
+
+/// Discover models and load `model_to_load` into the Whisper engine, falling
+/// back to the first available model when it is not found.
+async fn load_whisper_model(
+    engine: &Arc<crate::whisper_engine::WhisperEngine>,
+    model_to_load: &str,
+) -> Result<(), String> {
 
     // Discover available models to check if the desired model is downloaded
     let models = engine
@@ -389,7 +404,7 @@ pub async fn get_or_init_whisper<R: Runtime>(
                 crate::whisper_engine::ModelStatus::Available => {
                     info!("Loading model: {}", model_to_load);
                     engine
-                        .load_model(&model_to_load)
+                        .load_model(model_to_load)
                         .await
                         .map_err(|e| format!("Failed to load model '{}': {}", model_to_load, e))?;
                     info!("✅ Model '{}' loaded successfully", model_to_load);
@@ -439,5 +454,103 @@ pub async fn get_or_init_whisper<R: Runtime>(
         }
     }
 
-    Ok(engine)
+    Ok(())
+}
+
+/// Initialise (or reuse) the engine for an explicit per-session selection.
+/// Unlike `get_or_init_transcription_engine`, this ignores the global
+/// transcript config. Cloud providers are not supported yet.
+pub async fn init_engine_for<R: Runtime>(
+    _app: &AppHandle<R>,
+    selection: &EngineSelection,
+) -> Result<TranscriptionEngine, String> {
+    selection.validate()?;
+    if selection.is_cloud() {
+        return Err(format!(
+            "Cloud provider '{}' is not available for live transcription yet",
+            selection.provider
+        ));
+    }
+
+    match selection.provider.as_str() {
+        PROVIDER_PARAKEET => {
+            crate::parakeet_engine::commands::parakeet_init().await?;
+            let engine = {
+                let guard = crate::parakeet_engine::commands::PARAKEET_ENGINE
+                    .lock()
+                    .unwrap();
+                guard.as_ref().cloned()
+            }
+            .ok_or("Parakeet engine not initialized")?;
+
+            let current = engine.get_current_model().await;
+            if engine.is_model_loaded().await && current.as_deref() == Some(selection.model.as_str()) {
+                return Ok(TranscriptionEngine::Parakeet(engine));
+            }
+            engine
+                .discover_models()
+                .await
+                .map_err(|e| format!("Failed to discover Parakeet models: {}", e))?;
+            engine
+                .load_model(&selection.model)
+                .await
+                .map_err(|e| format!("Failed to load Parakeet model '{}': {}", selection.model, e))?;
+            info!("Parakeet model '{}' ready for live transcription", selection.model);
+            Ok(TranscriptionEngine::Parakeet(engine))
+        }
+        PROVIDER_LOCAL_WHISPER => {
+            crate::whisper_engine::commands::whisper_init()
+                .await
+                .map_err(|e| format!("Failed to initialize Whisper engine: {}", e))?;
+            let engine = {
+                let guard = crate::whisper_engine::commands::WHISPER_ENGINE
+                    .lock()
+                    .unwrap();
+                guard.as_ref().cloned()
+            }
+            .ok_or("Failed to get initialized engine")?;
+
+            if engine.is_model_loaded().await {
+                if engine.get_current_model().await.as_deref() == Some(selection.model.as_str()) {
+                    return Ok(TranscriptionEngine::Whisper(engine));
+                }
+                engine.unload_model().await;
+            }
+            load_whisper_model(&engine, &selection.model).await?;
+            Ok(TranscriptionEngine::Whisper(engine))
+        }
+        other => Err(format!("Unsupported live transcription provider: {}", other)),
+    }
+}
+
+/// Selection describing an engine produced by `get_or_init_transcription_engine`
+/// (the global transcript config path). Language follows the legacy rule:
+/// preference "ar" -> Arabic, anything else -> English; Parakeet is English only.
+pub async fn selection_for_legacy_engine(
+    engine: &TranscriptionEngine,
+    language_preference: Option<&str>,
+) -> EngineSelection {
+    let language = if language_preference == Some("ar") {
+        TranscriptLanguage::Ar
+    } else {
+        TranscriptLanguage::En
+    };
+    let model = engine.get_current_model().await.unwrap_or_default();
+    match engine {
+        TranscriptionEngine::Whisper(_) => EngineSelection {
+            provider: PROVIDER_LOCAL_WHISPER.to_string(),
+            model,
+            language,
+        },
+        TranscriptionEngine::Parakeet(_) => EngineSelection {
+            provider: PROVIDER_PARAKEET.to_string(),
+            model,
+            language: TranscriptLanguage::En,
+        },
+        TranscriptionEngine::Provider(provider) => EngineSelection {
+            provider: provider.provider_name().to_string(),
+            model,
+            language,
+        },
+    }
 }

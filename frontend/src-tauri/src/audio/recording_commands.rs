@@ -595,7 +595,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     // Start optimized parallel transcription task and store handle
     // Record-only drains the VAD channel instead and registers no transcript listener.
     let task_handle = if mode.runs_live_transcription() {
-        transcription::start_transcription_task(app.clone(), transcription_receiver)
+        transcription::start_legacy_transcription_task(app.clone(), transcription_receiver)
     } else {
         info!("Record-only mode: draining VAD channel, live transcription disabled");
         super::transcription_mode::drain_channel(transcription_receiver)
@@ -820,7 +820,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     // Start optimized parallel transcription task and store handle
     // Record-only drains the VAD channel instead and registers no transcript listener.
     let task_handle = if mode.runs_live_transcription() {
-        transcription::start_transcription_task(app.clone(), transcription_receiver)
+        transcription::start_legacy_transcription_task(app.clone(), transcription_receiver)
     } else {
         info!("Record-only mode: draining VAD channel, live transcription disabled");
         super::transcription_mode::drain_channel(transcription_receiver)

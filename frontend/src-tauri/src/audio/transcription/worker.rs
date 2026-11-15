@@ -3,6 +3,8 @@
 // Parallel transcription worker pool and chunk processing logic.
 
 use super::engine::TranscriptionEngine;
+use super::engine_selection::TranscriptLanguage;
+use super::live_slot::{LiveEngineSlot, LiveState};
 use super::provider::TranscriptionError;
 use crate::audio::AudioChunk;
 use log::{debug, error, info, warn};
@@ -40,6 +42,7 @@ struct WorkerLogStats {
     emitted: u64,
     empty: u64,
     too_short: u64,
+    dropped_live_off: u64,
     failed: u64,
     model_not_loaded_failures: u64,
     engine_failures: u64,
@@ -88,12 +91,13 @@ fn emit_worker_log_snapshot(stats: WorkerLogStats, final_summary: bool) {
 
     if final_summary {
         info!(
-            "transcription worker final summary queued={} completed={} emitted={} empty={} too_short={} failed={} model_not_loaded_failures={} engine_failures={} unsupported_language_failures={} speech_detected_emit_failures={} transcript_update_emit_failures={} max_queue_depth={} processing_ms={} confidence_average={:.2} confidence_count={}",
+            "transcription worker final summary queued={} completed={} emitted={} empty={} too_short={} dropped_live_off={} failed={} model_not_loaded_failures={} engine_failures={} unsupported_language_failures={} speech_detected_emit_failures={} transcript_update_emit_failures={} max_queue_depth={} processing_ms={} confidence_average={:.2} confidence_count={}",
             stats.queued,
             stats.completed,
             stats.emitted,
             stats.empty,
             stats.too_short,
+            stats.dropped_live_off,
             stats.failed,
             stats.model_not_loaded_failures,
             stats.engine_failures,
@@ -120,12 +124,13 @@ fn emit_worker_log_snapshot(stats: WorkerLogStats, final_summary: bool) {
         }
     } else if stats.failed > 0 {
         warn!(
-            "transcription worker summary queued={} completed={} emitted={} empty={} too_short={} failed={} model_not_loaded_failures={} engine_failures={} unsupported_language_failures={} speech_detected_emit_failures={} transcript_update_emit_failures={} max_queue_depth={} processing_ms={} confidence_average={:.2} confidence_count={}",
+            "transcription worker summary queued={} completed={} emitted={} empty={} too_short={} dropped_live_off={} failed={} model_not_loaded_failures={} engine_failures={} unsupported_language_failures={} speech_detected_emit_failures={} transcript_update_emit_failures={} max_queue_depth={} processing_ms={} confidence_average={:.2} confidence_count={}",
             stats.queued,
             stats.completed,
             stats.emitted,
             stats.empty,
             stats.too_short,
+            stats.dropped_live_off,
             stats.failed,
             stats.model_not_loaded_failures,
             stats.engine_failures,
@@ -139,12 +144,13 @@ fn emit_worker_log_snapshot(stats: WorkerLogStats, final_summary: bool) {
         );
     } else {
         debug!(
-            "transcription worker summary queued={} completed={} emitted={} empty={} too_short={} failed={} model_not_loaded_failures={} engine_failures={} unsupported_language_failures={} speech_detected_emit_failures={} transcript_update_emit_failures={} max_queue_depth={} processing_ms={} confidence_average={:.2} confidence_count={}",
+            "transcription worker summary queued={} completed={} emitted={} empty={} too_short={} dropped_live_off={} failed={} model_not_loaded_failures={} engine_failures={} unsupported_language_failures={} speech_detected_emit_failures={} transcript_update_emit_failures={} max_queue_depth={} processing_ms={} confidence_average={:.2} confidence_count={}",
             stats.queued,
             stats.completed,
             stats.emitted,
             stats.empty,
             stats.too_short,
+            stats.dropped_live_off,
             stats.failed,
             stats.model_not_loaded_failures,
             stats.engine_failures,
@@ -172,21 +178,70 @@ pub struct TranscriptUpdate {
     pub audio_start_time: f64, // Seconds from recording start (e.g., 125.3)
     pub audio_end_time: f64,   // Seconds from recording start (e.g., 128.6)
     pub duration: f64,          // Segment duration in seconds (e.g., 3.3)
+    // Live engine that produced this segment (absent for legacy/non-live sources)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
 }
 
 // NOTE: get_transcript_history and get_recording_meeting_name functions
 // have been moved to recording_commands.rs where they have access to RECORDING_MANAGER
 
-/// Optimized parallel transcription task ensuring ZERO chunk loss
+/// Destination for worker events. Implemented for `AppHandle` (Tauri events)
+/// and by tests with a channel, so the pipeline runs without a Tauri app.
+pub(crate) trait EventSink: Clone + Send + Sync + 'static {
+    /// Emit `payload` under `event`; returns false if emitting failed.
+    fn emit_json(&self, event: &str, payload: serde_json::Value) -> bool;
+}
+
+impl<R: Runtime> EventSink for AppHandle<R> {
+    fn emit_json(&self, event: &str, payload: serde_json::Value) -> bool {
+        self.emit(event, payload).is_ok()
+    }
+}
+
+fn language_wire(language: TranscriptLanguage) -> String {
+    match serde_json::to_value(language) {
+        Ok(serde_json::Value::String(s)) => s,
+        _ => String::new(),
+    }
+}
+
+/// Optimized transcription task ensuring ZERO chunk loss. The engine is read
+/// from `slot` each time a chunk is dequeued; chunks dequeued while the slot
+/// is off are dropped (counted, not transcribed).
 pub fn start_transcription_task<R: Runtime>(
+    app: AppHandle<R>,
+    transcription_receiver: tokio::sync::mpsc::UnboundedReceiver<AudioChunk>,
+    slot: LiveEngineSlot,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(run_transcription_pipeline(app, transcription_receiver, slot))
+}
+
+/// Interim start path until the start commands pass a per-session selection:
+/// builds a slot that is On with the engine from the global transcript config
+/// (same `get_or_init_transcription_engine` call the worker used to make),
+/// inside the spawned task so start latency and chunk buffering are unchanged.
+/// On init failure the same `transcription-error` is emitted and the slot
+/// stays Off (chunks are drained and dropped instead of closing the channel).
+pub fn start_legacy_transcription_task<R: Runtime>(
     app: AppHandle<R>,
     transcription_receiver: tokio::sync::mpsc::UnboundedReceiver<AudioChunk>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        info!("Starting transcription worker task");
-
-        let transcription_engine = match super::engine::get_or_init_transcription_engine(&app).await {
-            Ok(engine) => engine,
+        let slot = LiveEngineSlot::new_off();
+        match super::engine::get_or_init_transcription_engine(&app).await {
+            Ok(engine) => {
+                let selection = super::engine::selection_for_legacy_engine(
+                    &engine,
+                    crate::get_language_preference_internal().as_deref(),
+                )
+                .await;
+                slot.set(LiveState::On { selection, engine }, 0.0).await;
+            }
             Err(e) => {
                 error!("Failed to initialize transcription engine");
                 let _ = app.emit("transcription-error", serde_json::json!({
@@ -195,217 +250,255 @@ pub fn start_transcription_task<R: Runtime>(
                     "actionable": true,
                     "phase": "active"
                 }));
-                return;
             }
-        };
+        }
+        run_transcription_pipeline(app, transcription_receiver, slot).await;
+    })
+}
 
-        const NUM_WORKERS: usize = 1;
-        let (work_sender, work_receiver) = tokio::sync::mpsc::unbounded_channel::<AudioChunk>();
-        let work_receiver = Arc::new(tokio::sync::Mutex::new(work_receiver));
-        let chunks_queued = Arc::new(AtomicU64::new(0));
-        let chunks_completed = Arc::new(AtomicU64::new(0));
-        let mut worker_handles = Vec::new();
+pub(crate) async fn run_transcription_pipeline<S: EventSink>(
+    sink: S,
+    transcription_receiver: tokio::sync::mpsc::UnboundedReceiver<AudioChunk>,
+    slot: LiveEngineSlot,
+) {
+    info!("Starting transcription worker task");
 
-        for worker_id in 0..NUM_WORKERS {
-            let engine_clone = match &transcription_engine {
-                TranscriptionEngine::Whisper(e) => TranscriptionEngine::Whisper(e.clone()),
-                TranscriptionEngine::Parakeet(e) => TranscriptionEngine::Parakeet(e.clone()),
-                TranscriptionEngine::Provider(p) => TranscriptionEngine::Provider(p.clone()),
-            };
-            let app_clone = app.clone();
-            let work_receiver_clone = work_receiver.clone();
-            let chunks_completed_clone = chunks_completed.clone();
-            let chunks_queued_clone = chunks_queued.clone();
+    // Single worker keeps chunk order and sequence_id assignment monotonic.
+    const NUM_WORKERS: usize = 1;
+    let (work_sender, work_receiver) = tokio::sync::mpsc::unbounded_channel::<AudioChunk>();
+    let work_receiver = Arc::new(tokio::sync::Mutex::new(work_receiver));
+    let chunks_queued = Arc::new(AtomicU64::new(0));
+    let chunks_completed = Arc::new(AtomicU64::new(0));
+    let mut worker_handles = Vec::new();
 
-            worker_handles.push(tokio::spawn(async move {
-                let mut stats = WorkerLogStats::default();
-                let mut last_summary = Instant::now();
+    for worker_id in 0..NUM_WORKERS {
+        let slot_clone = slot.clone();
+        let sink_clone = sink.clone();
+        let work_receiver_clone = work_receiver.clone();
+        let chunks_completed_clone = chunks_completed.clone();
+        let chunks_queued_clone = chunks_queued.clone();
 
-                while let Some(chunk) = {
-                    let mut receiver = work_receiver_clone.lock().await;
-                    receiver.recv().await
-                } {
-                    stats.queued += 1;
-                    let queued = chunks_queued_clone.load(Ordering::SeqCst);
-                    let completed_before = chunks_completed_clone.load(Ordering::SeqCst);
-                    stats.max_queue_depth = stats
-                        .max_queue_depth
-                        .max(queued.saturating_sub(completed_before));
+        worker_handles.push(tokio::spawn(async move {
+            let mut stats = WorkerLogStats::default();
+            let mut last_summary = Instant::now();
 
-                    let chunk_timestamp = chunk.timestamp;
-                    let chunk_duration = chunk.data.len() as f64 / chunk.sample_rate as f64;
-                    let processing_started = Instant::now();
+            while let Some(chunk) = {
+                let mut receiver = work_receiver_clone.lock().await;
+                receiver.recv().await
+            } {
+                stats.queued += 1;
+                let queued = chunks_queued_clone.load(Ordering::SeqCst);
+                let completed_before = chunks_completed_clone.load(Ordering::SeqCst);
+                stats.max_queue_depth = stats
+                    .max_queue_depth
+                    .max(queued.saturating_sub(completed_before));
 
-                    if !engine_clone.is_model_loaded().await {
-                        stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
-                    } else {
-                        match transcribe_chunk_with_provider(&engine_clone, chunk, &app_clone).await {
-                            Ok((transcript, confidence_opt, is_partial)) => {
-                                if let Some(confidence) = confidence_opt {
-                                    stats.confidence_total += confidence as f64;
-                                    stats.confidence_count += 1;
-                                }
+                let chunk_timestamp = chunk.timestamp;
+                let chunk_duration = chunk.data.len() as f64 / chunk.sample_rate as f64;
+                let processing_started = Instant::now();
 
-                                if should_emit_transcript(&transcript) {
-                                    if SPEECH_DETECTED_EMITTED
-                                        .compare_exchange(
-                                            false,
-                                            true,
-                                            Ordering::SeqCst,
-                                            Ordering::SeqCst,
-                                        )
-                                        .is_ok()
-                                        && app_clone
-                                            .emit(
+                // Snapshot the live engine at dequeue time; the lock is not
+                // held while transcribing, so a swap never waits on a chunk.
+                match slot_clone.current().await {
+                    None => {
+                        // Aggregated in the worker summary (no per-chunk log).
+                        stats.dropped_live_off += 1;
+                    }
+                    Some((selection, engine)) => {
+                        if !engine.is_model_loaded().await {
+                            stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
+                        } else {
+                            let language = selection.whisper_language_hint();
+                            match transcribe_chunk_with_provider(&engine, chunk, language, &sink_clone).await {
+                                Ok((transcript, confidence_opt, is_partial)) => {
+                                    if let Some(confidence) = confidence_opt {
+                                        stats.confidence_total += confidence as f64;
+                                        stats.confidence_count += 1;
+                                    }
+
+                                    if should_emit_transcript(&transcript) {
+                                        if SPEECH_DETECTED_EMITTED
+                                            .compare_exchange(
+                                                false,
+                                                true,
+                                                Ordering::SeqCst,
+                                                Ordering::SeqCst,
+                                            )
+                                            .is_ok()
+                                            && !sink_clone.emit_json(
                                                 "speech-detected",
                                                 serde_json::json!({
                                                     "message": "Speech activity detected"
                                                 }),
                                             )
-                                            .is_err()
-                                    {
-                                        stats.record_failure(WorkerFailureCategory::SpeechDetectedEmit);
-                                    }
+                                        {
+                                            stats.record_failure(WorkerFailureCategory::SpeechDetectedEmit);
+                                        }
 
-                                    let sequence_id =
-                                        SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst);
-                                    let update = TranscriptUpdate {
-                                        text: transcript,
-                                        timestamp: format_current_timestamp(),
-                                        source: "Audio".to_string(),
-                                        sequence_id,
-                                        chunk_start_time: chunk_timestamp,
-                                        is_partial,
-                                        confidence: confidence_opt.unwrap_or(0.85),
-                                        audio_start_time: chunk_timestamp,
-                                        audio_end_time: chunk_timestamp + chunk_duration,
-                                        duration: chunk_duration,
-                                    };
+                                        let sequence_id =
+                                            SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst);
+                                        let update = TranscriptUpdate {
+                                            text: transcript,
+                                            timestamp: format_current_timestamp(),
+                                            source: "Audio".to_string(),
+                                            sequence_id,
+                                            chunk_start_time: chunk_timestamp,
+                                            is_partial,
+                                            confidence: confidence_opt.unwrap_or(0.85),
+                                            audio_start_time: chunk_timestamp,
+                                            audio_end_time: chunk_timestamp + chunk_duration,
+                                            duration: chunk_duration,
+                                            provider: Some(selection.provider.clone()),
+                                            model: Some(selection.model.clone()),
+                                            language: Some(language_wire(selection.language)),
+                                        };
 
-                                    if app_clone.emit("transcript-update", &update).is_ok() {
-                                        stats.emitted += 1;
-                                        #[cfg(debug_assertions)]
-                                        if should_log_transcript_snippet(stats.emitted) {
-                                            debug!(
-                                                "accepted transcript result #{}: {}",
-                                                stats.emitted,
-                                                crate::utils::log_snippet(&update.text, 200)
-                                            );
+                                        let emitted = serde_json::to_value(&update)
+                                            .map(|payload| sink_clone.emit_json("transcript-update", payload))
+                                            .unwrap_or(false);
+                                        if emitted {
+                                            stats.emitted += 1;
+                                            #[cfg(debug_assertions)]
+                                            if should_log_transcript_snippet(stats.emitted) {
+                                                debug!(
+                                                    "accepted transcript result #{}: {}",
+                                                    stats.emitted,
+                                                    crate::utils::log_snippet(&update.text, 200)
+                                                );
+                                            }
+                                        } else {
+                                            stats.record_failure(WorkerFailureCategory::TranscriptUpdateEmit);
                                         }
                                     } else {
-                                        stats.record_failure(WorkerFailureCategory::TranscriptUpdateEmit);
+                                        stats.empty += 1;
                                     }
-                                } else {
-                                    stats.empty += 1;
                                 }
-                            }
-                            Err(TranscriptionError::AudioTooShort { .. }) => {
-                                stats.too_short += 1;
-                            }
-                            Err(TranscriptionError::ModelNotLoaded) => {
-                                stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
-                            }
-                            Err(error @ TranscriptionError::EngineFailed(_)) => {
-                                stats.record_failure(WorkerFailureCategory::EngineFailed);
-                                warn!("Transcription engine failed: {}", error);
-                                let _ =
-                                    app_clone.emit("transcription-warning", error.to_string());
-                            }
-                            Err(error @ TranscriptionError::UnsupportedLanguage(_)) => {
-                                stats.record_failure(WorkerFailureCategory::UnsupportedLanguage);
-                                let _ =
-                                    app_clone.emit("transcription-warning", error.to_string());
+                                Err(TranscriptionError::AudioTooShort { .. }) => {
+                                    stats.too_short += 1;
+                                }
+                                Err(TranscriptionError::ModelNotLoaded) => {
+                                    stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
+                                }
+                                Err(error @ TranscriptionError::EngineFailed(_)) => {
+                                    stats.record_failure(WorkerFailureCategory::EngineFailed);
+                                    warn!("Transcription engine failed: {}", error);
+                                    let _ = sink_clone.emit_json(
+                                        "transcription-warning",
+                                        serde_json::Value::String(error.to_string()),
+                                    );
+                                }
+                                Err(error @ TranscriptionError::UnsupportedLanguage(_)) => {
+                                    stats.record_failure(WorkerFailureCategory::UnsupportedLanguage);
+                                    let _ = sink_clone.emit_json(
+                                        "transcription-warning",
+                                        serde_json::Value::String(error.to_string()),
+                                    );
+                                }
                             }
                         }
                     }
-
-                    stats.total_processing_duration += processing_started.elapsed();
-                    stats.completed += 1;
-                    let completed = chunks_completed_clone.fetch_add(1, Ordering::SeqCst) + 1;
-                    let progress_percentage = if queued > 0 {
-                        (completed as f64 / queued as f64 * 100.0) as u32
-                    } else {
-                        100
-                    };
-                    let _ = app_clone.emit("transcription-progress", serde_json::json!({
-                        "worker_id": worker_id,
-                        "chunks_completed": completed,
-                        "chunks_queued": queued,
-                        "progress_percentage": progress_percentage,
-                        "message": format!("Worker {} processing... ({}/{})", worker_id, completed, queued)
-                    }));
-
-                    if last_summary.elapsed() >= Duration::from_secs(60) {
-                        emit_worker_log_snapshot(stats.snapshot_and_reset(), false);
-                        last_summary = Instant::now();
-                    }
                 }
 
-                emit_worker_log_snapshot(stats.snapshot_and_reset(), true);
-            }));
-        }
+                stats.total_processing_duration += processing_started.elapsed();
+                stats.completed += 1;
+                let completed = chunks_completed_clone.fetch_add(1, Ordering::SeqCst) + 1;
+                let progress_percentage = if queued > 0 {
+                    (completed as f64 / queued as f64 * 100.0) as u32
+                } else {
+                    100
+                };
+                let _ = sink_clone.emit_json("transcription-progress", serde_json::json!({
+                    "worker_id": worker_id,
+                    "chunks_completed": completed,
+                    "chunks_queued": queued,
+                    "progress_percentage": progress_percentage,
+                    "message": format!("Worker {} processing... ({}/{})", worker_id, completed, queued)
+                }));
 
-        let mut receiver = transcription_receiver;
-        while let Some(chunk) = receiver.recv().await {
-            chunks_queued.fetch_add(1, Ordering::SeqCst);
-            if work_sender.send(chunk).is_err() {
-                error!("Failed to send transcription chunk to worker");
-                break;
+                if last_summary.elapsed() >= Duration::from_secs(60) {
+                    emit_worker_log_snapshot(stats.snapshot_and_reset(), false);
+                    last_summary = Instant::now();
+                }
             }
-        }
-        drop(work_sender);
 
-        let total_chunks_queued = chunks_queued.load(Ordering::SeqCst);
-        let _ = app.emit("transcription-queue-complete", serde_json::json!({
-            "total_chunks": total_chunks_queued,
-            "message": format!("{} chunks queued for processing - waiting for completion", total_chunks_queued)
+            emit_worker_log_snapshot(stats.snapshot_and_reset(), true);
         }));
+    }
 
-        for handle in worker_handles {
-            if handle.await.is_err() {
-                error!("Transcription worker panicked");
-            }
+    let mut receiver = transcription_receiver;
+    while let Some(chunk) = receiver.recv().await {
+        chunks_queued.fetch_add(1, Ordering::SeqCst);
+        if work_sender.send(chunk).is_err() {
+            error!("Failed to send transcription chunk to worker");
+            break;
         }
+    }
+    drop(work_sender);
 
-        const MAX_VERIFICATION_ATTEMPTS: u32 = 10;
-        for _ in 0..MAX_VERIFICATION_ATTEMPTS {
-            if chunks_queued.load(Ordering::SeqCst) == chunks_completed.load(Ordering::SeqCst) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+    let total_chunks_queued = chunks_queued.load(Ordering::SeqCst);
+    let _ = sink.emit_json("transcription-queue-complete", serde_json::json!({
+        "total_chunks": total_chunks_queued,
+        "message": format!("{} chunks queued for processing - waiting for completion", total_chunks_queued)
+    }));
+
+    for handle in worker_handles {
+        if handle.await.is_err() {
+            error!("Transcription worker panicked");
         }
+    }
 
-        let final_queued = chunks_queued.load(Ordering::SeqCst);
-        let final_completed = chunks_completed.load(Ordering::SeqCst);
-        if final_queued != final_completed {
-            error!(
-                "Transcription chunk loss detected queued={} completed={}",
-                final_queued, final_completed
-            );
-            let _ = app.emit(
-                "transcript-chunk-loss-detected",
-                serde_json::json!({
-                    "chunks_queued": final_queued,
-                    "chunks_completed": final_completed,
-                    "chunks_lost": final_queued - final_completed,
-                    "message": "Some transcript chunks may have been lost during shutdown"
-                }),
-            );
+    const MAX_VERIFICATION_ATTEMPTS: u32 = 10;
+    for _ in 0..MAX_VERIFICATION_ATTEMPTS {
+        if chunks_queued.load(Ordering::SeqCst) == chunks_completed.load(Ordering::SeqCst) {
+            break;
         }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
-        info!(
-            "Transcription worker task completed queued={} completed={}",
+    let final_queued = chunks_queued.load(Ordering::SeqCst);
+    let final_completed = chunks_completed.load(Ordering::SeqCst);
+    if final_queued != final_completed {
+        error!(
+            "Transcription chunk loss detected queued={} completed={}",
             final_queued, final_completed
         );
-    })
+        let _ = sink.emit_json(
+            "transcript-chunk-loss-detected",
+            serde_json::json!({
+                "chunks_queued": final_queued,
+                "chunks_completed": final_completed,
+                "chunks_lost": final_queued - final_completed,
+                "message": "Some transcript chunks may have been lost during shutdown"
+            }),
+        );
+    }
+
+    info!(
+        "Transcription worker task completed queued={} completed={}",
+        final_queued, final_completed
+    );
+}
+
+fn emit_transcription_error<S: EventSink>(sink: &S, error: &TranscriptionError) {
+    let _ = sink.emit_json(
+        "transcription-error",
+        serde_json::json!({
+            "error": error.to_string(),
+            "userMessage": format!("Transcription failed: {}", error),
+            "actionable": false,
+            "phase": "active"
+        }),
+    );
 }
 
 /// Transcribe audio chunk using the appropriate provider (Whisper, Parakeet, or trait-based)
+/// `language` is the session selection's hint (not the global preference).
 /// Returns: (text, confidence Option, is_partial)
-async fn transcribe_chunk_with_provider<R: Runtime>(
+async fn transcribe_chunk_with_provider<S: EventSink>(
     engine: &TranscriptionEngine,
     chunk: AudioChunk,
-    app: &AppHandle<R>,
+    language: Option<String>,
+    sink: &S,
 ) -> std::result::Result<(String, Option<f32>, bool), TranscriptionError> {
     let speech_samples = if chunk.sample_rate != 16000 {
         crate::audio::audio_processing::resample_audio(&chunk.data, chunk.sample_rate, 16000)
@@ -422,7 +515,6 @@ async fn transcribe_chunk_with_provider<R: Runtime>(
 
     match engine {
         TranscriptionEngine::Whisper(whisper_engine) => {
-            let language = crate::get_language_preference_internal();
             match whisper_engine
                 .transcribe_audio_with_confidence(speech_samples, language)
                 .await
@@ -432,15 +524,7 @@ async fn transcribe_chunk_with_provider<R: Runtime>(
                 }
                 Err(error) => {
                     let transcription_error = TranscriptionError::EngineFailed(error.to_string());
-                    let _ = app.emit(
-                        "transcription-error",
-                        &serde_json::json!({
-                            "error": transcription_error.to_string(),
-                            "userMessage": format!("Transcription failed: {}", transcription_error),
-                            "actionable": false,
-                            "phase": "active"
-                        }),
-                    );
+                    emit_transcription_error(sink, &transcription_error);
                     Err(transcription_error)
                 }
             }
@@ -450,21 +534,12 @@ async fn transcribe_chunk_with_provider<R: Runtime>(
                 Ok(text) => Ok((text.trim().to_string(), None, false)),
                 Err(error) => {
                     let transcription_error = TranscriptionError::EngineFailed(error.to_string());
-                    let _ = app.emit(
-                        "transcription-error",
-                        &serde_json::json!({
-                            "error": transcription_error.to_string(),
-                            "userMessage": format!("Transcription failed: {}", transcription_error),
-                            "actionable": false,
-                            "phase": "active"
-                        }),
-                    );
+                    emit_transcription_error(sink, &transcription_error);
                     Err(transcription_error)
                 }
             }
         }
         TranscriptionEngine::Provider(provider) => {
-            let language = crate::get_language_preference_internal();
             match provider.transcribe(speech_samples, language).await {
                 Ok(result) => Ok((
                     result.text.trim().to_string(),
@@ -472,15 +547,7 @@ async fn transcribe_chunk_with_provider<R: Runtime>(
                     result.is_partial,
                 )),
                 Err(error) => {
-                    let _ = app.emit(
-                        "transcription-error",
-                        &serde_json::json!({
-                            "error": error.to_string(),
-                            "userMessage": format!("Transcription failed: {}", error),
-                            "actionable": false,
-                            "phase": "active"
-                        }),
-                    );
+                    emit_transcription_error(sink, &error);
                     Err(error)
                 }
             }
@@ -559,5 +626,271 @@ fn format_recording_time(seconds: f64) -> String {
             assert_eq!(stats.unsupported_language_failures, 0);
             assert_eq!(stats.speech_detected_emit_failures, 0);
             assert_eq!(stats.transcript_update_emit_failures, 0);
+        }
+
+        // ---- live engine slot integration ----
+
+        use super::super::engine_selection::{EngineSelection, TranscriptLanguage};
+        use super::super::live_slot::test_support::{chunk, FakeProvider};
+        use super::super::live_slot::{LiveEngineSlot, LiveState};
+        use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+
+        #[derive(Clone)]
+        struct ChannelSink(UnboundedSender<(String, serde_json::Value)>);
+
+        impl EventSink for ChannelSink {
+            fn emit_json(&self, event: &str, payload: serde_json::Value) -> bool {
+                self.0.send((event.to_string(), payload)).is_ok()
+            }
+        }
+
+        fn selection(provider: &str, language: TranscriptLanguage) -> EngineSelection {
+            EngineSelection {
+                provider: provider.to_string(),
+                model: format!("{}-model", provider),
+                language,
+            }
+        }
+
+        fn on_with(provider: &str, fake: FakeProvider) -> LiveState {
+            LiveState::On {
+                selection: selection(provider, TranscriptLanguage::En),
+                engine: TranscriptionEngine::Provider(Arc::new(fake)),
+            }
+        }
+
+        struct Harness {
+            chunks: UnboundedSender<AudioChunk>,
+            events: UnboundedReceiver<(String, serde_json::Value)>,
+            handle: tokio::task::JoinHandle<()>,
+            /// Every event seen so far, in order.
+            seen: Vec<(String, serde_json::Value)>,
+        }
+
+        impl Harness {
+            fn start(slot: LiveEngineSlot) -> Self {
+                let (chunk_tx, chunk_rx) = unbounded_channel();
+                let (event_tx, event_rx) = unbounded_channel();
+                let handle = tokio::spawn(run_transcription_pipeline(
+                    ChannelSink(event_tx),
+                    chunk_rx,
+                    slot,
+                ));
+                Self { chunks: chunk_tx, events: event_rx, handle, seen: Vec::new() }
+            }
+
+            /// Wait until `count` more events named `name` have arrived.
+            async fn wait_for(&mut self, name: &str, count: usize) {
+                let mut got = 0;
+                while got < count {
+                    let event = tokio::time::timeout(Duration::from_secs(5), self.events.recv())
+                        .await
+                        .expect("timed out waiting for worker event")
+                        .expect("event channel closed");
+                    if event.0 == name {
+                        got += 1;
+                    }
+                    self.seen.push(event);
+                }
+            }
+
+            async fn send_and_wait(&mut self, id: u64) {
+                self.chunks.send(chunk(id)).unwrap();
+                self.wait_for("transcription-progress", 1).await;
+            }
+
+            /// Close the input, wait for the pipeline to finish, return all updates.
+            async fn finish(mut self) -> Vec<TranscriptUpdate> {
+                drop(self.chunks);
+                tokio::time::timeout(Duration::from_secs(10), self.handle)
+                    .await
+                    .expect("pipeline did not finish")
+                    .expect("pipeline panicked");
+                while let Ok(event) = self.events.try_recv() {
+                    self.seen.push(event);
+                }
+                self.seen
+                    .into_iter()
+                    .filter(|(name, _)| name == "transcript-update")
+                    .map(|(_, payload)| serde_json::from_value(payload).unwrap())
+                    .collect()
+            }
+        }
+
+        fn assert_strictly_increasing(updates: &[TranscriptUpdate]) {
+            for pair in updates.windows(2) {
+                assert!(
+                    pair[0].sequence_id < pair[1].sequence_id,
+                    "sequence ids not strictly increasing: {} then {}",
+                    pair[0].sequence_id,
+                    pair[1].sequence_id
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn off_drops_chunks_and_records_range() {
+            let slot = LiveEngineSlot::new_off();
+            let mut h = Harness::start(slot.clone());
+            for id in 0..3 {
+                h.send_and_wait(id).await;
+            }
+            slot.set(on_with("fake-a", FakeProvider::new("fake-a")), 3.0).await;
+            for id in 3..6 {
+                h.send_and_wait(id).await;
+            }
+            let updates = h.finish().await;
+            let texts: Vec<_> = updates.iter().map(|u| u.text.as_str()).collect();
+            assert_eq!(texts, vec!["chunk-3", "chunk-4", "chunk-5"]);
+            assert_strictly_increasing(&updates);
+            assert_eq!(slot.untranscribed_ranges(6.0), vec![(0.0, 3.0)]);
+        }
+
+        #[tokio::test]
+        async fn toggle_quickly_no_dup_no_loss() {
+            let slot = LiveEngineSlot::new_off();
+            let mut h = Harness::start(slot.clone());
+            let mut expected = Vec::new();
+            for id in 0..20u64 {
+                match id % 4 {
+                    0 => slot.set(on_with("fake-a", FakeProvider::new("fake-a")), id as f64).await,
+                    2 => slot.set(LiveState::Off, id as f64).await,
+                    _ => {}
+                }
+                if id % 4 < 2 {
+                    expected.push(format!("chunk-{}", id));
+                }
+                h.send_and_wait(id).await;
+            }
+            let updates = h.finish().await;
+            let texts: Vec<_> = updates.iter().map(|u| u.text.clone()).collect();
+            assert_eq!(texts, expected, "every on-chunk exactly once, in order");
+            assert_strictly_increasing(&updates);
+            let gaps: Vec<_> = (0..5).map(|k| (4.0 * k as f64 + 2.0, 4.0 * k as f64 + 4.0)).collect();
+            assert_eq!(slot.untranscribed_ranges(20.0), gaps);
+        }
+
+        #[tokio::test]
+        async fn toggle_racing_with_queued_chunks_never_duplicates() {
+            let slot = LiveEngineSlot::new_off();
+            let h = Harness::start(slot.clone());
+            for id in 0..40 {
+                h.chunks.send(chunk(id)).unwrap();
+            }
+            for i in 0..40 {
+                if i % 2 == 0 {
+                    slot.set(on_with("fake-a", FakeProvider::new("fake-a")), i as f64).await;
+                } else {
+                    slot.set(LiveState::Off, i as f64).await;
+                }
+                tokio::task::yield_now().await;
+            }
+            let updates = h.finish().await;
+            assert_strictly_increasing(&updates);
+            let ids: Vec<u64> = updates
+                .iter()
+                .map(|u| u.text.trim_start_matches("chunk-").parse().unwrap())
+                .collect();
+            for pair in ids.windows(2) {
+                assert!(pair[0] < pair[1], "chunk order broken or duplicated: {:?}", ids);
+            }
+        }
+
+        #[tokio::test]
+        async fn switch_mid_flight_keeps_order() {
+            let (started_tx, mut started_rx) = unbounded_channel();
+            let slow_a = FakeProvider {
+                name: "fake-a",
+                delay: Duration::from_millis(300),
+                started: Some(started_tx),
+            };
+            let slot = LiveEngineSlot::new_off();
+            slot.set(on_with("fake-a", slow_a), 0.0).await;
+            let h = Harness::start(slot.clone());
+            for id in 0..6 {
+                h.chunks.send(chunk(id)).unwrap();
+            }
+            // Switch while chunk 2 is in flight on engine A.
+            loop {
+                let (id, _) = tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+                    .await
+                    .expect("engine A never started")
+                    .unwrap();
+                if id == 2 {
+                    break;
+                }
+            }
+            slot.set(on_with("fake-b", FakeProvider::new("fake-b")), 2.0).await;
+
+            let updates = h.finish().await;
+            assert_eq!(updates.len(), 6);
+            assert_strictly_increasing(&updates);
+            for (i, update) in updates.iter().enumerate() {
+                assert_eq!(update.text, format!("chunk-{}", i));
+                let expected = if i <= 2 { "fake-a" } else { "fake-b" };
+                assert_eq!(update.provider.as_deref(), Some(expected), "chunk {}", i);
+            }
+        }
+
+        #[tokio::test]
+        async fn update_carries_engine_fields() {
+            let (started_tx, mut started_rx) = unbounded_channel();
+            let fake = FakeProvider { name: "fake", delay: Duration::ZERO, started: Some(started_tx) };
+            let slot = LiveEngineSlot::new_off();
+            slot.set(
+                LiveState::On {
+                    selection: EngineSelection {
+                        provider: "deepgram".to_string(),
+                        model: "nova-3".to_string(),
+                        language: TranscriptLanguage::ArEn,
+                    },
+                    engine: TranscriptionEngine::Provider(Arc::new(fake)),
+                },
+                0.0,
+            )
+            .await;
+            let mut h = Harness::start(slot);
+            h.send_and_wait(7).await;
+            let raw = h
+                .seen
+                .iter()
+                .find(|(name, _)| name == "transcript-update")
+                .map(|(_, payload)| payload.clone())
+                .expect("transcript-update emitted");
+            assert_eq!(raw["provider"], "deepgram");
+            assert_eq!(raw["model"], "nova-3");
+            assert_eq!(raw["language"], "ar-en");
+
+            let updates = h.finish().await;
+            assert_eq!(updates[0].provider.as_deref(), Some("deepgram"));
+            assert_eq!(updates[0].model.as_deref(), Some("nova-3"));
+            assert_eq!(updates[0].language.as_deref(), Some("ar-en"));
+            assert_eq!(updates[0].text, "chunk-7");
+            // Language hint comes from the selection, not the global preference.
+            let (_, hint) = started_rx.recv().await.unwrap();
+            assert_eq!(hint.as_deref(), Some("ar"));
+        }
+
+        #[test]
+        fn update_omits_absent_engine_fields() {
+            let update = TranscriptUpdate {
+                text: "x".into(),
+                timestamp: "00:00:00".into(),
+                source: "Audio".into(),
+                sequence_id: 1,
+                chunk_start_time: 0.0,
+                is_partial: false,
+                confidence: 0.9,
+                audio_start_time: 0.0,
+                audio_end_time: 1.0,
+                duration: 1.0,
+                provider: None,
+                model: None,
+                language: None,
+            };
+            let value = serde_json::to_value(&update).unwrap();
+            assert!(value.get("provider").is_none());
+            assert!(value.get("model").is_none());
+            assert!(value.get("language").is_none());
         }
     }
