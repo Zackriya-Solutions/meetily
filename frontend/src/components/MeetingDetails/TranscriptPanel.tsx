@@ -32,6 +32,9 @@ interface TranscriptPanelProps {
   // Playback sync props
   activeIndex?: number;
   onSegmentClick?: (timeSec: number) => void;
+
+  /** Show the Arabic translation under English lines (default on). */
+  showTranslation?: boolean;
 }
 
 export function TranscriptPanel({
@@ -54,11 +57,12 @@ export function TranscriptPanel({
   onRefetchTranscripts,
   activeIndex,
   onSegmentClick,
+  showTranslation = true,
 }: TranscriptPanelProps) {
   // Convert transcripts to segments if pagination is not used but we want virtualization
   const convertedSegments = useMemo(() => {
     if (usePagination && segments) {
-      return segments;
+      return showTranslation ? segments : segments.map(s => (s.translation ? { ...s, translation: undefined } : s));
     }
     // Convert transcripts to segments for virtualization
     return transcripts.map(t => ({
@@ -67,8 +71,11 @@ export function TranscriptPanel({
       endTime: t.audio_end_time,
       text: t.text,
       confidence: t.confidence,
+      translation: showTranslation && t.translation?.trim()
+        ? { text: t.translation, status: 'ok' as const }
+        : undefined,
     }));
-  }, [transcripts, usePagination, segments]);
+  }, [transcripts, usePagination, segments, showTranslation]);
 
   return (
     <div className="flex h-full min-w-0 w-full bg-white flex-col relative @container">

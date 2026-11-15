@@ -13,6 +13,8 @@ import { ModelConfig } from '@/components/ModelSettingsModal';
 import { TranscribeNowCard, shouldShowTranscribeNow } from '@/components/MeetingDetails/TranscribeNowCard';
 import { RecordingPlayer } from '@/components/MeetingDetails/RecordingPlayer';
 import { findActiveSegmentIndex, type TimedSegment } from '@/lib/playback';
+import { MeetingTranslationBar, type TranslationLine } from '@/components/MeetingDetails/MeetingTranslationBar';
+import { readShowTranslation, writeShowTranslation } from '@/lib/translation';
 import { useBackgroundTranscription } from '@/hooks/meeting-details/useBackgroundTranscription';
 
 // Custom hooks
@@ -68,6 +70,14 @@ export default function PageContent({
   // Playback sync: click a sentence to seek, highlight the one being played
   const [seekTo, setSeekTo] = useState<{ timeSec: number; nonce: number } | null>(null);
   const [playbackTime, setPlaybackTime] = useState(0);
+
+  // "Show translation": saved per user, on by default
+  const [showTranslation, setShowTranslation] = useState(true);
+  useEffect(() => { setShowTranslation(readShowTranslation()); }, []);
+  const handleShowTranslationChange = (show: boolean) => {
+    setShowTranslation(show);
+    writeShowTranslation(show);
+  };
 
   // Ref to store the modal open function from SummaryGeneratorButtonGroup
   const openModelSettingsRef = useRef<(() => void) | null>(null);
@@ -163,6 +173,12 @@ export default function PageContent({
         })),
     [segments, meetingData.transcripts],
   );
+  const translationLines = useMemo<TranslationLine[]>(
+    () => segments
+      ? segments.map((s) => ({ text: s.text, translated: !!s.translation?.text?.trim() }))
+      : (meetingData.transcripts ?? []).map((t: Transcript) => ({ text: t.text, translated: !!t.translation?.trim() })),
+    [segments, meetingData.transcripts],
+  );
   const activeIndex = useMemo(
     () => findActiveSegmentIndex(timedSegments, playbackTime),
     [timedSegments, playbackTime],
@@ -256,7 +272,15 @@ export default function PageContent({
                 onTimeUpdate={setPlaybackTime}
               />
             )}
+            <MeetingTranslationBar
+              meetingId={meeting.id}
+              lines={translationLines}
+              showTranslation={showTranslation}
+              onShowTranslationChange={handleShowTranslationChange}
+              onTranslated={onRefetchTranscripts}
+            />
             <TranscriptPanel
+              showTranslation={showTranslation}
               activeIndex={activeIndex}
               onSegmentClick={(timeSec) => setSeekTo((prev) => ({ timeSec, nonce: (prev?.nonce ?? 0) + 1 }))}
               transcripts={meetingData.transcripts}

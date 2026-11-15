@@ -126,6 +126,69 @@ export function attachTranslations<T extends { sequence_id?: number }>(
   });
 }
 
+/** Translate a recorded meeting's untranslated English lines (native bounded job). */
+export function translateMeeting(meetingId: string): Promise<void> {
+  return call<void>('translate_meeting', { meetingId });
+}
+
+export function cancelTranslateMeeting(): Promise<void> {
+  return call<void>('cancel_translate_meeting');
+}
+
+/** Payload of `translation-progress` for a post-meeting translation. */
+export interface MeetingTranslationProgress {
+  meeting_id: string;
+  done: number;
+  total: number;
+}
+
+const ARABIC_RANGES: Array<[number, number]> = [
+  [0x0600, 0x06ff], [0x0750, 0x077f], [0x08a0, 0x08ff], [0xfb50, 0xfdff], [0xfe70, 0xfeff],
+];
+const LATIN_RANGES: Array<[number, number]> = [
+  [0x41, 0x5a], [0x61, 0x7a], [0xc0, 0xff], [0x100, 0x24f], [0x1e00, 0x1eff],
+];
+const inRanges = (code: number, ranges: Array<[number, number]>) => ranges.some(([a, b]) => code >= a && code <= b);
+const isLetter = (c: string) => /\p{L}/u.test(c);
+const isArabicLetter = (c: string) => isLetter(c) && inRanges(c.codePointAt(0)!, ARABIC_RANGES);
+const isLatinLetter = (c: string) => {
+  const code = c.codePointAt(0)!;
+  return isLetter(c) && inRanges(code, LATIN_RANGES) && code !== 0xd7 && code !== 0xf7;
+};
+
+/** Mirror of the native `needs_translation`: a predominantly English line of 3+ words. */
+export function needsTranslation(text: string): boolean {
+  let arabic = 0;
+  let latin = 0;
+  for (const c of text) {
+    if (isArabicLetter(c)) arabic += 1;
+    else if (isLatinLetter(c)) latin += 1;
+  }
+  const total = arabic + latin;
+  if (total === 0 || arabic / total >= 0.3) return false;
+  const words = text.split(/\s+/).filter((w) => [...w].some(isLatinLetter)).length;
+  return words >= 3;
+}
+
+const SHOW_TRANSLATION_KEY = 'showTranslation';
+
+/** "Show translation" preference (per user, default on). */
+export function readShowTranslation(): boolean {
+  try {
+    return localStorage.getItem(SHOW_TRANSLATION_KEY) !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+export function writeShowTranslation(show: boolean): void {
+  try {
+    localStorage.setItem(SHOW_TRANSLATION_KEY, show ? 'true' : 'false');
+  } catch {
+    // Preference only: the toggle still works for this page view.
+  }
+}
+
 /** Toast copy for a `translation-error`; the message comes from the native side. */
 export function translationErrorTitle(kind: string): string {
   if (kind === 'auth') return 'Translation turned off';

@@ -508,7 +508,7 @@ async fn prime_live_slot(
 
 /// Build the live translator from the saved translation settings, after the
 /// privacy gate (consent to send transcript text to Anthropic, stored key).
-async fn build_live_translator<R: Runtime>(app: &AppHandle<R>) -> Result<Arc<dyn Translator>, String> {
+pub(crate) async fn build_live_translator<R: Runtime>(app: &AppHandle<R>) -> Result<Arc<dyn Translator>, String> {
     let state = app
         .try_state::<crate::state::AppState>()
         .ok_or("App state not available")?;

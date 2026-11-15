@@ -899,6 +899,8 @@ pub fn run() {
             audio::transcription::engine_selection::commands::save_engine_settings,
             translation::settings::commands::get_translation_settings,
             translation::settings::commands::save_translation_settings,
+            translation::meeting::translate_meeting,
+            translation::meeting::cancel_translate_meeting,
             api::api_save_transcript_config,
             api::api_get_transcript_api_key,
             api::api_delete_meeting,
