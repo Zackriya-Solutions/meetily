@@ -28,6 +28,13 @@ impl TranscriptionMode {
         !matches!(self, Self::RecordOnly)
     }
 
+    /// Whether stopping this session should report transcript processing and unload the
+    /// transcription model. Record-only never loaded a model, and the shared engine may be
+    /// in use by a retranscription job, so it must be left alone.
+    pub fn tears_down_model_on_stop(self) -> bool {
+        self.runs_live_transcription()
+    }
+
     /// Record-only sessions always save audio, since the recording is the only output.
     pub fn effective_auto_save(self, auto_save: bool) -> bool {
         matches!(self, Self::RecordOnly) || auto_save
@@ -68,6 +75,13 @@ mod tests {
         assert!(!TranscriptionMode::RecordOnly.runs_live_transcription());
         assert!(TranscriptionMode::Live.runs_live_transcription());
         assert!(TranscriptionMode::LiveTranslate.runs_live_transcription());
+    }
+
+    #[test]
+    fn only_sessions_that_loaded_a_model_tear_it_down_on_stop() {
+        assert!(!TranscriptionMode::RecordOnly.tears_down_model_on_stop());
+        assert!(TranscriptionMode::Live.tears_down_model_on_stop());
+        assert!(TranscriptionMode::LiveTranslate.tears_down_model_on_stop());
     }
 
     #[test]

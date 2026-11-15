@@ -83,6 +83,11 @@ impl RecordingSaver {
         self.transcription_mode = mode;
     }
 
+    /// Transcription mode of this session
+    pub fn get_transcription_mode(&self) -> super::transcription_mode::TranscriptionMode {
+        self.transcription_mode
+    }
+
     /// Set device information in metadata
     pub fn set_device_info(&mut self, mic_name: Option<String>, sys_name: Option<String>) {
         if let Some(ref mut metadata) = self.metadata {

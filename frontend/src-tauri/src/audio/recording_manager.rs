@@ -547,6 +547,11 @@ impl RecordingManager {
         self.recording_saver.set_transcription_mode(mode);
     }
 
+    /// Transcription mode of this session
+    pub fn get_transcription_mode(&self) -> super::transcription_mode::TranscriptionMode {
+        self.recording_saver.get_transcription_mode()
+    }
+
     /// Add a structured transcript segment to be saved later
     pub fn add_transcript_segment(&self, segment: super::recording_saver::TranscriptSegment) {
         self.recording_saver.add_transcript_segment(segment);
