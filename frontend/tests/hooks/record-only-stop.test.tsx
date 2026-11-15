@@ -227,4 +227,23 @@ describe('record-only stop flow', () => {
     expect(store.has('last_recording_folder_path')).toBe(false);
     expect(store.has('last_recording_meeting_name')).toBe(false);
   });
+
+  test('a recording started while the previous stop is still saving does not drop its folder', async () => {
+    // Live stop: the folder event has arrived; a new recording starts (e.g. from the tray)
+    // during the live wait, before the earlier meeting is saved.
+    store.clear();
+    handlers.clear();
+    store.set('last_recording_transcription_mode', 'live');
+    for (const m of [saveMeeting, getTranscriptionStatus]) m.mockClear();
+    const win = { localStorage: storage, sessionStorage: storage, addEventListener() {}, removeEventListener() {} };
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: win });
+    Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: storage });
+    let handle: (callApi: boolean) => Promise<void> = async () => {};
+    const Probe = () => { handle = useRecordingStop(() => {}, () => {}).handleRecordingStop; return null; };
+    await act(async () => { create(<Probe />); });
+    await act(async () => { await emit('recording-stopped', { folder_path: '/rec/live', meeting_name: 'Live' }); });
+    setTimeout(() => { void emit('recording-started', {}); }, 100);
+    await act(async () => { await handle(true); });
+    expect(saveMeeting.mock.calls[0]?.[2]).toBe('/rec/live');
+  }, 15000);
 });

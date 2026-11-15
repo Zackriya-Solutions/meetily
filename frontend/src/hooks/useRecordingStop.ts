@@ -125,6 +125,9 @@ export function useRecordingStop(
     let unlistenFn: (() => void) | undefined;
     let cancelled = false;
     listen('recording-started', () => {
+      // A stop still saving (e.g. a tray start during the live wait) owns the keys and
+      // clears them itself when it finishes.
+      if (stopInProgressRef.current) return;
       clearStoppedRecordingKeys();
       recordingStoppedDataRef.current = null;
       stoppedEventSeenRef.current = false;
