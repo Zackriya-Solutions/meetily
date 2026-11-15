@@ -2748,6 +2748,27 @@ mod live_start_retranscription_tests {
         }
     }
 
+    fn whisper(model: &str) -> EngineSelection {
+        EngineSelection {
+            provider: "localWhisper".into(),
+            model: model.into(),
+            language: transcription::engine_selection::TranscriptLanguage::Ar,
+        }
+    }
+
+    #[test]
+    fn the_real_conflict_rule_turns_live_off_only_for_another_model() {
+        let batch = whisper("large-v3-turbo");
+        let sink = Sink::default();
+        let other = super::super::retranscription::live_engine_against(Some(&batch), &whisper("small"));
+        assert!(!live_allowed_alongside_retranscription(&sink, other));
+        let same = super::super::retranscription::live_engine_against(Some(&batch), &batch);
+        assert!(live_allowed_alongside_retranscription(&sink, same));
+        let none = super::super::retranscription::live_engine_against(None, &whisper("small"));
+        assert!(live_allowed_alongside_retranscription(&sink, none));
+        assert_eq!(sink.0.lock().unwrap().len(), 1, "one warning, for the conflicting model only");
+    }
+
     #[test]
     fn no_conflict_loads_the_live_engine_silently() {
         let sink = Sink::default();

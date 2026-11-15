@@ -36,8 +36,13 @@ pub fn retranscription_engine() -> Option<EngineSelection> {
 /// Refuse to load `wanted` for live transcription while a retranscription uses
 /// another model of the same local engine. Call under the engine lifecycle lock.
 pub fn check_live_engine_against_retranscription(wanted: &EngineSelection) -> Result<(), String> {
-    match retranscription_engine() {
-        Some(batch) if super::transcription::live_control::local_model_conflict(Some(&batch), wanted) => Err(format!(
+    live_engine_against(retranscription_engine().as_ref(), wanted)
+}
+
+/// The rule behind `check_live_engine_against_retranscription`, for a given batch engine.
+pub(crate) fn live_engine_against(batch: Option<&EngineSelection>, wanted: &EngineSelection) -> Result<(), String> {
+    match batch {
+        Some(batch) if super::transcription::live_control::local_model_conflict(Some(batch), wanted) => Err(format!(
             "A transcription with the {} model '{}' is running. Wait for it to finish, or pick that model.",
             batch.provider, batch.model
         )),
