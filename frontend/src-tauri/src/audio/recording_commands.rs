@@ -1054,6 +1054,12 @@ async fn stop_recording_for_session<R: Runtime>(
 
     let live_slot = manager_for_cleanup.as_ref().map(|m| m.live_slot().clone());
     let live_translation = manager_for_cleanup.as_ref().map(|m| m.live_translation().clone());
+    // Same clock as chunk timestamps and live switches (active time, pauses excluded);
+    // read before the streams stop. Used only if the transcription wait times out.
+    let recording_end = manager_for_cleanup
+        .as_ref()
+        .and_then(|m| m.get_active_recording_duration())
+        .unwrap_or(0.0);
 
     // Emit shutdown progress to frontend
     let _ = app.emit(
@@ -1144,7 +1150,7 @@ async fn stop_recording_for_session<R: Runtime>(
         global_task.take()
     };
 
-    if let Some(task_handle) = transcription_task {
+    if let Some(mut task_handle) = transcription_task {
         info!("⏳ Waiting for ALL transcription chunks to be processed (no timeout - preserving every chunk)");
 
         // Enhanced progress monitoring during shutdown (only while live is on: an off
@@ -1171,22 +1177,21 @@ async fn stop_recording_for_session<R: Runtime>(
             }
         }));
 
-        // Wait up to 10 minutes for transcription completion to prevent indefinite hangs
-        match tokio::time::timeout(
+        // Wait up to 10 minutes for transcription completion to prevent indefinite hangs.
+        // On timeout the worker is aborted (no cloud call or transcript-update after
+        // stop) and the rest of the recording is recorded as an untranscribed range,
+        // so nothing is lost silently: it can be retranscribed from the audio file.
+        if transcription::worker::await_transcription_or_abort(
+            &mut task_handle,
             tokio::time::Duration::from_secs(600), // 10 minutes max
-            task_handle
-        ).await {
-            Ok(Ok(())) => {
-                info!("✅ ALL transcription chunks processed successfully - no data lost");
-            }
-            Ok(Err(e)) => {
-                warn!("⚠️ Transcription task completed with error: {:?}", e);
-                // Continue anyway - the worker may have processed most chunks
-            }
-            Err(_) => {
-                warn!("⏱️ Transcription timeout (10 minutes) reached, continuing shutdown to prevent indefinite hang");
-                // Continue shutdown even on timeout - better to lose some chunks than hang forever
-            }
+            live_slot.as_ref(),
+            recording_end,
+        )
+        .await
+        {
+            info!("✅ ALL transcription chunks processed successfully - no data lost");
+        } else {
+            warn!("⏱️ Transcription timeout (10 minutes) reached: worker aborted, remaining audio marked untranscribed");
         }
 
         // Stop progress monitoring

@@ -273,7 +273,9 @@ pub(crate) async fn run_transcription_pipeline<S: EventSink>(
     let work_receiver = Arc::new(tokio::sync::Mutex::new(work_receiver));
     let chunks_queued = Arc::new(AtomicU64::new(0));
     let chunks_completed = Arc::new(AtomicU64::new(0));
-    let mut worker_handles = Vec::new();
+    // Aborted with this task (stop gave up waiting): no engine call or event
+    // from this session may outlive it.
+    let mut worker_handles = AbortOnDrop(Vec::new());
 
     for worker_id in 0..NUM_WORKERS {
         let slot_clone = slot.clone();
@@ -284,7 +286,7 @@ pub(crate) async fn run_transcription_pipeline<S: EventSink>(
         let fallback_clone = fallback.clone();
         let translation_clone = translation.clone();
 
-        worker_handles.push(tokio::spawn(async move {
+        worker_handles.0.push(tokio::spawn(async move {
             let mut stats = WorkerLogStats::default();
             let mut last_summary = Instant::now();
             // One "no local engine ready" notice per failing streak.
@@ -378,7 +380,7 @@ pub(crate) async fn run_transcription_pipeline<S: EventSink>(
                                         .map(|payload| sink_clone.emit_json("transcript-update", payload))
                                         .unwrap_or(false);
                                     if emitted {
-                                        slot_clone.record_transcribed();
+                                        slot_clone.record_transcribed(chunk_timestamp + chunk_duration);
                                         stats.emitted += 1;
                                         // Live translation: final English lines only,
                                         // after the transcript update went out. An
@@ -408,12 +410,12 @@ pub(crate) async fn run_transcription_pipeline<S: EventSink>(
                                         );
                                     }
                                 } else {
-                                    slot_clone.record_transcribed();
+                                    slot_clone.record_transcribed(chunk_timestamp + chunk_duration);
                                     stats.empty += 1;
                                 }
                             }
                             ChunkOutcome::TooShort => {
-                                slot_clone.record_transcribed();
+                                slot_clone.record_transcribed(chunk_timestamp + chunk_duration);
                                 stats.too_short += 1;
                             }
                             ChunkOutcome::DroppedLiveOff => {
@@ -478,7 +480,7 @@ pub(crate) async fn run_transcription_pipeline<S: EventSink>(
         "message": format!("{} chunks queued for processing - waiting for completion", total_chunks_queued)
     }));
 
-    for handle in worker_handles {
+    for handle in worker_handles.0.iter_mut() {
         if handle.await.is_err() {
             error!("Transcription worker panicked");
         }
@@ -514,6 +516,46 @@ pub(crate) async fn run_transcription_pipeline<S: EventSink>(
         "Transcription worker task completed queued={} completed={}",
         final_queued, final_completed
     );
+}
+
+/// Stop path: wait up to `limit` for the transcription task to drain.
+/// On timeout the task (and its worker) is aborted, so nothing from this
+/// session reaches the cloud or the next session's transcript afterwards, and
+/// the audio after the last finished chunk up to `recording_end` becomes an
+/// untranscribed range (retranscribe later). Returns true when it finished in time.
+pub(crate) async fn await_transcription_or_abort(
+    handle: &mut tokio::task::JoinHandle<()>,
+    limit: Duration,
+    slot: Option<&LiveEngineSlot>,
+    recording_end: f64,
+) -> bool {
+    match tokio::time::timeout(limit, &mut *handle).await {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => {
+            warn!("Transcription task completed with error: {:?}", e);
+            true
+        }
+        Err(_) => {
+            handle.abort();
+            // Let the abort land (drops the worker handles, aborting them too).
+            let _ = (&mut *handle).await;
+            if let Some(slot) = slot {
+                slot.record_unfinished(recording_end);
+            }
+            false
+        }
+    }
+}
+
+/// Aborts every task it holds when dropped (no-op for finished tasks).
+struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
 }
 
 fn emit_transcription_error<S: EventSink>(sink: &S, error: &TranscriptionError) {
@@ -1218,6 +1260,50 @@ fn format_recording_time(seconds: f64) -> String {
             assert_eq!(hint.as_deref(), Some("ar"));
         }
 
+
+        #[tokio::test(start_paused = true)]
+        async fn stop_timeout_aborts_worker_and_records_rest_as_range() {
+            let slot = LiveEngineSlot::new_off();
+            slot.set(on_with("fake-a", FakeProvider::new("fake-a")), 0.0).await;
+            let mut h = Harness::start(slot.clone());
+            h.send_and_wait(0).await;
+            // A cloud call that hangs far past the stop limit.
+            let (started_tx, mut started_rx) = unbounded_channel();
+            let slow = FakeProvider {
+                name: "slow",
+                delay: Duration::from_secs(10_000),
+                started: Some(started_tx),
+            };
+            slot.set(on_with("slow", slow), 1.0).await;
+            h.chunks.send(chunk(1)).unwrap();
+            h.chunks.send(chunk(2)).unwrap();
+            let Harness { chunks, mut events, mut handle, .. } = h;
+            drop(chunks);
+
+            let finished =
+                await_transcription_or_abort(&mut handle, Duration::from_secs(600), Some(&slot), 3.0).await;
+            assert!(!finished, "the stop limit was reached");
+            // Everything after the last completed chunk is a range for retranscription.
+            assert_eq!(slot.untranscribed_ranges(f64::INFINITY), vec![(1.0, 3.0)]);
+
+            // The worker is gone: no more engine calls, no transcript for the old session.
+            tokio::time::sleep(Duration::from_secs(20_000)).await;
+            let mut started = Vec::new();
+            while let Ok((id, _)) = started_rx.try_recv() {
+                started.push(id);
+            }
+            assert_eq!(started, vec![1], "chunk 2 must never reach the engine");
+            let mut late_updates = 0;
+            while let Ok(Some((name, payload))) =
+                tokio::time::timeout(Duration::from_secs(1), events.recv()).await
+            {
+                if name == "transcript-update" && payload["text"] != "chunk-0" {
+                    late_updates += 1;
+                }
+            }
+            assert_eq!(late_updates, 0);
+            assert!(events.recv().await.is_none(), "every worker task (and its sink) is dropped");
+        }
 
         // ---- live failure handling and fallback ----
 

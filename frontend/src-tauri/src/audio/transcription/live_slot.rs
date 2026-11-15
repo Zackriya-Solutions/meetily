@@ -32,17 +32,21 @@ impl LiveState {
 struct GapTracker {
     closed: Vec<(f64, f64)>,
     open: Option<(f64, f64)>,
+    /// End of the latest chunk the worker finished with (transcribed or dropped).
+    last_end: f64,
 }
 
 impl GapTracker {
     fn dropped(&mut self, start: f64, end: f64) {
+        self.last_end = self.last_end.max(end);
         self.open = Some(match self.open {
             Some((s, e)) => (s.min(start), e.max(end)),
             None => (start, end),
         });
     }
 
-    fn transcribed(&mut self) {
+    fn transcribed(&mut self, end: f64) {
+        self.last_end = self.last_end.max(end);
         if let Some(range) = self.open.take() {
             self.closed.push(range);
         }
@@ -161,9 +165,20 @@ impl LiveEngineSlot {
         self.gaps.lock().unwrap_or_else(|e| e.into_inner()).dropped(start, end);
     }
 
-    /// Worker: an engine returned a result for a chunk; closes any open range.
-    pub(crate) fn record_transcribed(&self) {
-        self.gaps.lock().unwrap_or_else(|e| e.into_inner()).transcribed();
+    /// Worker: an engine returned a result for a chunk ending at `end`;
+    /// closes any open range.
+    pub(crate) fn record_transcribed(&self, end: f64) {
+        self.gaps.lock().unwrap_or_else(|e| e.into_inner()).transcribed(end);
+    }
+
+    /// Stop gave up waiting for the worker: everything after the last chunk it
+    /// finished, up to `recording_end`, was never transcribed.
+    pub(crate) fn record_unfinished(&self, recording_end: f64) {
+        let mut gaps = self.gaps.lock().unwrap_or_else(|e| e.into_inner());
+        let from = gaps.last_end;
+        if recording_end > from {
+            gaps.dropped(from, recording_end);
+        }
     }
 
     /// Every `set` call so far, in order.
@@ -371,12 +386,31 @@ mod tests {
         slot.record_dropped(1.0, 2.0);
         slot.record_dropped(2.0, 3.0);
         slot.record_dropped(4.0, 5.0); // silence between drops stays inside the range
-        slot.record_transcribed();
-        slot.record_transcribed();
+        slot.record_transcribed(6.0);
+        slot.record_transcribed(7.0);
         slot.record_dropped(8.0, 9.0);
         assert_eq!(slot.untranscribed_ranges(20.0), vec![(1.0, 5.0), (8.0, 9.0)]);
         // Query does not mutate the open range.
         assert_eq!(slot.untranscribed_ranges(20.0), vec![(1.0, 5.0), (8.0, 9.0)]);
+    }
+
+    #[test]
+    fn unfinished_tail_starts_after_last_completed_chunk() {
+        let slot = LiveEngineSlot::new_off();
+        slot.record_transcribed(2.0);
+        slot.record_unfinished(10.0);
+        assert_eq!(slot.untranscribed_ranges(f64::INFINITY), vec![(2.0, 10.0)]);
+        // An open dropped range merges with the unfinished tail.
+        let slot = LiveEngineSlot::new_off();
+        slot.record_transcribed(1.0);
+        slot.record_dropped(1.0, 3.0);
+        slot.record_unfinished(5.0);
+        assert_eq!(slot.untranscribed_ranges(f64::INFINITY), vec![(1.0, 5.0)]);
+        // Nothing left after the last chunk: no range.
+        let slot = LiveEngineSlot::new_off();
+        slot.record_transcribed(4.0);
+        slot.record_unfinished(4.0);
+        assert!(slot.untranscribed_ranges(f64::INFINITY).is_empty());
     }
 
     #[test]
