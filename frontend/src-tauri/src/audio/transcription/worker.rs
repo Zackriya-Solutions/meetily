@@ -289,8 +289,9 @@ pub(crate) async fn run_transcription_pipeline<S: EventSink>(
         worker_handles.0.push(tokio::spawn(async move {
             let mut stats = WorkerLogStats::default();
             let mut last_summary = Instant::now();
-            // One "no local engine ready" notice per failing streak.
-            let mut fallback_unavailable_warned = false;
+            // Notices are shown once per failing streak; the cloud failure count
+            // drives the circuit breaker.
+            let mut streak = FailureStreak::default();
 
             while let Some(chunk) = {
                 let mut receiver = work_receiver_clone.lock().await;
@@ -322,7 +323,8 @@ pub(crate) async fn run_transcription_pipeline<S: EventSink>(
                             &sink_clone,
                             &slot_clone,
                             fallback_clone.as_ref(),
-                            &mut fallback_unavailable_warned,
+                            &mut streak,
+                            &translation_clone,
                             selection,
                             engine,
                             chunk,
@@ -333,7 +335,6 @@ pub(crate) async fn run_transcription_pipeline<S: EventSink>(
                                 selection,
                                 result: (transcript, confidence_opt, is_partial),
                             } => {
-                                fallback_unavailable_warned = false;
                                 if let Some(confidence) = confidence_opt {
                                     stats.confidence_total += confidence as f64;
                                     stats.confidence_count += 1;
@@ -558,19 +559,45 @@ impl Drop for AbortOnDrop {
     }
 }
 
-fn emit_transcription_error<S: EventSink>(sink: &S, error: &TranscriptionError) {
+/// Consecutive chunks the selected cloud engine may fail on before the session
+/// stops using it: with no local fallback ready live transcription is turned
+/// off (circuit breaker); "other" errors switch to the fallback. A rejected key
+/// (auth) trips at once.
+const CLOUD_FAILURES_BEFORE_SWITCH: u32 = 3;
+
+/// Per-worker failure bookkeeping; reset when the selected engine succeeds.
+#[derive(Default)]
+struct FailureStreak {
+    /// Consecutive chunks the selected cloud engine failed on.
+    cloud_failures: u32,
+    /// "No local engine is ready" shown for this streak.
+    fallback_unavailable_warned: bool,
+    /// Per-chunk failure warning shown for this streak.
+    chunk_warned: bool,
+}
+
+impl FailureStreak {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// A chunk could not be transcribed. A warning, never `transcription-error`
+/// (whose `phase: "active"` makes the UI stop a recording that keeps
+/// capturing). Once per streak; a model that is not loaded stays silent, as in
+/// the original worker.
+fn warn_chunk_failure<S: EventSink>(sink: &S, error: &TranscriptionError, streak: &mut FailureStreak) {
+    if matches!(error, TranscriptionError::ModelNotLoaded) || streak.chunk_warned {
+        return;
+    }
+    streak.chunk_warned = true;
     // Cloud errors carry raw "provider:status" strings: show the friendly text instead.
-    let (error_text, user_message) = match super::cloud::friendly_error(error) {
-        Some(friendly) => (friendly.clone(), format!("Transcription failed: {}", friendly)),
-        None => (error.to_string(), format!("Transcription failed: {}", error)),
-    };
+    let reason = super::cloud::friendly_error(error).unwrap_or_else(|| error.to_string());
     let _ = sink.emit_json(
-        "transcription-error",
+        "transcription-warning",
         serde_json::json!({
-            "error": error_text,
-            "userMessage": user_message,
-            "actionable": false,
-            "phase": "active"
+            "kind": "chunk_failed",
+            "message": format!("Part of the live transcript is missing: {}", reason),
         }),
     );
 }
@@ -626,6 +653,13 @@ fn fallback_message(kind: CloudErrorKind, from: &EngineSelection, to: &EngineSel
     )
 }
 
+fn cloud_stopped_message(kind: CloudErrorKind, from: &EngineSelection) -> String {
+    format!(
+        "{} No local engine is ready, so live transcription was turned off. Transcribe the recording after the meeting to fill the gap.",
+        cloud_failure_reason(kind, &from.provider)
+    )
+}
+
 fn fallback_unavailable_message(kind: CloudErrorKind, from: &EngineSelection) -> String {
     format!(
         "{} No local engine is ready, so part of the live transcript is missing.",
@@ -672,7 +706,8 @@ async fn transcribe_live_chunk<S: EventSink>(
     sink: &S,
     slot: &LiveEngineSlot,
     fallback: &dyn FallbackEngineFactory,
-    fallback_unavailable_warned: &mut bool,
+    streak: &mut FailureStreak,
+    translation: &LiveTranslation,
     selection: EngineSelection,
     engine: TranscriptionEngine,
     chunk: AudioChunk,
@@ -689,14 +724,17 @@ async fn transcribe_live_chunk<S: EventSink>(
 
     let mut error =
         match run_engine(&engine, samples.clone(), selection.whisper_language_hint()).await {
-            Ok(result) => return ChunkOutcome::Done { selection, result },
+            Ok(result) => {
+                streak.reset();
+                return ChunkOutcome::Done { selection, result };
+            }
             Err(TranscriptionError::AudioTooShort { .. }) => return ChunkOutcome::TooShort,
             Err(error) => error,
         };
 
     if !selection.is_cloud() {
         warn!("Live transcription with {} failed: {}", selection.provider, error);
-        emit_transcription_error(sink, &error);
+        warn_chunk_failure(sink, &error, streak);
         return ChunkOutcome::Gap(failure_category(&error));
     }
 
@@ -710,7 +748,10 @@ async fn transcribe_live_chunk<S: EventSink>(
         );
         tokio::time::sleep(wait).await;
         error = match run_engine(&engine, samples.clone(), selection.whisper_language_hint()).await {
-            Ok(result) => return ChunkOutcome::Done { selection, result },
+            Ok(result) => {
+                streak.reset();
+                return ChunkOutcome::Done { selection, result };
+            }
             Err(TranscriptionError::AudioTooShort { .. }) => return ChunkOutcome::TooShort,
             Err(error) => error,
         };
@@ -739,6 +780,13 @@ async fn transcribe_live_chunk<S: EventSink>(
         None => return ChunkOutcome::DroppedLiveOff,
     }
 
+    streak.cloud_failures += 1;
+    let repeated = streak.cloud_failures >= CLOUD_FAILURES_BEFORE_SWITCH;
+    // Auth, transient and rate-limit failures switch the session to the local
+    // engine at once (after the retry); "other" errors (bad request, unreadable
+    // reply) only fall back for this chunk until they repeat.
+    let switch_session = !matches!(kind, CloudErrorKind::Other) || repeated;
+
     let fallback_selection = selection.local_fallback();
     warn!(
         "Cloud engine {} still failing ({}); falling back to {} {}",
@@ -747,25 +795,75 @@ async fn transcribe_live_chunk<S: EventSink>(
     let fallback_engine = match fallback.build(&fallback_selection).await {
         Ok(engine) => engine,
         Err(init_error) => {
-            drop(fallback_guard);
             warn!(
                 "Local fallback {} {} unavailable: {}",
                 fallback_selection.provider, fallback_selection.model, init_error
             );
-            if !*fallback_unavailable_warned {
-                *fallback_unavailable_warned = true;
-                let _ = sink.emit_json(
-                    "transcription-warning",
-                    serde_json::json!({
-                        "kind": "fallback_unavailable",
-                        "from": selection,
-                        "message": fallback_unavailable_message(kind, &selection),
-                    }),
-                );
+            if matches!(kind, CloudErrorKind::Auth) || repeated {
+                // Circuit breaker: stop calling the cloud for this selection.
+                // Following chunks are dropped (ranges) by the live-off path.
+                // Compare-and-swap under the lock, so a user switch still wins.
+                let stopped = slot.replace_if_current(&selection, LiveState::Off, chunk_start).await;
+                let translation_stopped = stopped && translation.on_live_switched(false);
+                drop(fallback_guard);
+                if stopped {
+                    warn!(
+                        "Live transcription with {} turned off after {} failed chunk(s) with no local fallback",
+                        selection.provider, streak.cloud_failures
+                    );
+                    let _ = sink.emit_json(
+                        "live-transcription-changed",
+                        serde_json::json!({ "selection": serde_json::Value::Null }),
+                    );
+                    if translation_stopped {
+                        let _ = sink.emit_json(
+                            crate::translation::session::LIVE_TRANSLATION_CHANGED_EVENT,
+                            serde_json::json!({ "enabled": false }),
+                        );
+                    }
+                    let _ = sink.emit_json(
+                        "transcription-warning",
+                        serde_json::json!({
+                            "kind": "cloud_stopped",
+                            "from": selection,
+                            "message": cloud_stopped_message(kind, &selection),
+                        }),
+                    );
+                }
+            } else {
+                drop(fallback_guard);
+                if !streak.fallback_unavailable_warned {
+                    streak.fallback_unavailable_warned = true;
+                    let _ = sink.emit_json(
+                        "transcription-warning",
+                        serde_json::json!({
+                            "kind": "fallback_unavailable",
+                            "from": selection,
+                            "message": fallback_unavailable_message(kind, &selection),
+                        }),
+                    );
+                }
             }
             return ChunkOutcome::Gap(failure_category(&error));
         }
     };
+
+    if !switch_session {
+        drop(fallback_guard);
+        info!(
+            "Cloud engine {} could not transcribe a chunk; fallback {} used for that chunk only",
+            selection.provider, fallback_selection.provider
+        );
+        return match run_engine(&fallback_engine, samples, fallback_selection.whisper_language_hint()).await {
+            Ok(result) => ChunkOutcome::Done { selection: fallback_selection, result },
+            Err(TranscriptionError::AudioTooShort { .. }) => ChunkOutcome::TooShort,
+            Err(error) => {
+                warn!("Fallback {} failed: {}", fallback_selection.provider, error);
+                warn_chunk_failure(sink, &error, streak);
+                ChunkOutcome::Gap(failure_category(&error))
+            }
+        };
+    }
 
     // Still a compare-and-swap: a toggle that does not take the lock must
     // not be overwritten either.
@@ -813,7 +911,7 @@ async fn transcribe_live_chunk<S: EventSink>(
         Err(TranscriptionError::AudioTooShort { .. }) => ChunkOutcome::TooShort,
         Err(error) => {
             warn!("Fallback {} failed: {}", fallback_selection.provider, error);
-            emit_transcription_error(sink, &error);
+            warn_chunk_failure(sink, &error, streak);
             ChunkOutcome::Gap(failure_category(&error))
         }
     }
@@ -937,16 +1035,19 @@ fn format_recording_time(seconds: f64) -> String {
         }
 
         #[test]
-        fn transcription_error_event_is_friendly_for_cloud_errors() {
+        fn chunk_failure_warning_is_friendly_for_cloud_errors() {
             let (tx, mut rx) = unbounded_channel();
             let sink = ChannelSink(tx);
-            emit_transcription_error(&sink, &TranscriptionError::EngineFailed("deepgram:401".into()));
-            emit_transcription_error(&sink, &TranscriptionError::EngineFailed("whisper crashed".into()));
-            let (_, cloud) = rx.try_recv().unwrap();
-            assert_eq!(cloud["error"], "Deepgram rejected the API key");
-            assert_eq!(cloud["userMessage"], "Transcription failed: Deepgram rejected the API key");
+            let mut streak = FailureStreak::default();
+            warn_chunk_failure(&sink, &TranscriptionError::EngineFailed("deepgram:401".into()), &mut streak);
+            streak.reset();
+            warn_chunk_failure(&sink, &TranscriptionError::EngineFailed("whisper crashed".into()), &mut streak);
+            let (name, cloud) = rx.try_recv().unwrap();
+            assert_eq!(name, "transcription-warning");
+            assert_eq!(cloud["kind"], "chunk_failed");
+            assert_eq!(cloud["message"], "Part of the live transcript is missing: Deepgram rejected the API key");
             let (_, local) = rx.try_recv().unwrap();
-            assert!(local["error"].as_str().unwrap().contains("whisper crashed"));
+            assert!(local["message"].as_str().unwrap().contains("whisper crashed"));
         }
 
         fn selection(provider: &str, language: TranscriptLanguage) -> EngineSelection {
@@ -1670,6 +1771,151 @@ fn format_recording_time(seconds: f64) -> String {
             assert_eq!(slot.untranscribed_ranges(1.0), vec![(0.0, 1.0)]);
             assert!(events_named(&seen, "transcript-gap").is_empty());
             assert!(events_named(&seen, "transcription-warning").is_empty());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn auth_without_fallback_turns_live_off_and_stops_cloud_calls() {
+            let provider = ScriptedProvider::always_failing("deepgram", err(401, None));
+            let calls = provider.calls.clone();
+            let slot = cloud_slot(provider, TranscriptLanguage::ArEn).await;
+            let translation = LiveTranslation::new(Arc::new(|| 0.0));
+            let (translation_tx, _translation_rx) = unbounded_channel();
+            translation
+                .enable(true, Arc::new(RecordingTranslator::default()), ChannelSink(translation_tx))
+                .unwrap();
+            let h = Harness::start_full(slot.clone(), Arc::new(FakeFallback::unavailable()), translation.clone());
+            for id in 0..4 {
+                h.chunks.send(chunk(id)).unwrap();
+            }
+            let seen = h.finish_all().await;
+
+            assert_eq!(calls.lock().unwrap().len(), 1, "no cloud call after the key was rejected");
+            assert!(slot.current().await.is_none(), "live switched off");
+            assert_eq!(slot.engine_changes().last().unwrap().selection, None);
+            let changed = events_named(&seen, "live-transcription-changed");
+            assert_eq!(changed.len(), 1);
+            assert!(changed[0]["selection"].is_null());
+            let warnings = events_named(&seen, "transcription-warning");
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0]["kind"], "cloud_stopped");
+            assert_eq!(
+                warnings[0]["message"],
+                "Deepgram rejected the API key. No local engine is ready, so live transcription was turned off. Transcribe the recording after the meeting to fill the gap."
+            );
+            // Live off turns translation off, like a user switch.
+            assert!(!translation.is_enabled());
+            let translation_changed = events_named(&seen, "live-translation-changed");
+            assert_eq!(translation_changed.len(), 1);
+            assert_eq!(translation_changed[0]["enabled"], false);
+            // Every chunk ends in a range (nothing lost silently).
+            assert_eq!(slot.untranscribed_ranges(4.0), vec![(0.0, 4.0)]);
+            assert!(events_named(&seen, "transcription-error").is_empty());
+            assert_no_raw_cloud_errors(&seen);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn transient_without_fallback_trips_after_three_failed_chunks() {
+            let provider = ScriptedProvider::always_failing("deepgram", err(503, None));
+            let calls = provider.calls.clone();
+            let slot = cloud_slot(provider, TranscriptLanguage::ArEn).await;
+            let h = Harness::start_with(slot.clone(), Arc::new(FakeFallback::unavailable()));
+            for id in 0..6 {
+                h.chunks.send(chunk(id)).unwrap();
+            }
+            let seen = h.finish_all().await;
+
+            let ids: Vec<u64> = calls.lock().unwrap().iter().map(|c| c.0).collect();
+            assert_eq!(ids, vec![0, 0, 1, 1, 2, 2], "three chunks (with their retry), then no more calls");
+            assert!(slot.current().await.is_none());
+            let kinds: Vec<_> = events_named(&seen, "transcription-warning")
+                .iter()
+                .map(|w| w["kind"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(kinds, vec!["fallback_unavailable", "cloud_stopped"]);
+            assert_eq!(events_named(&seen, "live-transcription-changed").len(), 1);
+            assert_eq!(slot.untranscribed_ranges(6.0), vec![(0.0, 6.0)]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn other_error_falls_back_for_that_chunk_only() {
+            // 400 (Other): no retry; the local fallback transcribes this chunk, but the
+            // session keeps the cloud engine for the next one.
+            let provider = ScriptedProvider::scripted("deepgram", vec![Some(err(400, None))]);
+            let slot = cloud_slot(provider, TranscriptLanguage::En).await;
+            let (whisper, _hints) = fake_whisper();
+            let mut h = Harness::start_with(slot.clone(), Arc::new(FakeFallback::ready(whisper)));
+            h.send_and_wait(0).await;
+            h.send_and_wait(1).await;
+            let seen = h.finish_all().await;
+
+            let updates = Harness::updates(&seen);
+            let providers: Vec<_> = updates.iter().map(|u| u.provider.clone().unwrap()).collect();
+            let fallback = deepgram(TranscriptLanguage::En).local_fallback().provider;
+            assert_eq!(providers, vec![fallback, "deepgram".to_string()]);
+            assert_eq!(slot.current().await.unwrap().0, deepgram(TranscriptLanguage::En));
+            assert!(events_named(&seen, "live-transcription-changed").is_empty());
+            assert!(slot.untranscribed_ranges(2.0).is_empty());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn repeated_other_errors_switch_the_session_to_the_fallback() {
+            let provider = ScriptedProvider::always_failing("deepgram", err(400, None));
+            let calls = provider.calls.clone();
+            let slot = cloud_slot(provider, TranscriptLanguage::En).await;
+            let (whisper, _hints) = fake_whisper();
+            let h = Harness::start_with(slot.clone(), Arc::new(FakeFallback::ready(whisper)));
+            for id in 0..5 {
+                h.chunks.send(chunk(id)).unwrap();
+            }
+            let seen = h.finish_all().await;
+
+            assert_eq!(calls.lock().unwrap().len(), 3, "switched after the third failed chunk");
+            let fallback = deepgram(TranscriptLanguage::En).local_fallback();
+            assert_eq!(slot.current().await.unwrap().0, fallback);
+            assert_eq!(events_named(&seen, "live-transcription-changed").len(), 1);
+            assert_eq!(Harness::updates(&seen).len(), 5);
+        }
+
+        #[tokio::test]
+        async fn per_chunk_failures_warn_once_per_streak_and_never_stop_recording() {
+            let provider = ScriptedProvider::scripted(
+                "localWhisper",
+                vec![
+                    Some(TranscriptionError::EngineFailed("whisper crashed".into())),
+                    Some(TranscriptionError::EngineFailed("whisper crashed".into())),
+                    None,
+                    Some(TranscriptionError::ModelNotLoaded),
+                    None,
+                    Some(TranscriptionError::UnsupportedLanguage("xx".into())),
+                ],
+            );
+            let slot = LiveEngineSlot::new_off();
+            slot.set(
+                LiveState::On {
+                    selection: EngineSelection {
+                        provider: "localWhisper".into(),
+                        model: "large-v3-turbo".into(),
+                        language: TranscriptLanguage::Ar,
+                    },
+                    engine: TranscriptionEngine::Provider(Arc::new(provider)),
+                },
+                0.0,
+            )
+            .await;
+            let mut h = Harness::start(slot);
+            for id in 0..6 {
+                h.send_and_wait(id).await;
+            }
+            let seen = h.finish_all().await;
+
+            // `transcription-error` (phase active) makes the UI stop the recording.
+            assert!(events_named(&seen, "transcription-error").is_empty());
+            let warnings = events_named(&seen, "transcription-warning");
+            // Streak 1 (two engine failures): one warning. ModelNotLoaded: silent.
+            // UnsupportedLanguage starts a new streak: one warning.
+            assert_eq!(warnings.len(), 2, "{warnings:?}");
+            assert!(warnings.iter().all(|w| w["kind"] == "chunk_failed"));
+            assert!(warnings[0]["message"].as_str().unwrap().contains("whisper crashed"));
         }
 
         #[tokio::test]

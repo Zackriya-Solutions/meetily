@@ -205,6 +205,18 @@ describe('transcription events', () => {
     expect(toastInfo).not.toHaveBeenCalled();
   });
 
+  test('cloud_stopped and chunk_failed warnings show as warning toasts', async () => {
+    toastWarning.mockClear();
+    toastError.mockClear();
+    await emit('transcription-warning', { kind: 'cloud_stopped', message: 'Live transcription was turned off' });
+    await emit('transcription-warning', { kind: 'chunk_failed', message: 'Part of the live transcript is missing' });
+    expect(toastWarning.mock.calls.map(c => c[0])).toEqual([
+      'Live transcription was turned off',
+      'Part of the live transcript is missing',
+    ]);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
   test('a gap shows a muted line at its position in the transcript', async () => {
     await emit('transcript-gap', { audio_start_time: 2.5, audio_end_time: 4.5 });
     await emit('transcript-gap', { audio_start_time: 2.5, audio_end_time: 4.5 }); // repeated: shown once

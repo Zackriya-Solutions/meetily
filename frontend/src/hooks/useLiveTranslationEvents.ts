@@ -14,6 +14,9 @@ import {
   type TranslationUpdate,
 } from '@/lib/translation';
 
+/** `transcription-warning` kinds shown as warning toasts (Rust: transcription/worker.rs). */
+const WARNING_KINDS = new Set(['fallback_unavailable', 'cloud_stopped', 'chunk_failed']);
+
 interface FallbackWarning {
   kind: string;
   message?: string;
@@ -56,7 +59,8 @@ export function useLiveTranslationEvents() {
     on<FallbackWarning>('transcription-warning', (payload) => {
       if (!payload?.message) return;
       if (payload.kind === 'fallback') toast.info(payload.message);
-      else if (payload.kind === 'fallback_unavailable') toast.warning(payload.message);
+      // Recording continues in every case: these are warnings, never a stop.
+      else if (WARNING_KINDS.has(payload.kind)) toast.warning(payload.message);
     });
     on<TranscriptGap>('transcript-gap', (gap) => {
       if (typeof gap?.audio_start_time !== 'number' || typeof gap?.audio_end_time !== 'number') return;
