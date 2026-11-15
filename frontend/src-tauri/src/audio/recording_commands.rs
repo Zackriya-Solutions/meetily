@@ -517,7 +517,9 @@ async fn build_live_translator<R: Runtime>(app: &AppHandle<R>) -> Result<Arc<dyn
         .get(CLAUDE_TRANSLATION_CONSENT_KEY)
         .copied()
         .unwrap_or(false);
-    let api_key = crate::translation::settings::load_anthropic_api_key(pool).await?;
+    let api_key = crate::database::repositories::setting::SettingsRepository::get_api_key(pool, "claude")
+        .await
+        .map_err(|e| format!("Failed to read API key: {}", e))?;
     match check_translation_ready(&settings, consent, api_key.as_deref())? {
         TranslatorConfig::Claude { api_key, model } => Ok(Arc::new(ClaudeTranslator::new(api_key, model))),
     }
@@ -552,15 +554,20 @@ async fn prepare_start_translation<R: Runtime>(
 /// before the manager is published, so no toggle can race it).
 fn enable_start_translation<R: Runtime>(
     app: &AppHandle<R>,
-    manager: &RecordingManager,
+    manager: &mut RecordingManager,
     translator: Option<Arc<dyn Translator>>,
     live_on: bool,
 ) -> bool {
     let Some(translator) = translator else {
         return false;
     };
-    match manager.live_translation().enable(live_on, translator, app.clone()) {
-        Ok(_) => true,
+    let translation = manager.live_translation().clone();
+    match translation.enable(live_on, translator, app.clone()) {
+        Ok(_) => {
+            // Recorded in the initial metadata.json too (written by start_recording).
+            manager.set_translation_record(translation.used(), translation.changes());
+            true
+        }
         Err(error) => {
             warn!("Live translation not started with the recording: {}", error);
             false
@@ -737,7 +744,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     });
     manager.set_meeting_name(Some(effective_meeting_name));
     prime_live_slot(&mut manager, initial_live).await;
-    let translation_on = enable_start_translation(&app, &manager, start_translator, live_on_at_start);
+    let translation_on = enable_start_translation(&app, &mut manager, start_translator, live_on_at_start);
 
     #[cfg(target_os = "linux")]
     {
@@ -886,7 +893,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     });
     manager.set_meeting_name(Some(effective_meeting_name));
     prime_live_slot(&mut manager, initial_live).await;
-    let translation_on = enable_start_translation(&app, &manager, start_translator, live_on_at_start);
+    let translation_on = enable_start_translation(&app, &mut manager, start_translator, live_on_at_start);
 
     #[cfg(target_os = "linux")]
     {

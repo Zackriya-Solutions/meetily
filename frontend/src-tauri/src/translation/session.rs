@@ -516,13 +516,15 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn turned_off_mid_meeting_still_drains_at_stop() {
+    async fn in_flight_line_survives_live_off_and_stop() {
         let s = session();
         let rec = Recorder::default();
         let slow: Arc<dyn Translator> = Arc::new(Fake { delay: Duration::from_secs(2), error: None });
         s.enable(true, slow, rec.clone()).unwrap();
         assert!(s.forward(1, EN, 0.0));
-        assert!(s.disable());
+        tokio::task::yield_now().await; // line 1 is in flight
+        // Live switched off mid-request: the in-flight line still ends `ok`.
+        assert!(s.on_live_switched(false));
         assert!(!s.forward(2, EN, 1.0));
         s.enable(true, fast(), rec.clone()).unwrap();
         assert!(s.forward(3, EN, 2.0));
