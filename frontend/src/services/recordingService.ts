@@ -7,6 +7,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
+import type { TranscriptionMode } from '@/lib/transcription-mode';
 
 export type StopOutcome = 'stopped' | 'already_stopping' | 'not_active';
 
@@ -87,17 +88,20 @@ export class RecordingService {
    * @param micDeviceName - Microphone device name (null for default)
    * @param systemDeviceName - System audio device name (null for default)
    * @param meetingName - Meeting name/title
+   * @param transcriptionMode - 'live' | 'record_only' | 'live_translate'
    * @returns Promise<void>
    */
   async startRecordingWithDevices(
     micDeviceName: string | null,
     systemDeviceName: string | null,
-    meetingName: string
+    meetingName: string,
+    transcriptionMode: TranscriptionMode
   ): Promise<void> {
     return withStartTimeout(invoke('start_recording_with_devices_and_meeting', {
       micDeviceName,
       systemDeviceName,
-      meetingName
+      meetingName,
+      transcriptionMode
     }));
   }
 

@@ -13,6 +13,17 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import Analytics from '@/lib/analytics';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import type { TranscriptionErrorPayload } from '@/services/transcriptService';
+import {
+  SELECTABLE_MODES,
+  readDefaultTranscriptionMode,
+  writeDefaultTranscriptionMode,
+  type TranscriptionMode,
+} from '@/lib/transcription-mode';
+
+const MODE_LABELS: Partial<Record<TranscriptionMode, string>> = {
+  live: 'Live transcript',
+  record_only: 'Record only',
+};
 
 interface RecordingControlsProps {
   isRecording: boolean;
@@ -49,6 +60,15 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   const isPaused = recordingState.isPaused;
   const isGloballyStopping = recordingState.isStopping;
   const isStartingRecording = recordingState.isStartingRecording;
+
+  const [transcriptionMode, setTranscriptionMode] = useState<TranscriptionMode>('live');
+  useEffect(() => {
+    setTranscriptionMode(readDefaultTranscriptionMode());
+  }, []);
+  const handleModeChange = (mode: TranscriptionMode) => {
+    setTranscriptionMode(mode);
+    writeDefaultTranscriptionMode(mode);
+  };
 
   const [showPlayback, setShowPlayback] = useState(false);
   const [recordingPath, setRecordingPath] = useState<string | null>(null);
@@ -485,6 +505,31 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
               )}
             </>
           )}
+        </div>
+
+        {/* Transcription mode selector (locked while a recording is active) */}
+        <div
+          role="radiogroup"
+          aria-label="Transcription mode"
+          className="flex self-center rounded-full bg-gray-100 p-0.5 text-xs"
+        >
+          {SELECTABLE_MODES.map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              role="radio"
+              aria-checked={transcriptionMode === mode}
+              disabled={isRecording || isStartingRecording}
+              onClick={() => handleModeChange(mode)}
+              className={`rounded-full px-3 py-1 transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
+                transcriptionMode === mode
+                  ? 'bg-white text-gray-900 shadow-sm'
+                  : 'text-gray-600 hover:text-gray-900'
+              }`}
+            >
+              {MODE_LABELS[mode]}
+            </button>
+          ))}
         </div>
 
         {/* Show validation status only */}
