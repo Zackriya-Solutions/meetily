@@ -25,7 +25,7 @@ export interface UseTranscriptRecoveryReturn {
   isLoading: boolean;
   isRecovering: boolean;
   checkForRecoverableTranscripts: () => Promise<void>;
-  recoverMeeting: (meetingId: string) => Promise<{ success: boolean; audioRecoveryStatus?: AudioRecoveryStatus | null; meetingId?: string }>;
+  recoverMeeting: (meetingId: string) => Promise<{ success: boolean; audioRecoveryStatus?: AudioRecoveryStatus | null; meetingId?: string; transcriptCount?: number }>;
   loadMeetingTranscripts: (meetingId: string) => Promise<StoredTranscript[]>;
   deleteRecoverableMeeting: (meetingId: string) => Promise<void>;
 }
@@ -107,7 +107,7 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
   /**
    * Recover a meeting from IndexedDB
    */
-  const recoverMeeting = useCallback(async (meetingId: string): Promise<{ success: boolean; audioRecoveryStatus?: AudioRecoveryStatus | null; meetingId?: string }> => {
+  const recoverMeeting = useCallback(async (meetingId: string): Promise<{ success: boolean; audioRecoveryStatus?: AudioRecoveryStatus | null; meetingId?: string; transcriptCount?: number }> => {
     setIsRecovering(true);
     try {
       // 1. Load meeting metadata
@@ -118,9 +118,6 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
 
       // 2. Load all transcripts
       const transcripts = await loadMeetingTranscripts(meetingId);
-      if (transcripts.length === 0) {
-        throw new Error('No transcripts found for this meeting');
-      }
 
       // 3. Check for folder path
       let folderPath = metadata.folderPath;
@@ -132,6 +129,22 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
           folderPath = await invoke<string>('get_meeting_folder_path');
         } catch (error) {
           folderPath = undefined;
+        }
+      }
+
+      // A record-only meeting has no transcripts: its audio is all there is to recover.
+      const audioOnly = transcripts.length === 0;
+      if (audioOnly) {
+        let hasAudio = false;
+        if (folderPath) {
+          try {
+            hasAudio = await invoke<boolean>('has_audio_checkpoints', { meetingFolder: folderPath });
+          } catch (error) {
+            console.warn('Failed to check audio checkpoints:', error);
+          }
+        }
+        if (!hasAudio) {
+          throw new Error('No transcripts or audio found for this meeting');
         }
       }
 
@@ -159,6 +172,12 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
           estimated_duration_seconds: 0,
           message: 'No folder path available'
         };
+      }
+
+      // Without transcripts, saving only makes sense if the audio came back. Keep the
+      // checkpoints otherwise: they are the only copy of the recording.
+      if (audioOnly && audioRecoveryStatus.status !== 'success' && audioRecoveryStatus.status !== 'partial') {
+        throw new Error(`Could not recover the recording audio: ${audioRecoveryStatus.message || 'unknown error'}`);
       }
 
       // 5. Convert StoredTranscripts to the format expected by storageService
@@ -213,7 +232,8 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
       return {
         success: true,
         audioRecoveryStatus,
-        meetingId: savedMeetingId
+        meetingId: savedMeetingId,
+        transcriptCount: formattedTranscripts.length,
       };
     } catch (error) {
       console.error('Failed to recover meeting:', error);
