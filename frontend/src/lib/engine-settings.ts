@@ -98,11 +98,19 @@ export async function cloudKeyPresence(): Promise<Record<string, boolean>> {
 }
 
 /** Write-only: saves (or with '' clears) a key. Rejects with a short message, never the key. */
+/** Window event fired after a cloud transcription key is saved or removed (pickers refresh). */
+export const TRANSCRIPTION_KEYS_CHANGED_EVENT = 'meetily:transcription-keys-changed';
+
 export async function saveTranscriptionApiKey(provider: string, apiKey: string): Promise<void> {
   try {
     await invoke<void>('save_transcription_api_key', { provider, apiKey });
   } catch (error) {
     throw error instanceof Error ? error : new Error(String(error));
+  }
+  try {
+    window.dispatchEvent(new Event(TRANSCRIPTION_KEYS_CHANGED_EVENT));
+  } catch {
+    // No window (tests / SSR): the pickers still refresh on focus.
   }
 }
 

@@ -27,6 +27,7 @@ import {
   sameSelection,
   setCloudConsent,
   setLiveTranscription,
+  TRANSCRIPTION_KEYS_CHANGED_EVENT,
   updateEngineSettings,
   updateTranslationSettings,
   type EngineSelection,
@@ -85,11 +86,22 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
 
   useEffect(() => { void fetchModels(); }, [fetchModels]);
 
-  // Which cloud keys exist (presence only; the key never reaches the webview).
+  // Which cloud keys exist (presence only; the key never reaches the webview). Read again when
+  // the window regains focus or a key is saved in settings, so a key added meanwhile shows up.
   useEffect(() => {
     let cancelled = false;
-    cloudKeyPresence().then((presence) => { if (!cancelled) setKeys(presence); });
-    return () => { cancelled = true; };
+    const refresh = () => {
+      cloudKeyPresence().then((presence) => { if (!cancelled) setKeys(presence); });
+    };
+    refresh();
+    const win = typeof window !== 'undefined' && typeof window.addEventListener === 'function' ? window : null;
+    win?.addEventListener('focus', refresh);
+    win?.addEventListener(TRANSCRIPTION_KEYS_CHANGED_EVENT, refresh);
+    return () => {
+      cancelled = true;
+      win?.removeEventListener('focus', refresh);
+      win?.removeEventListener(TRANSCRIPTION_KEYS_CHANGED_EVENT, refresh);
+    };
   }, [isRecording]);
 
   // Load on mount and again whenever a recording starts or ends, so mid-meeting toggles

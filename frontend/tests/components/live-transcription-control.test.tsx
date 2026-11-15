@@ -302,6 +302,33 @@ describe('cloud engine in the live picker', () => {
     expect(values()).not.toContain('deepgram:nova-3');
   });
 
+  test('a key saved in settings shows up without remounting (focus or keys-changed)', async () => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    const listeners = new Map<string, Set<() => void>>();
+    const fakeWindow = {
+      addEventListener: (name: string, cb: () => void) => { if (!listeners.has(name)) listeners.set(name, new Set()); listeners.get(name)!.add(cb); },
+      removeEventListener: (name: string, cb: () => void) => { listeners.get(name)?.delete(cb); },
+      dispatchEvent: (event: { type: string }) => { listeners.get(event.type)?.forEach(cb => cb()); return true; },
+    };
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: fakeWindow });
+    try {
+      await render(true);
+      expect(values()).not.toContain('deepgram:nova-3');
+      presence = { deepgram: true };
+      await act(async () => { listeners.get('focus')?.forEach(cb => cb()); await new Promise(r => setTimeout(r, 0)); });
+      expect(values()).toContain('deepgram:nova-3');
+
+      presence = { deepgram: true, openai: true };
+      await act(async () => { listeners.get(engine.TRANSCRIPTION_KEYS_CHANGED_EVENT)?.forEach(cb => cb()); await new Promise(r => setTimeout(r, 0)); });
+      expect(values()).toContain('openai:gpt-4o-transcribe');
+    } finally {
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+      if (original) Object.defineProperty(globalThis, 'window', original);
+      else delete (globalThis as { window?: unknown }).window;
+    }
+  });
+
   test('selecting Deepgram without consent shows consent dialog and reverts on cancel', async () => {
     presence = { deepgram: true };
     await render(true);
