@@ -116,6 +116,19 @@ impl LiveEngineSlot {
         *state = next;
     }
 
+    /// Worker fallback: replace the state only if the slot still holds
+    /// `expected` (so a user switch made while the fallback engine was being
+    /// built wins). Returns true if the state was replaced.
+    pub(crate) async fn replace_if_current(
+        &self,
+        expected: &EngineSelection,
+        next: LiveState,
+        at_audio_time: f64,
+    ) -> bool {
+        let _ = (expected, next, at_audio_time);
+        false
+    }
+
     /// Snapshot of the current engine, or `None` when live transcription is off.
     pub async fn current(&self) -> Option<(EngineSelection, TranscriptionEngine)> {
         match &*self.state.read().await {
@@ -162,6 +175,8 @@ pub(crate) mod test_support {
     use crate::audio::AudioChunk;
     use crate::audio::recording_state::DeviceType;
     use async_trait::async_trait;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::sync::mpsc::UnboundedSender;
 
@@ -198,6 +213,79 @@ pub(crate) mod test_support {
                 confidence: Some(0.9),
                 is_partial: false,
             })
+        }
+
+        async fn is_model_loaded(&self) -> bool {
+            true
+        }
+
+        async fn get_current_model(&self) -> Option<String> {
+            Some(self.name.to_string())
+        }
+
+        fn provider_name(&self) -> &'static str {
+            self.name
+        }
+    }
+
+    /// Fake provider whose calls follow a script: each call pops the next
+    /// entry (`Some(error)` fails, `None` succeeds with "chunk-<id>"); once
+    /// the script is empty every call returns `fallback_outcome`.
+    pub struct ScriptedProvider {
+        pub name: &'static str,
+        script: Mutex<VecDeque<Option<TranscriptionError>>>,
+        fallback_outcome: Option<TranscriptionError>,
+        /// (chunk id, paused-clock instant, language hint) per call.
+        pub calls: Arc<Mutex<Vec<(u64, tokio::time::Instant, Option<String>)>>>,
+    }
+
+    impl ScriptedProvider {
+        pub fn scripted(name: &'static str, script: Vec<Option<TranscriptionError>>) -> Self {
+            Self {
+                name,
+                script: Mutex::new(script.into()),
+                fallback_outcome: None,
+                calls: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        pub fn always_failing(name: &'static str, error: TranscriptionError) -> Self {
+            Self {
+                name,
+                script: Mutex::new(VecDeque::new()),
+                fallback_outcome: Some(error),
+                calls: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl TranscriptionProvider for ScriptedProvider {
+        async fn transcribe(
+            &self,
+            audio: Vec<f32>,
+            language: Option<String>,
+        ) -> Result<TranscriptResult, TranscriptionError> {
+            let id = audio[0] as u64;
+            self.calls
+                .lock()
+                .unwrap()
+                .push((id, tokio::time::Instant::now(), language));
+            let outcome = {
+                let mut script = self.script.lock().unwrap();
+                match script.pop_front() {
+                    Some(entry) => entry,
+                    None => self.fallback_outcome.clone(),
+                }
+            };
+            match outcome {
+                Some(error) => Err(error),
+                None => Ok(TranscriptResult {
+                    text: format!("chunk-{}", id),
+                    confidence: Some(0.9),
+                    is_partial: false,
+                }),
+            }
         }
 
         async fn is_model_loaded(&self) -> bool {
@@ -315,6 +403,28 @@ mod tests {
                 LiveEngineChange { audio_time: 9.0, selection: None },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn replace_if_current_only_swaps_matching_selection() {
+        let slot = LiveEngineSlot::new_off();
+        slot.set(on("deepgram"), 0.0).await;
+        // Matching selection: swapped, recorded, local flag set.
+        assert!(slot.replace_if_current(&sel("deepgram"), on("localWhisper"), 4.0).await);
+        assert_eq!(slot.current().await.unwrap().0.provider, "localWhisper");
+        assert!(slot.ever_loaded_local_model());
+        assert_eq!(
+            slot.engine_changes().last(),
+            Some(&LiveEngineChange { audio_time: 4.0, selection: Some(sel("localWhisper")) })
+        );
+        // Stale expectation (user already switched): untouched.
+        assert!(!slot.replace_if_current(&sel("deepgram"), on("parakeet"), 5.0).await);
+        assert_eq!(slot.current().await.unwrap().0.provider, "localWhisper");
+        assert_eq!(slot.engine_changes().len(), 2);
+        // Off is never replaced.
+        slot.set(LiveState::Off, 6.0).await;
+        assert!(!slot.replace_if_current(&sel("localWhisper"), on("parakeet"), 7.0).await);
+        assert!(slot.current().await.is_none());
     }
 
     #[tokio::test]

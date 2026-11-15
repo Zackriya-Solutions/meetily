@@ -211,6 +211,8 @@ memory-stats = "1.0"
 strsim = "0.10.0"
 futures = "0.3.31"
 wiremock = "0.6"
+# Paused clock (`start_paused`) for deterministic retry-wait tests.
+tokio = { version = "1.32.0", features = ["test-util"] }
 
 [patch.crates-io]
 cpal = { git = "https://github.com/RustAudio/cpal", rev = "51c3b43" }

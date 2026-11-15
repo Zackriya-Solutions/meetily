@@ -3,10 +3,11 @@
 // Parallel transcription worker pool and chunk processing logic.
 
 use super::engine::TranscriptionEngine;
-use super::engine_selection::TranscriptLanguage;
+use super::engine_selection::{EngineSelection, TranscriptLanguage};
 use super::live_slot::LiveEngineSlot;
 use super::provider::TranscriptionError;
 use crate::audio::AudioChunk;
+use async_trait::async_trait;
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -203,6 +204,13 @@ impl<R: Runtime> EventSink for AppHandle<R> {
     }
 }
 
+/// Builds the local fallback engine when a cloud engine keeps failing.
+/// Production wraps `init_engine_for`; tests inject fakes.
+#[async_trait]
+pub(crate) trait FallbackEngineFactory: Send + Sync + 'static {
+    async fn build(&self, selection: &EngineSelection) -> Result<TranscriptionEngine, String>;
+}
+
 fn language_wire(language: TranscriptLanguage) -> String {
     match serde_json::to_value(language) {
         Ok(serde_json::Value::String(s)) => s,
@@ -218,14 +226,32 @@ pub fn start_transcription_task<R: Runtime>(
     transcription_receiver: tokio::sync::mpsc::UnboundedReceiver<AudioChunk>,
     slot: LiveEngineSlot,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(run_transcription_pipeline(app, transcription_receiver, slot))
+    let fallback: Arc<dyn FallbackEngineFactory> = Arc::new(AppFallbackFactory(app.clone()));
+    tokio::spawn(run_transcription_pipeline(app, transcription_receiver, slot, fallback))
+}
+
+/// Production fallback: serialised with user toggles and stop's fence by the
+/// engine lifecycle lock (both touch the shared local engine singletons);
+/// reuses a cached local engine when the same model is already loaded.
+struct AppFallbackFactory<R: Runtime>(AppHandle<R>);
+
+#[async_trait]
+impl<R: Runtime> FallbackEngineFactory for AppFallbackFactory<R> {
+    async fn build(&self, selection: &EngineSelection) -> Result<TranscriptionEngine, String> {
+        let _engine_lifecycle_guard = crate::audio::common::acquire_engine_lifecycle_lock().await;
+        crate::ensure_onnx_runtime_available()
+            .map_err(|error| format!("Speech recognition runtime unavailable: {error:#}"))?;
+        super::engine::init_engine_for(&self.0, selection).await
+    }
 }
 
 pub(crate) async fn run_transcription_pipeline<S: EventSink>(
     sink: S,
     transcription_receiver: tokio::sync::mpsc::UnboundedReceiver<AudioChunk>,
     slot: LiveEngineSlot,
+    fallback: Arc<dyn FallbackEngineFactory>,
 ) {
+    let _ = &fallback;
     info!("Starting transcription worker task");
 
     // Single worker keeps chunk order and sequence_id assignment monotonic.
@@ -599,7 +625,7 @@ fn format_recording_time(seconds: f64) -> String {
 
         use super::super::engine_selection::{EngineSelection, TranscriptLanguage};
         use super::super::live_slot::test_support::{chunk, FakeProvider};
-        use super::super::live_slot::{LiveEngineSlot, LiveState};
+        use super::super::live_slot::{LiveEngineChange, LiveEngineSlot, LiveState};
         use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
         #[derive(Clone)]
@@ -636,12 +662,17 @@ fn format_recording_time(seconds: f64) -> String {
 
         impl Harness {
             fn start(slot: LiveEngineSlot) -> Self {
+                Self::start_with(slot, Arc::new(FakeFallback::unavailable()))
+            }
+
+            fn start_with(slot: LiveEngineSlot, fallback: Arc<dyn FallbackEngineFactory>) -> Self {
                 let (chunk_tx, chunk_rx) = unbounded_channel();
                 let (event_tx, event_rx) = unbounded_channel();
                 let handle = tokio::spawn(run_transcription_pipeline(
                     ChannelSink(event_tx),
                     chunk_rx,
                     slot,
+                    fallback,
                 ));
                 Self { chunks: chunk_tx, events: event_rx, handle, seen: Vec::new() }
             }
@@ -650,7 +681,7 @@ fn format_recording_time(seconds: f64) -> String {
             async fn wait_for(&mut self, name: &str, count: usize) {
                 let mut got = 0;
                 while got < count {
-                    let event = tokio::time::timeout(Duration::from_secs(5), self.events.recv())
+                    let event = tokio::time::timeout(Duration::from_secs(60), self.events.recv())
                         .await
                         .expect("timed out waiting for worker event")
                         .expect("event channel closed");
@@ -667,9 +698,21 @@ fn format_recording_time(seconds: f64) -> String {
             }
 
             /// Close the input, wait for the pipeline to finish, return all updates.
-            async fn finish(mut self) -> Vec<TranscriptUpdate> {
+            async fn finish(self) -> Vec<TranscriptUpdate> {
+                Self::updates(&self.finish_all().await)
+            }
+
+            fn updates(seen: &[(String, serde_json::Value)]) -> Vec<TranscriptUpdate> {
+                seen.iter()
+                    .filter(|(name, _)| name == "transcript-update")
+                    .map(|(_, payload)| serde_json::from_value(payload.clone()).unwrap())
+                    .collect()
+            }
+
+            /// Close the input, wait for the pipeline to finish, return every event.
+            async fn finish_all(mut self) -> Vec<(String, serde_json::Value)> {
                 drop(self.chunks);
-                tokio::time::timeout(Duration::from_secs(10), self.handle)
+                tokio::time::timeout(Duration::from_secs(120), self.handle)
                     .await
                     .expect("pipeline did not finish")
                     .expect("pipeline panicked");
@@ -677,10 +720,6 @@ fn format_recording_time(seconds: f64) -> String {
                     self.seen.push(event);
                 }
                 self.seen
-                    .into_iter()
-                    .filter(|(name, _)| name == "transcript-update")
-                    .map(|(_, payload)| serde_json::from_value(payload).unwrap())
-                    .collect()
             }
         }
 
@@ -898,6 +937,380 @@ fn format_recording_time(seconds: f64) -> String {
             // Language hint comes from the selection, not the global preference.
             let (_, hint) = started_rx.recv().await.unwrap();
             assert_eq!(hint.as_deref(), Some("ar"));
+        }
+
+
+        // ---- live failure handling and fallback ----
+
+        use super::super::cloud::http::status_error;
+        use super::super::cloud::CloudKind;
+        use super::super::live_slot::test_support::ScriptedProvider;
+
+        type Builds = Arc<std::sync::Mutex<Vec<EngineSelection>>>;
+
+        /// Fake fallback factory: hands out `engine` (or fails like a missing
+        /// local model) and records each requested selection. `on_build` runs
+        /// inside `build`, e.g. to simulate a user switch during the model load.
+        struct FakeFallback {
+            engine: Option<TranscriptionEngine>,
+            builds: Builds,
+            on_build: Option<Box<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>>,
+        }
+
+        impl FakeFallback {
+            fn ready(engine: TranscriptionEngine) -> Self {
+                Self { engine: Some(engine), builds: Default::default(), on_build: None }
+            }
+
+            fn unavailable() -> Self {
+                Self { engine: None, builds: Default::default(), on_build: None }
+            }
+        }
+
+        #[async_trait]
+        impl FallbackEngineFactory for FakeFallback {
+            async fn build(&self, selection: &EngineSelection) -> Result<TranscriptionEngine, String> {
+                self.builds.lock().unwrap().push(selection.clone());
+                if let Some(hook) = &self.on_build {
+                    hook().await;
+                }
+                self.engine
+                    .clone()
+                    .ok_or_else(|| "Whisper model 'large-v3-turbo' is not downloaded.".to_string())
+            }
+        }
+
+        const FAKE_KEY: &str = "dg-secret-key-123";
+
+        fn deepgram(language: TranscriptLanguage) -> EngineSelection {
+            EngineSelection {
+                provider: "deepgram".to_string(),
+                model: "nova-3".to_string(),
+                language,
+            }
+        }
+
+        fn err(status: u16, retry_after: Option<&str>) -> TranscriptionError {
+            status_error(CloudKind::Deepgram, status, retry_after)
+        }
+
+        async fn cloud_slot(provider: ScriptedProvider, language: TranscriptLanguage) -> LiveEngineSlot {
+            let slot = LiveEngineSlot::new_off();
+            slot.set(
+                LiveState::On {
+                    selection: deepgram(language),
+                    engine: TranscriptionEngine::Provider(Arc::new(provider)),
+                },
+                0.0,
+            )
+            .await;
+            slot
+        }
+
+        fn fake_whisper() -> (TranscriptionEngine, UnboundedReceiver<(u64, Option<String>)>) {
+            let (tx, rx) = unbounded_channel();
+            let fake = FakeProvider { name: "fake-whisper", delay: Duration::ZERO, started: Some(tx) };
+            (TranscriptionEngine::Provider(Arc::new(fake)), rx)
+        }
+
+        fn events_named<'a>(seen: &'a [(String, serde_json::Value)], name: &str) -> Vec<&'a serde_json::Value> {
+            seen.iter().filter(|(n, _)| n == name).map(|(_, p)| p).collect()
+        }
+
+        /// No event may carry raw cloud error codes or the API key.
+        fn assert_no_raw_cloud_errors(seen: &[(String, serde_json::Value)]) {
+            for (name, payload) in seen {
+                let text = payload.to_string();
+                for needle in ["deepgram:", FAKE_KEY, "Transcription engine failed"] {
+                    assert!(!text.contains(needle), "event {} leaks {:?}: {}", name, needle, text);
+                }
+            }
+        }
+
+        fn call_gaps(calls: &[(u64, tokio::time::Instant, Option<String>)]) -> Vec<Duration> {
+            calls.windows(2).map(|w| w[1].1 - w[0].1).collect()
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn transient_then_success_retries_once() {
+            let provider = ScriptedProvider::scripted("deepgram", vec![Some(err(503, None))]);
+            let calls = provider.calls.clone();
+            let slot = cloud_slot(provider, TranscriptLanguage::En).await;
+            let fallback = Arc::new(FakeFallback::unavailable());
+            let builds = fallback.builds.clone();
+            let mut h = Harness::start_with(slot.clone(), fallback);
+            h.send_and_wait(0).await;
+            let seen = h.finish_all().await;
+
+            let calls = calls.lock().unwrap().clone();
+            assert_eq!(calls.len(), 2, "one retry");
+            assert_eq!(call_gaps(&calls), vec![Duration::from_secs(1)], "waits 1 s before retrying");
+            let updates = Harness::updates(&seen);
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].text, "chunk-0");
+            assert_eq!(updates[0].provider.as_deref(), Some("deepgram"));
+            assert!(builds.lock().unwrap().is_empty(), "no fallback after a successful retry");
+            assert!(events_named(&seen, "transcription-warning").is_empty());
+            assert!(events_named(&seen, "transcription-error").is_empty());
+            assert!(events_named(&seen, "transcript-gap").is_empty());
+            assert_no_raw_cloud_errors(&seen);
+            assert!(slot.untranscribed_ranges(1.0).is_empty());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn rate_limited_waits_retry_after_capped_at_5s() {
+            let provider = ScriptedProvider::scripted(
+                "deepgram",
+                vec![
+                    Some(err(429, Some("2"))), None,  // chunk 0: Retry-After 2 s
+                    Some(err(429, Some("30"))), None, // chunk 1: capped at 5 s
+                    Some(err(429, None)), None,       // chunk 2: no Retry-After -> 1 s
+                ],
+            );
+            let calls = provider.calls.clone();
+            let slot = cloud_slot(provider, TranscriptLanguage::En).await;
+            let mut h = Harness::start_with(slot, Arc::new(FakeFallback::unavailable()));
+            for id in 0..3 {
+                h.send_and_wait(id).await;
+            }
+            let seen = h.finish_all().await;
+            let calls = calls.lock().unwrap().clone();
+            let ids: Vec<u64> = calls.iter().map(|c| c.0).collect();
+            assert_eq!(ids, vec![0, 0, 1, 1, 2, 2]);
+            let gaps = call_gaps(&calls);
+            assert_eq!(gaps[0], Duration::from_secs(2));
+            assert_eq!(gaps[2], Duration::from_secs(5));
+            assert_eq!(gaps[4], Duration::from_secs(1));
+            assert_eq!(Harness::updates(&seen).len(), 3);
+            assert_no_raw_cloud_errors(&seen);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn persistent_failure_falls_back_and_swaps_slot() {
+            let provider = ScriptedProvider::always_failing("deepgram", err(503, None));
+            let calls = provider.calls.clone();
+            let slot = cloud_slot(provider, TranscriptLanguage::En).await;
+            let (whisper, _hints) = fake_whisper();
+            let fallback = Arc::new(FakeFallback::ready(whisper));
+            let builds = fallback.builds.clone();
+            let h = Harness::start_with(slot.clone(), fallback);
+            for id in 0..3 {
+                h.chunks.send(chunk(id)).unwrap();
+            }
+            let seen = h.finish_all().await;
+
+            // Chunk 0: first try + one retry, then the fallback; later chunks
+            // never touch the cloud engine again.
+            let calls = calls.lock().unwrap().clone();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(call_gaps(&calls), vec![Duration::from_secs(1)]);
+            let expected_fallback = deepgram(TranscriptLanguage::En).local_fallback();
+            assert_eq!(*builds.lock().unwrap(), vec![expected_fallback.clone()]);
+
+            let updates = Harness::updates(&seen);
+            let texts: Vec<_> = updates.iter().map(|u| u.text.as_str()).collect();
+            assert_eq!(texts, vec!["chunk-0", "chunk-1", "chunk-2"]);
+            assert_strictly_increasing(&updates);
+            for update in &updates {
+                assert_eq!(update.provider.as_deref(), Some(expected_fallback.provider.as_str()));
+                assert_eq!(update.model.as_deref(), Some(expected_fallback.model.as_str()));
+            }
+
+            // Slot swapped like a user switch, at the failing chunk's start.
+            let (current, _) = slot.current().await.expect("still on");
+            assert_eq!(current, expected_fallback);
+            assert_eq!(
+                slot.engine_changes().last(),
+                Some(&LiveEngineChange { audio_time: 0.0, selection: Some(expected_fallback.clone()) })
+            );
+            assert!(slot.ever_loaded_local_model());
+            assert!(slot.untranscribed_ranges(3.0).is_empty());
+
+            let changed = events_named(&seen, "live-transcription-changed");
+            assert_eq!(changed.len(), 1);
+            assert_eq!(changed[0]["selection"], serde_json::to_value(&expected_fallback).unwrap());
+            let warnings = events_named(&seen, "transcription-warning");
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0]["kind"], "fallback");
+            assert_eq!(warnings[0]["from"], serde_json::to_value(deepgram(TranscriptLanguage::En)).unwrap());
+            assert_eq!(warnings[0]["to"], serde_json::to_value(&expected_fallback).unwrap());
+            assert_eq!(warnings[0]["message"], "Lost connection to Deepgram. Switched to Parakeet.");
+            // The switch is announced before the first fallback transcript.
+            let pos = |name: &str| seen.iter().position(|(n, _)| n == name).unwrap();
+            assert!(pos("live-transcription-changed") < pos("transcript-update"));
+            assert!(events_named(&seen, "transcription-error").is_empty());
+            assert_no_raw_cloud_errors(&seen);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn auth_failure_no_retry_then_fallback() {
+            let provider = ScriptedProvider::always_failing("deepgram", err(401, None));
+            let calls = provider.calls.clone();
+            let slot = cloud_slot(provider, TranscriptLanguage::ArEn).await;
+            let (whisper, _hints) = fake_whisper();
+            let fallback = Arc::new(FakeFallback::ready(whisper));
+            let builds = fallback.builds.clone();
+            let started = tokio::time::Instant::now();
+            let mut h = Harness::start_with(slot.clone(), fallback);
+            h.send_and_wait(0).await;
+            assert_eq!(tokio::time::Instant::now() - started, Duration::ZERO, "no retry wait");
+            let seen = h.finish_all().await;
+
+            assert_eq!(calls.lock().unwrap().len(), 1, "auth errors are not retried");
+            assert_eq!(builds.lock().unwrap().len(), 1);
+            let updates = Harness::updates(&seen);
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].provider.as_deref(), Some("localWhisper"));
+            let warnings = events_named(&seen, "transcription-warning");
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0]["message"], "Deepgram rejected the API key. Switched to Whisper.");
+            assert!(!seen.iter().any(|(_, p)| p.to_string().contains("401")));
+            assert_no_raw_cloud_errors(&seen);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn fallback_unavailable_records_gap_no_loss() {
+            // Chunk 0 fails twice, chunk 1 succeeds, chunks 2 and 3 fail twice each.
+            let e = || Some(err(503, None));
+            let provider = ScriptedProvider::scripted("deepgram", vec![e(), e(), None, e(), e(), e(), e()]);
+            let slot = cloud_slot(provider, TranscriptLanguage::ArEn).await;
+            let fallback = Arc::new(FakeFallback::unavailable());
+            let builds = fallback.builds.clone();
+            let h = Harness::start_with(slot.clone(), fallback);
+            for id in 0..4 {
+                h.chunks.send(chunk(id)).unwrap();
+            }
+            let seen = h.finish_all().await;
+
+            let updates = Harness::updates(&seen);
+            let texts: Vec<_> = updates.iter().map(|u| u.text.as_str()).collect();
+            assert_eq!(texts, vec!["chunk-1"]);
+            assert_eq!(builds.lock().unwrap().len(), 3, "fallback tried for each failed chunk");
+
+            let gaps: Vec<(f64, f64)> = events_named(&seen, "transcript-gap")
+                .iter()
+                .map(|p| (p["audio_start_time"].as_f64().unwrap(), p["audio_end_time"].as_f64().unwrap()))
+                .collect();
+            assert_eq!(gaps, vec![(0.0, 1.0), (2.0, 3.0), (3.0, 4.0)]);
+            let ranges = slot.untranscribed_ranges(4.0);
+            assert_eq!(ranges, vec![(0.0, 1.0), (2.0, 4.0)]);
+            // Review Focus 1: every chunk ends as an update or inside a range.
+            for id in 0..4u64 {
+                let start = id as f64;
+                assert!(
+                    texts.contains(&format!("chunk-{}", id).as_str()) || covered(&ranges, start, start + 1.0),
+                    "chunk {} lost: ranges {:?}",
+                    id,
+                    ranges
+                );
+            }
+            // Slot unchanged: no fallback engine was ready.
+            assert_eq!(slot.current().await.unwrap().0, deepgram(TranscriptLanguage::ArEn));
+            assert!(events_named(&seen, "live-transcription-changed").is_empty());
+            // One readable notice per failing streak (chunk 0, then chunk 2).
+            let warnings = events_named(&seen, "transcription-warning");
+            assert_eq!(warnings.len(), 2);
+            for warning in warnings {
+                assert_eq!(warning["kind"], "fallback_unavailable");
+                assert_eq!(
+                    warning["message"],
+                    "Lost connection to Deepgram. No local engine is ready, so part of the live transcript is missing."
+                );
+            }
+            assert_eq!(events_named(&seen, "transcription-progress").len(), 4);
+            assert_no_raw_cloud_errors(&seen);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn fallback_for_ar_en_uses_whisper_hint_ar() {
+            let provider = ScriptedProvider::always_failing("deepgram", err(401, None));
+            let slot = cloud_slot(provider, TranscriptLanguage::ArEn).await;
+            let (whisper, mut hints) = fake_whisper();
+            let fallback = Arc::new(FakeFallback::ready(whisper));
+            let builds = fallback.builds.clone();
+            let mut h = Harness::start_with(slot, fallback);
+            h.send_and_wait(5).await;
+            let seen = h.finish_all().await;
+
+            let built = builds.lock().unwrap().clone();
+            assert_eq!(built.len(), 1);
+            assert_eq!(built[0].provider, "localWhisper");
+            assert_eq!(built[0].language, TranscriptLanguage::ArEn);
+            // Review Focus 5: the fake Whisper saw the Arabic hint, never en/None.
+            let (id, hint) = hints.recv().await.expect("fallback engine transcribed the chunk");
+            assert_eq!(id, 5);
+            assert_eq!(hint.as_deref(), Some("ar"));
+            let updates = Harness::updates(&seen);
+            assert_eq!(updates[0].language.as_deref(), Some("ar-en"));
+            assert_eq!(updates[0].provider.as_deref(), Some("localWhisper"));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn fallback_does_not_override_user_switch_during_init() {
+            let provider = ScriptedProvider::always_failing("deepgram", err(401, None));
+            let slot = cloud_slot(provider, TranscriptLanguage::En).await;
+            let (whisper, _hints) = fake_whisper();
+            let mut fallback = FakeFallback::ready(whisper);
+            let user_slot = slot.clone();
+            fallback.on_build = Some(Box::new(move || {
+                let slot = user_slot.clone();
+                Box::pin(async move { slot.set(on_with("fake-user", FakeProvider::new("fake-user")), 0.5).await })
+            }));
+            let mut h = Harness::start_with(slot.clone(), Arc::new(fallback));
+            h.send_and_wait(0).await;
+            h.send_and_wait(1).await;
+            let seen = h.finish_all().await;
+
+            assert_eq!(slot.current().await.unwrap().0.provider, "fake-user", "user choice wins");
+            assert!(events_named(&seen, "live-transcription-changed").is_empty());
+            let updates = Harness::updates(&seen);
+            let texts: Vec<_> = updates.iter().map(|u| u.text.as_str()).collect();
+            assert_eq!(texts, vec!["chunk-0", "chunk-1"], "the failed chunk is still transcribed");
+            assert_eq!(updates[1].provider.as_deref(), Some("fake-user"));
+            assert!(slot.untranscribed_ranges(2.0).is_empty());
+        }
+
+        #[tokio::test]
+        async fn local_engine_failures_record_gaps() {
+            // Carried finding: local failures used to end neither as an update
+            // nor in a range. No retry and no fallback for local engines.
+            let provider = ScriptedProvider::scripted(
+                "localWhisper",
+                vec![
+                    Some(TranscriptionError::EngineFailed("whisper crashed".into())),
+                    Some(TranscriptionError::UnsupportedLanguage("xx".into())),
+                    Some(TranscriptionError::ModelNotLoaded),
+                    None,
+                ],
+            );
+            let calls = provider.calls.clone();
+            let slot = LiveEngineSlot::new_off();
+            slot.set(
+                LiveState::On {
+                    selection: EngineSelection {
+                        provider: "localWhisper".into(),
+                        model: "large-v3-turbo".into(),
+                        language: TranscriptLanguage::Ar,
+                    },
+                    engine: TranscriptionEngine::Provider(Arc::new(provider)),
+                },
+                0.0,
+            )
+            .await;
+            let fallback = Arc::new(FakeFallback::unavailable());
+            let builds = fallback.builds.clone();
+            let mut h = Harness::start_with(slot.clone(), fallback);
+            for id in 0..4 {
+                h.send_and_wait(id).await;
+            }
+            let seen = h.finish_all().await;
+
+            assert_eq!(calls.lock().unwrap().len(), 4, "no retries for local engines");
+            assert!(builds.lock().unwrap().is_empty(), "no fallback for local engines");
+            let texts: Vec<_> = Harness::updates(&seen).into_iter().map(|u| u.text).collect();
+            assert_eq!(texts, vec!["chunk-3"]);
+            assert_eq!(events_named(&seen, "transcript-gap").len(), 3);
+            assert_eq!(slot.untranscribed_ranges(4.0), vec![(0.0, 3.0)]);
         }
 
         #[test]

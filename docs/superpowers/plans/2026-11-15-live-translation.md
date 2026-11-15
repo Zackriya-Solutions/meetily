@@ -91,7 +91,8 @@ Rules (exact): context = last 2 `(english, arabic)` pairs; coalesce when queue �
 **Files:** Modify `frontend/src/components/LiveTranscriptionControl.tsx` (enable Translate switch), the live transcript view component(s) rendering `transcript-update` (find via `transcriptService.ts` listeners), `frontend/src/lib/engine-settings.ts` (translation settings + commands); create `frontend/src/lib/translation.ts`.
 - Translate switch: enabled only when live is on (tooltip "Turn on live transcript first"); calls `set_live_translation`; reverts on error with toast; listens to `live-translation-changed`.
 - Under each English line: Arabic text (`dir="rtl" lang="ar"`, muted), "Translating…" when pending, "Translation failed · Retry" when failed (Retry → command `retry_translation(sequence_id)` added in this task on the Rust side, re-queues the line); delay badge from `translation-delay`.
-- [ ] **Step 1: Failing tests:** `translate switch disabled while live off`; `shows arabic under the matching sequence_id`; `pending and failed states render`; `retry calls retry_translation`.
+- Copy button (recording page, `TranscriptContext.copyTranscript`): include each line's Arabic translation on the next line (`    ↳ <arabic>`) when present.
+- [ ] **Step 1: Failing tests:** `copy includes arabic translations under english lines`; `translate switch disabled while live off`; `shows arabic under the matching sequence_id`; `pending and failed states render`; `retry calls retry_translation`.
 - [ ] **Step 2:** RED. **Step 3:** implement; restore stubbed globals. **Step 4:** `bun test tests` + `tsc`. **Step 5:** commit `feat(ui): live Arabic translation under English lines`.
 
 ### Task 5: Persistence during and after recording
