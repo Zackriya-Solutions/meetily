@@ -32,8 +32,12 @@ const PROVIDER_LABELS: Record<string, string> = {
 const LANGUAGES: TranscriptLanguage[] = ['en', 'ar', 'ar-en'];
 
 const optionKey = (s: Pick<EngineSelection, 'provider' | 'model'>) => `${s.provider}:${s.model}`;
-const optionLabel = (s: Pick<EngineSelection, 'provider' | 'model'>) =>
-  `${PROVIDER_LABELS[s.provider] ?? s.provider} (${s.model})`;
+const shortModel = (model: string) =>
+  model.replace(/^ggml-/, '').replace(/\.bin$/, '').replace(/-q\d+_\d+$/, '');
+const optionLabel = (s: Pick<EngineSelection, 'provider' | 'model'>) => {
+  const name = PROVIDER_LABELS[s.provider] ?? s.provider;
+  return s.provider === PROVIDER_PARAKEET ? name : `${name} · ${shortModel(s.model)}`;
+};
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 interface LiveTranscriptionControlProps {
@@ -165,21 +169,26 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
   if (!loaded || !selection) return null;
 
   return (
-    <div className="flex flex-col items-center gap-2 self-center text-xs text-gray-700">
-      <div className="flex flex-wrap items-center justify-center gap-3">
-        <label className="flex items-center gap-2">
-          <Switch
-            aria-label="Live transcript"
-            checked={enabled}
-            disabled={pending || disabled}
-            onCheckedChange={handleToggle}
-          />
-          <span>Live transcript</span>
-        </label>
+    <div className="mt-3 flex w-full max-w-xl flex-wrap items-center justify-center gap-x-4 gap-y-2 rounded-2xl border border-gray-200 bg-gray-50 px-4 py-2 text-sm text-gray-700">
+      <label className="flex cursor-pointer items-center gap-2 font-medium">
+        <Switch
+          aria-label="Live transcript"
+          checked={enabled}
+          disabled={pending || disabled}
+          onCheckedChange={handleToggle}
+        />
+        <span>Live transcript</span>
+      </label>
+      <span className="hidden h-5 w-px bg-gray-200 sm:block" aria-hidden="true" />
+      <div
+        className={`flex items-center gap-2 transition-opacity ${enabled ? '' : 'opacity-60'}`}
+        title={enabled ? undefined : 'Used when live transcript is on'}
+      >
         <select
           aria-label="Engine"
-          className="rounded border border-gray-300 bg-white px-2 py-1 disabled:opacity-60"
+          className="h-8 max-w-[11rem] truncate rounded-lg border border-gray-200 bg-white px-2 text-sm focus:border-blue-400 focus:outline-none disabled:opacity-60"
           value={optionKey(selection)}
+          title={`${PROVIDER_LABELS[selection.provider] ?? selection.provider} (${selection.model})`}
           disabled={pending || disabled}
           onChange={(e) => handleEngine(e.target.value)}
         >
@@ -189,7 +198,7 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
         </select>
         <select
           aria-label="Language"
-          className="rounded border border-gray-300 bg-white px-2 py-1 disabled:opacity-60"
+          className="h-8 rounded-lg border border-gray-200 bg-white px-2 text-sm focus:border-blue-400 focus:outline-none disabled:opacity-60"
           value={selection.language}
           disabled={pending || disabled}
           onChange={(e) => handleLanguage(e.target.value as TranscriptLanguage)}
@@ -198,11 +207,13 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
             <option key={l} value={l}>{LANGUAGE_LABELS[l]}</option>
           ))}
         </select>
-        {pending && <span className="text-gray-500">Switching…</span>}
+        {pending && <span className="text-xs text-gray-500">Switching…</span>}
       </div>
+      <span className="hidden h-5 w-px bg-gray-200 sm:block" aria-hidden="true" />
       <span className="flex items-center gap-2 text-gray-400" title="Coming soon">
         <Switch aria-label="Translate" checked={false} disabled />
-        <span>Translate (Coming soon)</span>
+        <span>Translate</span>
+        <span className="rounded-full bg-gray-200 px-2 py-0.5 text-[11px] text-gray-500">Coming soon</span>
       </span>
     </div>
   );
