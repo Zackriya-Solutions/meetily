@@ -466,6 +466,21 @@ pub(crate) async fn transcribe_and_store(
         return Err(anyhow!("Retranscription cancelled"));
     }
 
+    // Never trade an existing transcript for an empty one (e.g. every segment too
+    // short, or an engine that returned only silence).
+    if transcribed.is_empty() {
+        let (existing,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM transcripts WHERE meeting_id = ?")
+            .bind(meeting_id)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| anyhow!("DB error: {}", e))?;
+        if existing > 0 {
+            return Err(anyhow!(
+                "Transcription produced no text, so the existing transcript was kept"
+            ));
+        }
+    }
+
     let confidence_sum: f32 = transcribed.iter().map(|s| s.confidence).sum();
     info!(
         "Transcription complete: {} of {} segments, avg confidence {:.2}",
@@ -1340,6 +1355,26 @@ mod tests {
             .unwrap();
         assert_eq!(out.len(), 4);
         assert_eq!(fake.max_in_flight.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn empty_result_keeps_existing_transcript() {
+        let pool = db_with_meeting().await;
+        let before = rows(&pool).await;
+        let fake = Arc::new(FakeEngine::new());
+        // Every segment below the engine minimum: the job "succeeds" with no text.
+        let mut segs = speech(3);
+        for seg in &mut segs {
+            seg.samples.truncate(MIN_SEGMENT_SAMPLES - 1);
+        }
+        let err = store(&pool, &fake, &segs, 1).await.unwrap_err();
+        assert!(err.to_string().contains("no text"), "{err}");
+        assert_eq!(rows(&pool).await, before, "existing rows must be untouched");
+
+        // A meeting with no rows yet: an empty result is simply nothing to save.
+        sqlx::query("DELETE FROM transcripts").execute(&pool).await.unwrap();
+        let saved = store(&pool, &fake, &segs, 1).await.unwrap();
+        assert!(saved.is_empty());
     }
 
     #[tokio::test]
