@@ -141,3 +141,46 @@ impl TranscriptsRepository {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    #[tokio::test]
+    async fn save_meeting_with_no_transcripts() {
+        // A single connection keeps the in-memory database alive and shared.
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+
+        let meeting_id = TranscriptsRepository::save_transcript(
+            &pool,
+            "Record only meeting",
+            &[],
+            Some("/recordings/folder".to_string()),
+        )
+        .await
+        .expect("saving an empty transcript list must succeed");
+
+        let (title, folder): (String, Option<String>) =
+            sqlx::query_as("SELECT title, folder_path FROM meetings WHERE id = ?")
+                .bind(&meeting_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(title, "Record only meeting");
+        assert_eq!(folder.as_deref(), Some("/recordings/folder"));
+
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM transcripts WHERE meeting_id = ?")
+                .bind(&meeting_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
+    }
+}
