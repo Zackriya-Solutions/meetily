@@ -198,9 +198,23 @@ export function translationErrorTitle(kind: string): string {
 
 // Whether translation was on while recording; the native state is gone once stop completes.
 let translationOn: boolean | undefined;
+// Bumped on every change, so a slower native read never overwrites a newer value.
+let translationVersion = 0;
 
 export function rememberTranslation(enabled: boolean | undefined): void {
   translationOn = enabled;
+  translationVersion++;
+}
+
+/** Remember whether the recording that just started translates (see rememberLiveSelectionFromNative). */
+export async function rememberTranslationFromNative(): Promise<void> {
+  const version = translationVersion;
+  try {
+    const enabled = (await getLiveTranslationState()) === true;
+    if (version === translationVersion) rememberTranslation(enabled);
+  } catch (error) {
+    console.warn('Could not read the translation state:', errorText(error));
+  }
 }
 
 /**

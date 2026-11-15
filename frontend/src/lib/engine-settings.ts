@@ -138,13 +138,32 @@ export function updateEngineSettings(patch: Partial<EngineSettings>): Promise<En
 
 // What the running recording uses. `undefined` = unknown (e.g. started from the tray).
 let liveSelection: EngineSelection | null | undefined;
+// Bumped on every change, so a slower native read never overwrites a newer value.
+let liveSelectionVersion = 0;
 
 export function rememberLiveSelection(selection: EngineSelection | null): void {
   liveSelection = selection;
+  liveSelectionVersion++;
 }
 
 export function forgetLiveSelection(): void {
   liveSelection = undefined;
+  liveSelectionVersion++;
+}
+
+/**
+ * Remember what the recording that just started uses, asked from Rust (recordings started
+ * from the tray or by Google Meet detection never went through the UI's start). A change
+ * remembered while the query runs (e.g. `live-transcription-changed`) wins.
+ */
+export async function rememberLiveSelectionFromNative(): Promise<void> {
+  const version = liveSelectionVersion;
+  try {
+    const selection = (await getLiveTranscriptionState()) ?? null;
+    if (version === liveSelectionVersion) rememberLiveSelection(selection);
+  } catch (error) {
+    console.warn('Could not read the live transcription state:', error);
+  }
 }
 
 export async function setLiveTranscription(selection: EngineSelection | null): Promise<void> {
@@ -154,7 +173,7 @@ export async function setLiveTranscription(selection: EngineSelection | null): P
     // Tauri rejects with a bare string.
     throw error instanceof Error ? error : new Error(String(error));
   }
-  liveSelection = selection;
+  rememberLiveSelection(selection);
 }
 
 export function getLiveTranscriptionState(): Promise<EngineSelection | null> {

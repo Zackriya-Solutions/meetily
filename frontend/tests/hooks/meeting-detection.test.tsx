@@ -4,6 +4,7 @@ import { act, create } from 'react-test-renderer';
 const modules = [
   '@tauri-apps/api/core', '@tauri-apps/api/event', 'sonner',
   '../../src/contexts/TranscriptContext', '../../src/services/indexedDBService',
+  '../../src/contexts/RecordingStateContext',
 ] as const;
 const originals = await Promise.all(modules.map(async m => [m, { ...await import(m) }] as const));
 const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
@@ -18,11 +19,17 @@ afterAll(() => {
 
 const invokeCalls: Array<[string, any]> = [];
 let stopOutcome = 'stopped';
+let nativeLive: any = null;
+let nativeTranslation = false;
+let liveStateGate: Promise<void> | null = null;
 const invokeMock = mock(async (cmd: string, args?: any) => {
   invokeCalls.push([cmd, args]);
   if (cmd === 'stop_recording') return stopOutcome;
+  if (cmd === 'get_live_transcription_state') { if (liveStateGate) await liveStateGate; return nativeLive; }
+  if (cmd === 'get_live_translation_state') return nativeTranslation;
   return undefined;
 });
+const setStatus = mock((_s: string, _m?: string) => {});
 const handlers = new Map<string, (event: { payload: any }) => unknown>();
 const listen = mock(async (name: string, cb: (event: { payload: any }) => unknown) => {
   handlers.set(name, cb);
@@ -45,8 +52,15 @@ mock.module('@tauri-apps/api/event', () => ({ listen, emit: tauriEmit }));
 mock.module('sonner', () => ({ toast: toastFn }));
 mock.module('../../src/contexts/TranscriptContext', () => ({ useTranscripts: () => ({ clearTranscripts }) }));
 mock.module('../../src/services/indexedDBService', () => ({ indexedDBService: { deleteMeeting } }));
+mock.module('../../src/contexts/RecordingStateContext', () => ({
+  RecordingStatus: { PROCESSING_TRANSCRIPTS: 'processing' },
+  useRecordingState: () => ({ setStatus }),
+}));
 
 const { useMeetingDetection, CANCEL_CLEANUP_DELAY_MS } = await import('../../src/hooks/useMeetingDetection');
+const engine = await import('../../src/lib/engine-settings');
+const translation = await import('../../src/lib/translation');
+const LIVE = { provider: 'deepgram', model: 'nova-3', language: 'ar-en' as const };
 
 const store = new Map<string, string>();
 const storage = {
@@ -64,7 +78,9 @@ async function mount() {
 beforeEach(async () => {
   invokeCalls.length = 0; emitted.length = 0; toastCalls.length = 0; handlers.clear(); store.clear();
   stopOutcome = 'stopped';
-  for (const m of [invokeMock, tauriEmit, clearTranscripts, deleteMeeting, toastFn.error, toastFn.dismiss]) m.mockClear();
+  nativeLive = null; nativeTranslation = false; liveStateGate = null;
+  engine.forgetLiveSelection(); translation.rememberTranslation(undefined);
+  for (const m of [invokeMock, tauriEmit, clearTranscripts, deleteMeeting, toastFn.error, toastFn.dismiss, setStatus]) m.mockClear();
   Object.defineProperty(globalThis, 'window', { configurable: true, value: { sessionStorage: storage } });
   Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: storage });
   await mount();
@@ -145,5 +161,47 @@ describe('meeting detection listener', () => {
     await fire('recording-stopped', {});
     await act(async () => { await new Promise(r => setTimeout(r, CANCEL_CLEANUP_DELAY_MS + 100)); });
     expect(deleteMeeting).toHaveBeenCalledTimes(1);
+  });
+
+  test('a recording started anywhere (tray, Meet) records its live and translation state', async () => {
+    nativeLive = LIVE; nativeTranslation = true;
+    await fire('recording-started', {});
+    await act(async () => { await new Promise(r => setTimeout(r, 0)); });
+    // The native slot is gone by the time the stop flow asks.
+    nativeLive = null; nativeTranslation = false;
+    expect(await engine.takeLiveSelectionAtStop()).toEqual(LIVE);
+    expect(await translation.takeTranslationAtStop()).toBe(true);
+  });
+
+  test('a switch made while the start query is in flight is not overwritten', async () => {
+    let release: () => void = () => {};
+    liveStateGate = new Promise<void>(r => { release = r; });
+    nativeLive = LIVE;
+    await fire('recording-started', {});
+    engine.rememberLiveSelection(null); // live-transcription-changed: turned off
+    release();
+    await act(async () => { await new Promise(r => setTimeout(r, 0)); });
+    expect(await engine.takeLiveSelectionAtStop()).toBeNull();
+  });
+
+  test('a cancelled auto recording forgets its live and translation state', async () => {
+    engine.rememberLiveSelection(LIVE as any);
+    translation.rememberTranslation(true);
+    store.set('indexeddb_current_meeting_id', 'meeting-1');
+    await fire('auto-recording-cancelled');
+    await fire('recording-stopped', {});
+    await act(async () => { await new Promise(r => setTimeout(r, CANCEL_CLEANUP_DELAY_MS + 100)); });
+    nativeLive = 'asked-native' as any;
+    expect(await engine.takeLiveSelectionAtStop()).toBe('asked-native' as any);
+    expect(await translation.takeTranslationAtStop()).toBe(false);
+  });
+
+  test('Meet auto-stop says it is finishing translations before stopping', async () => {
+    nativeLive = LIVE; nativeTranslation = true;
+    await fire('meeting-ended', { name: 'x' });
+    await act(async () => { await new Promise(r => setTimeout(r, 0)); });
+    expect(setStatus).toHaveBeenCalledWith('processing', 'Finishing translations…');
+    const order = invokeCalls.map(c => c[0]);
+    expect(order).toContain('stop_recording');
   });
 });

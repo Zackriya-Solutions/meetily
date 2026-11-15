@@ -1,11 +1,22 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { emit, listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import { useTranscripts } from '@/contexts/TranscriptContext';
 import { indexedDBService } from '@/services/indexedDBService';
-import { getLiveTranscriptionState, rememberLiveSelection } from '@/lib/engine-settings';
-import { getLiveTranslationState, rememberTranslation } from '@/lib/translation';
+import { RecordingStatus, useRecordingState } from '@/contexts/RecordingStateContext';
+import {
+  forgetLiveSelection,
+  getLiveTranscriptionState,
+  rememberLiveSelection,
+  rememberLiveSelectionFromNative,
+} from '@/lib/engine-settings';
+import {
+  FINISHING_TRANSLATIONS_MESSAGE,
+  getLiveTranslationState,
+  rememberTranslation,
+  rememberTranslationFromNative,
+} from '@/lib/translation';
 
 /** How long the "Cancel" button stays on the auto-start toast. */
 export const AUTO_START_TOAST_MS = 5000;
@@ -32,6 +43,9 @@ function errorText(error: unknown): string {
  */
 export function useMeetingDetection(): void {
   const { clearTranscripts } = useTranscripts();
+  const { setStatus } = useRecordingState();
+  const setStatusRef = useRef(setStatus);
+  setStatusRef.current = setStatus;
 
   useEffect(() => {
     let disposed = false;
@@ -111,13 +125,22 @@ export function useMeetingDetection(): void {
           sessionStorage.removeItem('indexeddb_current_meeting_id');
           if (meetingId) await indexedDBService.deleteMeeting(meetingId);
           clearTranscripts();
+          // Nothing of the cancelled recording may decide how the next stop behaves.
+          forgetLiveSelection();
+          rememberTranslation(undefined);
         } catch (error) {
           console.warn('Could not discard the cancelled recording:', error);
         }
       }, CANCEL_CLEANUP_DELAY_MS);
     };
 
-    const onStartedByAnyone = () => { cancelledAt = null; };
+    // Tray and Meet starts never went through the UI's start: ask Rust what this recording uses,
+    // so its stop waits for transcription / translations exactly like a UI start.
+    const onStartedByAnyone = () => {
+      cancelledAt = null;
+      void rememberLiveSelectionFromNative();
+      void rememberTranslationFromNative();
+    };
 
     // Same sequence as the Stop button (RecordingControls) / tray: stop natively, then let the
     // post-processing provider save, transcribe and navigate on `recording-stop-complete`.
@@ -129,7 +152,13 @@ export function useMeetingDetection(): void {
           rememberLiveSelection(await getLiveTranscriptionState());
         } catch { /* keep what was remembered while recording */ }
         try {
-          rememberTranslation(await getLiveTranslationState());
+          const translationOn = await getLiveTranslationState();
+          rememberTranslation(translationOn);
+          // Rust drains queued translations (up to 10 s) inside stop_recording: say so first,
+          // as the Stop button does.
+          if (translationOn) {
+            setStatusRef.current(RecordingStatus.PROCESSING_TRANSCRIPTS, FINISHING_TRANSLATIONS_MESSAGE);
+          }
         } catch { /* keep what the live-translation events left */ }
         const outcome = await invoke<string>('stop_recording', { args: { save_path: '' } });
         if (outcome === 'stopped') await emit('recording-stop-complete', true);
