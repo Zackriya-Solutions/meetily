@@ -72,6 +72,27 @@ pub fn plan_stop(
     }
 }
 
+/// A retranscription job and the live session share the process-wide local
+/// engines: `wanted` may not load while `holder` uses another model of the
+/// same local provider (loading it would unload the holder's model mid-use).
+pub fn local_model_conflict(holder: Option<&EngineSelection>, wanted: &EngineSelection) -> bool {
+    holder.is_some_and(|holder| {
+        !holder.is_cloud()
+            && !wanted.is_cloud()
+            && holder.provider == wanted.provider
+            && holder.model != wanted.model
+    })
+}
+
+/// Stop's unload list without the local provider a running retranscription
+/// (`batch`) uses: that job unloads it itself when it ends.
+pub fn unload_after_stop(unload: Vec<String>, batch: Option<&EngineSelection>) -> Vec<String> {
+    match batch {
+        Some(batch) if !batch.is_cloud() => unload.into_iter().filter(|p| *p != batch.provider).collect(),
+        _ => unload,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,6 +117,28 @@ mod tests {
 
     fn change(at: f64, selection: Option<EngineSelection>) -> LiveEngineChange {
         LiveEngineChange { audio_time: at, selection }
+    }
+
+    #[test]
+    fn batch_and_live_conflict_only_on_another_model_of_the_same_local_engine() {
+        let cloud = sel("deepgram", "nova-3", TranscriptLanguage::ArEn);
+        assert!(local_model_conflict(Some(&whisper("small")), &whisper("large-v3")));
+        assert!(local_model_conflict(Some(&whisper("large-v3")), &whisper("small")));
+        assert!(!local_model_conflict(Some(&whisper("small")), &whisper("small")), "same model is shared");
+        assert!(!local_model_conflict(Some(&parakeet()), &whisper("small")), "different engines");
+        assert!(!local_model_conflict(Some(&cloud), &whisper("small")));
+        assert!(!local_model_conflict(Some(&whisper("small")), &cloud));
+        assert!(!local_model_conflict(None, &whisper("small")));
+    }
+
+    #[test]
+    fn stop_leaves_the_running_retranscription_engine_loaded() {
+        let both = vec!["localWhisper".to_string(), "parakeet".to_string()];
+        assert_eq!(unload_after_stop(both.clone(), Some(&whisper("small"))), vec!["parakeet".to_string()]);
+        assert_eq!(unload_after_stop(both.clone(), Some(&parakeet())), vec!["localWhisper".to_string()]);
+        let cloud = sel("deepgram", "nova-3", TranscriptLanguage::ArEn);
+        assert_eq!(unload_after_stop(both.clone(), Some(&cloud)), both);
+        assert_eq!(unload_after_stop(both.clone(), None), both);
     }
 
     #[test]

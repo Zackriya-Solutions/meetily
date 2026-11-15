@@ -474,6 +474,10 @@ async fn init_live_engine_for_start<R: Runtime>(
         ));
     }
 
+    if let Err(error) = super::retranscription::check_live_engine_against_retranscription(&selection) {
+        emit_startup_error(&error);
+        return Err(error);
+    }
     info!(
         "🔍 Loading live engine before starting recording: provider={}, model={}",
         selection.provider, selection.model
@@ -1261,6 +1265,14 @@ async fn stop_recording_for_session<R: Runtime>(
         stop_plan.unload_providers =
             plan_stop(false, slot.ever_loaded_local_model(), &slot.engine_changes()).unload_providers;
     }
+    // A running retranscription keeps its model; it unloads it when it ends.
+    // Decided and unloaded under the engine lifecycle lock, which the
+    // retranscription holds while it checks and loads its engine.
+    let unload_lifecycle_guard = super::common::acquire_engine_lifecycle_lock().await;
+    stop_plan.unload_providers = transcription::live_control::unload_after_stop(
+        stop_plan.unload_providers,
+        super::retranscription::retranscription_engine().as_ref(),
+    );
 
     // Step 3: Now safely unload the local models after ALL chunks are processed
     if !stop_plan.unload_providers.is_empty() {
@@ -1333,6 +1345,7 @@ async fn stop_recording_for_session<R: Runtime>(
     } else {
         info!("No local transcription model loaded by this session: leaving the engines untouched");
     }
+    drop(unload_lifecycle_guard);
 
     // Step 3.5: Track meeting ended analytics with privacy-safe metadata
     // Extract all data from manager BEFORE any async operations to avoid Send issues
@@ -1595,6 +1608,7 @@ pub async fn set_live_transcription<R: Runtime>(
                 error!("Failed to initialize speech recognition runtime: {error:#}");
                 TRANSCRIPTION_RUNTIME_USER_MESSAGE.to_string()
             })?;
+            super::retranscription::check_live_engine_against_retranscription(next)?;
             let engine = transcription::init_engine_for(&app, next).await?;
             LiveState::On { selection: next.clone(), engine }
         }

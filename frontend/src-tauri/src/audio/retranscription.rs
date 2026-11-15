@@ -23,6 +23,28 @@ static RETRANSCRIPTION_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 /// Global flag to signal cancellation
 static RETRANSCRIPTION_CANCELLED: AtomicBool = AtomicBool::new(false);
 
+/// Engine the running retranscription loaded (set once its engine is ready,
+/// cleared with RETRANSCRIPTION_IN_PROGRESS). The live session checks it before
+/// loading a local model, and stop leaves its provider loaded.
+static RETRANSCRIPTION_ENGINE: std::sync::Mutex<Option<EngineSelection>> = std::sync::Mutex::new(None);
+
+/// Engine of the running retranscription, if it has loaded one.
+pub fn retranscription_engine() -> Option<EngineSelection> {
+    RETRANSCRIPTION_ENGINE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Refuse to load `wanted` for live transcription while a retranscription uses
+/// another model of the same local engine. Call under the engine lifecycle lock.
+pub fn check_live_engine_against_retranscription(wanted: &EngineSelection) -> Result<(), String> {
+    match retranscription_engine() {
+        Some(batch) if super::transcription::live_control::local_model_conflict(Some(&batch), wanted) => Err(format!(
+            "A transcription with the {} model '{}' is running. Wait for it to finish, or pick that model.",
+            batch.provider, batch.model
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// RAII guard for RETRANSCRIPTION_IN_PROGRESS flag
 /// Ensures flag is cleared even if retranscription panics or returns early
 struct RetranscriptionGuard;
@@ -42,6 +64,7 @@ impl RetranscriptionGuard {
 
 impl Drop for RetranscriptionGuard {
     fn drop(&mut self) {
+        *RETRANSCRIPTION_ENGINE.lock().unwrap_or_else(|e| e.into_inner()) = None;
         RETRANSCRIPTION_IN_PROGRESS.store(false, Ordering::SeqCst);
     }
 }
@@ -630,10 +653,25 @@ async fn run_retranscription<R: Runtime>(
 
     emit_progress(&app, &meeting_id, "transcribing", 25, "Loading transcription engine...");
 
-    // Build the engine once (not per-segment).
-    let engine = init_engine_for(&app, &selection)
-        .await
-        .map_err(|e| anyhow!(e))?;
+    // Build the engine once (not per-segment), under the engine lifecycle lock so
+    // it never races a live toggle, recording start or stop's unload. Held only
+    // for the check and the init, never across the job.
+    let engine = {
+        let _engine_lifecycle_guard = super::common::acquire_engine_lifecycle_lock().await;
+        // A live session using another model of the same local engine would lose
+        // its model mid-meeting: refuse before any row is touched.
+        let live = crate::audio::recording_commands::get_live_transcription_state().await;
+        if super::transcription::live_control::local_model_conflict(live.as_ref(), &selection) {
+            let live = live.unwrap_or_else(|| selection.clone());
+            return Err(anyhow!(
+                "Live transcription is using the {} model '{}'. Pick that model, or transcribe after the recording ends.",
+                live.provider, live.model
+            ));
+        }
+        let engine = init_engine_for(&app, &selection).await.map_err(|e| anyhow!(e))?;
+        *RETRANSCRIPTION_ENGINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(selection.clone());
+        engine
+    };
 
     // Split very long segments at silence boundaries for better transcription quality.
     // Hard cuts at arbitrary sample positions lose words at boundaries. Instead, scan
