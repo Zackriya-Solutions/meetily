@@ -34,6 +34,12 @@ export interface VirtualizedTranscriptViewProps {
     totalCount?: number;
     loadedCount?: number;
     onLoadMore?: () => void;
+
+    // Playback sync (meeting details)
+    /** Index of the segment currently being played (highlighted) */
+    activeIndex?: number;
+    /** Called with a segment's start time (seconds) when it is clicked */
+    onSegmentClick?: (timeSec: number) => void;
 }
 
 // Threshold for enabling virtualization (below this, use simple rendering)
@@ -71,6 +77,8 @@ const TranscriptSegment = memo(function TranscriptSegment({
     confidence,
     isStreaming,
     showConfidence,
+    isActive,
+    onClick,
 }: {
     id: string;
     timestamp: number;
@@ -78,11 +86,17 @@ const TranscriptSegment = memo(function TranscriptSegment({
     confidence?: number;
     isStreaming: boolean;
     showConfidence: boolean;
+    isActive?: boolean;
+    onClick?: () => void;
 }) {
     const displayText = cleanStopWords(text) || (text.trim() === '' ? '[Silence]' : text);
 
     return (
-        <div id={`segment-${id}`} className="mb-3">
+        <div
+            id={`segment-${id}`}
+            className={`mb-3 rounded-md ${isActive ? 'bg-blue-50 ring-1 ring-blue-200' : ''} ${onClick ? 'cursor-pointer hover:bg-gray-50' : ''}`}
+            onClick={onClick}
+        >
             <div className="flex items-start gap-2">
                 <Tooltip>
                     <TooltipTrigger>
@@ -124,6 +138,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     totalCount = 0,
     loadedCount = 0,
     onLoadMore,
+    activeIndex = -1,
+    onSegmentClick,
 }) => {
     // Create scroll ref first - shared between virtualizer and auto-scroll hook
     const scrollRef = useRef<HTMLDivElement>(null);
@@ -220,6 +236,41 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
         return () => scrollElement.removeEventListener('scroll', handleScroll);
     }, [onLoadMore, hasMore, isLoadingMore, isRecording]);
 
+    // Follow playback: keep the active segment in view unless the user scrolled recently
+    const lastUserScrollRef = useRef(0);
+    useEffect(() => {
+        const el = scrollRef.current;
+        if (!el) return;
+        const mark = () => { lastUserScrollRef.current = Date.now(); };
+        el.addEventListener('wheel', mark, { passive: true });
+        el.addEventListener('touchmove', mark, { passive: true });
+        el.addEventListener('keydown', mark);
+        return () => {
+            el.removeEventListener('wheel', mark);
+            el.removeEventListener('touchmove', mark);
+            el.removeEventListener('keydown', mark);
+        };
+    }, []);
+
+    const prevActiveRef = useRef(-1);
+    useEffect(() => {
+        if (activeIndex === prevActiveRef.current) return;
+        prevActiveRef.current = activeIndex;
+        if (activeIndex < 0 || Date.now() - lastUserScrollRef.current < 3000) return;
+        if (segments.length >= VIRTUALIZATION_THRESHOLD) {
+            virtualizer.scrollToIndex(activeIndex, { align: 'auto' });
+        } else {
+            const seg = segments[activeIndex];
+            const node = seg && scrollRef.current?.querySelector(`#segment-${CSS.escape(seg.id)}`);
+            (node as HTMLElement | null)?.scrollIntoView?.({ block: 'nearest' });
+        }
+    }, [activeIndex, segments, virtualizer]);
+
+    const clickHandler = (segment: TranscriptSegmentData) =>
+        onSegmentClick && typeof segment.endTime === 'number'
+            ? () => onSegmentClick(segment.timestamp)
+            : undefined;
+
     // Use simple rendering for small lists, virtualization for large lists
     const useVirtualization = segments.length >= VIRTUALIZATION_THRESHOLD;
 
@@ -296,6 +347,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         confidence={segment.confidence}
                                         isStreaming={isStreaming}
                                         showConfidence={showConfidence}
+                                        isActive={virtualRow.index === activeIndex}
+                                        onClick={clickHandler(segment)}
                                     />
                                 </div>
                             );
@@ -335,7 +388,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                 // Simple rendering for small lists (better animations)
                 <>
                     <div className="space-y-1">
-                        {segments.map((segment) => {
+                        {segments.map((segment, index) => {
                             const isStreaming = streamingSegmentId === segment.id;
 
                             return (
@@ -352,6 +405,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         confidence={segment.confidence}
                                         isStreaming={isStreaming}
                                         showConfidence={showConfidence}
+                                        isActive={index === activeIndex}
+                                        onClick={clickHandler(segment)}
                                     />
                                 </motion.div>
                             );

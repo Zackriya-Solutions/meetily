@@ -1,7 +1,7 @@
 "use client";
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useMemo } from 'react';
 import { motion } from 'framer-motion';
-import { MeetingSummary, SummaryProcessResponse } from '@/types';
+import { MeetingSummary, SummaryProcessResponse, Transcript } from '@/types';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import Analytics from '@/lib/analytics';
 import { invoke } from '@tauri-apps/api/core';
@@ -11,6 +11,8 @@ import { SummaryPanel } from '@/components/MeetingDetails/SummaryPanel';
 import { MeetingDetailsSplitView, type MeetingDetailsTab } from '@/components/MeetingDetails/MeetingDetailsSplitView';
 import { ModelConfig } from '@/components/ModelSettingsModal';
 import { TranscribeNowCard, shouldShowTranscribeNow } from '@/components/MeetingDetails/TranscribeNowCard';
+import { RecordingPlayer } from '@/components/MeetingDetails/RecordingPlayer';
+import { findActiveSegmentIndex, type TimedSegment } from '@/lib/playback';
 
 // Custom hooks
 import { useMeetingData } from '@/hooks/meeting-details/useMeetingData';
@@ -61,6 +63,10 @@ export default function PageContent({
   const [customPrompt, setCustomPrompt] = useState<string>('');
   const isRecording = false;
   const [activeTab, setActiveTab] = useState<MeetingDetailsTab>('transcript');
+
+  // Playback sync: click a sentence to seek, highlight the one being played
+  const [seekTo, setSeekTo] = useState<{ timeSec: number; nonce: number } | null>(null);
+  const [playbackTime, setPlaybackTime] = useState(0);
 
   // Ref to store the modal open function from SummaryGeneratorButtonGroup
   const openModelSettingsRef = useRef<(() => void) | null>(null);
@@ -141,6 +147,25 @@ export default function PageContent({
   const meetingOperations = useMeetingOperations({
     meeting,
   });
+
+  // Timings in the same order the transcript panel displays them. Paginated segments
+  // default a missing start to 0, so only those with an end time count as timed.
+  const timedSegments = useMemo<TimedSegment[]>(
+    () => segments
+      ? segments.map((s) => ({
+          audio_start_time: typeof s.endTime === 'number' ? s.timestamp : null,
+          audio_end_time: s.endTime ?? null,
+        }))
+      : (meetingData.transcripts ?? []).map((t: Transcript) => ({
+          audio_start_time: t.audio_start_time ?? null,
+          audio_end_time: t.audio_end_time ?? null,
+        })),
+    [segments, meetingData.transcripts],
+  );
+  const activeIndex = useMemo(
+    () => findActiveSegmentIndex(timedSegments, playbackTime),
+    [timedSegments, playbackTime],
+  );
 
   // After "Transcribe now" completes: reload transcripts and optionally start the summary.
   const handleTranscribed = async ({ summarize }: { summarize: boolean }) => {
@@ -233,7 +258,16 @@ export default function PageContent({
                 onTranscribed={handleTranscribed}
               />
             )}
+            {meeting.folder_path && (
+              <RecordingPlayer
+                folderPath={meeting.folder_path}
+                seekTo={seekTo}
+                onTimeUpdate={setPlaybackTime}
+              />
+            )}
             <TranscriptPanel
+              activeIndex={activeIndex}
+              onSegmentClick={(timeSec) => setSeekTo((prev) => ({ timeSec, nonce: (prev?.nonce ?? 0) + 1 }))}
               transcripts={meetingData.transcripts}
               customPrompt={customPrompt}
               onPromptChange={setCustomPrompt}
