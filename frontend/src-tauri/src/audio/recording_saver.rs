@@ -11,6 +11,7 @@ use super::recording_state::AudioChunk;
 use super::audio_processing::create_meeting_folder;
 use super::incremental_saver::IncrementalAudioSaver;
 use super::transcription::LiveEngineChange;
+use crate::translation::TranslationChange;
 
 /// Structured transcript segment for JSON export
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +47,12 @@ pub struct MeetingMetadata {
     /// Recording-relative `[start, end]` ranges no live engine transcribed. Absent in older files.
     #[serde(default)]
     pub untranscribed_ranges: Vec<(f64, f64)>,
+    /// True once live translation was turned on during the meeting. Absent in older files.
+    #[serde(default)]
+    pub translation_used: bool,
+    /// Live translation on/off history (recording-relative). Absent in older files.
+    #[serde(default)]
+    pub translation_changes: Vec<TranslationChange>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +69,8 @@ pub struct RecordingSaver {
     metadata: Option<MeetingMetadata>,
     live_engine_changes: Vec<LiveEngineChange>,
     untranscribed_ranges: Vec<(f64, f64)>,
+    translation_used: bool,
+    translation_changes: Vec<TranslationChange>,
     transcript_segments: Arc<Mutex<Vec<TranscriptSegment>>>,
     is_saving: Arc<Mutex<bool>>,
 }
@@ -75,6 +84,8 @@ impl RecordingSaver {
             metadata: None,
             live_engine_changes: Vec::new(),
             untranscribed_ranges: Vec::new(),
+            translation_used: false,
+            translation_changes: Vec::new(),
             transcript_segments: Arc::new(Mutex::new(Vec::new())),
             is_saving: Arc::new(Mutex::new(false)),
         }
@@ -99,6 +110,17 @@ impl RecordingSaver {
         }
         self.live_engine_changes = changes;
         self.untranscribed_ranges = untranscribed_ranges;
+    }
+
+    /// Record whether live translation was used and its on/off history for
+    /// metadata.json (written by the final write in `stop_and_save`).
+    pub fn set_translation_record(&mut self, used: bool, changes: Vec<TranslationChange>) {
+        if let Some(ref mut metadata) = self.metadata {
+            metadata.translation_used = used;
+            metadata.translation_changes = changes.clone();
+        }
+        self.translation_used = used;
+        self.translation_changes = changes;
     }
 
     /// Set device information in metadata
@@ -283,6 +305,8 @@ impl RecordingSaver {
             status: "recording".to_string(),
             live_engine_changes: self.live_engine_changes.clone(),
             untranscribed_ranges: self.untranscribed_ranges.clone(),
+            translation_used: self.translation_used,
+            translation_changes: self.translation_changes.clone(),
         };
 
         // Write initial metadata.json
@@ -554,5 +578,34 @@ mod metadata_live_tests {
         let back: MeetingMetadata = serde_json::from_value(value).unwrap();
         assert_eq!(back.live_engine_changes, m.live_engine_changes);
         assert_eq!(back.untranscribed_ranges, m.untranscribed_ranges);
+    }
+
+    #[test]
+    fn metadata_records_translation_used() {
+        // Older files: defaults.
+        let old: MeetingMetadata = serde_json::from_str(&format!("{{{}}}", BASE)).unwrap();
+        assert!(!old.translation_used);
+        assert!(old.translation_changes.is_empty());
+
+        let mut saver = RecordingSaver::new();
+        saver.metadata = Some(old);
+        let changes = vec![
+            TranslationChange { audio_time: 3.0, enabled: true },
+            TranslationChange { audio_time: 40.5, enabled: false },
+        ];
+        saver.set_translation_record(true, changes.clone());
+        let m = saver.metadata.clone().unwrap();
+        assert!(m.translation_used);
+        let value = serde_json::to_value(&m).unwrap();
+        assert_eq!(value["translation_used"], true);
+        assert_eq!(
+            value["translation_changes"],
+            serde_json::json!([{"audio_time": 3.0, "enabled": true}, {"audio_time": 40.5, "enabled": false}])
+        );
+        let back: MeetingMetadata = serde_json::from_value(value).unwrap();
+        assert_eq!(back.translation_changes, changes);
+        // Stored for the initial write when called before recording starts.
+        assert!(saver.translation_used);
+        assert_eq!(saver.translation_changes, changes);
     }
 }

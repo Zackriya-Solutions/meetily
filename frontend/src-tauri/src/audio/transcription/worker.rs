@@ -8,6 +8,7 @@ use super::cloud::{classify, CloudErrorKind};
 use super::live_slot::{LiveEngineSlot, LiveState};
 use super::provider::TranscriptionError;
 use crate::audio::AudioChunk;
+use crate::translation::LiveTranslation;
 use async_trait::async_trait;
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
@@ -233,9 +234,10 @@ pub fn start_transcription_task<R: Runtime>(
     app: AppHandle<R>,
     transcription_receiver: tokio::sync::mpsc::UnboundedReceiver<AudioChunk>,
     slot: LiveEngineSlot,
+    translation: LiveTranslation,
 ) -> tokio::task::JoinHandle<()> {
     let fallback: Arc<dyn FallbackEngineFactory> = Arc::new(AppFallbackFactory(app.clone()));
-    tokio::spawn(run_transcription_pipeline(app, transcription_receiver, slot, fallback))
+    tokio::spawn(run_transcription_pipeline(app, transcription_receiver, slot, fallback, translation))
 }
 
 /// Production fallback: `lock` is the engine lifecycle lock (serialises with
@@ -261,6 +263,7 @@ pub(crate) async fn run_transcription_pipeline<S: EventSink>(
     transcription_receiver: tokio::sync::mpsc::UnboundedReceiver<AudioChunk>,
     slot: LiveEngineSlot,
     fallback: Arc<dyn FallbackEngineFactory>,
+    translation: LiveTranslation,
 ) {
     info!("Starting transcription worker task");
 
@@ -279,6 +282,7 @@ pub(crate) async fn run_transcription_pipeline<S: EventSink>(
         let chunks_completed_clone = chunks_completed.clone();
         let chunks_queued_clone = chunks_queued.clone();
         let fallback_clone = fallback.clone();
+        let translation_clone = translation.clone();
 
         worker_handles.push(tokio::spawn(async move {
             let mut stats = WorkerLogStats::default();
@@ -376,6 +380,16 @@ pub(crate) async fn run_transcription_pipeline<S: EventSink>(
                                     if emitted {
                                         slot_clone.record_transcribed();
                                         stats.emitted += 1;
+                                        // Live translation: final English lines only,
+                                        // after the transcript update went out. An
+                                        // unbounded send: never waits on the translator.
+                                        if !is_partial {
+                                            translation_clone.forward(
+                                                sequence_id,
+                                                &update.text,
+                                                chunk_timestamp,
+                                            );
+                                        }
                                         #[cfg(debug_assertions)]
                                         if should_log_transcript_snippet(stats.emitted) {
                                             debug!(
@@ -904,6 +918,14 @@ fn format_recording_time(seconds: f64) -> String {
             }
 
             fn start_with(slot: LiveEngineSlot, fallback: Arc<dyn FallbackEngineFactory>) -> Self {
+                Self::start_full(slot, fallback, LiveTranslation::new(Arc::new(|| 0.0)))
+            }
+
+            fn start_full(
+                slot: LiveEngineSlot,
+                fallback: Arc<dyn FallbackEngineFactory>,
+                translation: LiveTranslation,
+            ) -> Self {
                 let (chunk_tx, chunk_rx) = unbounded_channel();
                 let (event_tx, event_rx) = unbounded_channel();
                 let handle = tokio::spawn(run_transcription_pipeline(
@@ -911,6 +933,7 @@ fn format_recording_time(seconds: f64) -> String {
                     chunk_rx,
                     slot,
                     fallback,
+                    translation,
                 ));
                 Self { chunks: chunk_tx, events: event_rx, handle, seen: Vec::new() }
             }
@@ -1586,6 +1609,108 @@ fn format_recording_time(seconds: f64) -> String {
             assert_eq!(texts, vec!["chunk-3"]);
             assert_eq!(events_named(&seen, "transcript-gap").len(), 3);
             assert_eq!(slot.untranscribed_ranges(4.0), vec![(0.0, 3.0)]);
+        }
+
+        // ---- live translation forwarding ----
+
+        impl crate::translation::TranslationSink for ChannelSink {
+            fn emit_json(&self, event: &str, payload: serde_json::Value) -> bool {
+                self.0.send((event.to_string(), payload)).is_ok()
+            }
+        }
+
+        /// Returns `texts[id]` (with its partial flag) for chunk `id`.
+        struct TextProvider(Vec<(&'static str, bool)>);
+
+        #[async_trait]
+        impl crate::audio::transcription::provider::TranscriptionProvider for TextProvider {
+            async fn transcribe(
+                &self,
+                audio: Vec<f32>,
+                _language: Option<String>,
+            ) -> Result<crate::audio::transcription::provider::TranscriptResult, TranscriptionError> {
+                let (text, is_partial) = self.0[audio[0] as usize];
+                Ok(crate::audio::transcription::provider::TranscriptResult {
+                    text: text.to_string(),
+                    confidence: Some(0.9),
+                    is_partial,
+                })
+            }
+            async fn is_model_loaded(&self) -> bool {
+                true
+            }
+            async fn get_current_model(&self) -> Option<String> {
+                Some("text".to_string())
+            }
+            fn provider_name(&self) -> &'static str {
+                "text"
+            }
+        }
+
+        /// Records every line it is asked to translate.
+        #[derive(Default)]
+        struct RecordingTranslator(std::sync::Mutex<Vec<(u64, String)>>);
+
+        #[async_trait]
+        impl crate::translation::Translator for RecordingTranslator {
+            async fn translate(
+                &self,
+                lines: &[crate::translation::LineToTranslate],
+                _context: &[(String, String)],
+            ) -> Result<Vec<String>, crate::translation::TranslateError> {
+                let mut seen = self.0.lock().unwrap();
+                seen.extend(lines.iter().map(|l| (l.sequence_id, l.text.clone())));
+                Ok(lines.iter().map(|l| format!("ar:{}", l.text)).collect())
+            }
+        }
+
+        #[tokio::test]
+        async fn only_needs_translation_lines_forwarded() {
+            let texts = vec![
+                ("Let us review the quarterly numbers", false), // 0: English final -> forwarded
+                ("تمام خلينا نراجع أرقام الربع الأخير", false),     // 1: Arabic -> skipped
+                ("OK thanks", false),                              // 2: too short -> skipped
+                ("We should ship it this week", true),             // 3: partial -> skipped
+                ("Send the report to the whole team", false),      // 4: English final, translation off
+                ("The budget needs another review soon", false),   // 5: English final -> forwarded
+            ];
+            let slot = LiveEngineSlot::new_off();
+            slot.set(
+                LiveState::On {
+                    selection: selection("text", TranscriptLanguage::ArEn),
+                    engine: TranscriptionEngine::Provider(Arc::new(TextProvider(texts))),
+                },
+                0.0,
+            )
+            .await;
+            let translation = LiveTranslation::new(Arc::new(|| 0.0));
+            let translator = Arc::new(RecordingTranslator::default());
+            let (translation_tx, _translation_rx) = unbounded_channel();
+            translation.enable(true, translator.clone(), ChannelSink(translation_tx.clone())).unwrap();
+
+            let mut h = Harness::start_full(slot, Arc::new(FakeFallback::unavailable()), translation.clone());
+            for id in 0..4 {
+                h.send_and_wait(id).await;
+            }
+            translation.disable();
+            h.send_and_wait(4).await;
+            translation.enable(true, translator.clone(), ChannelSink(translation_tx)).unwrap();
+            h.send_and_wait(5).await;
+            let updates = h.finish().await;
+            translation.finish(crate::translation::session::STOP_DRAIN_TIMEOUT).await;
+
+            let id_of = |i: usize| updates[i].sequence_id;
+            assert_eq!(updates.len(), 6);
+            let mut sent = translator.0.lock().unwrap().clone();
+            sent.sort();
+            assert_eq!(
+                sent,
+                vec![
+                    (id_of(0), "Let us review the quarterly numbers".to_string()),
+                    (id_of(5), "The budget needs another review soon".to_string()),
+                ]
+            );
+            assert_eq!(translation.outcomes().len(), 2);
         }
 
         #[test]

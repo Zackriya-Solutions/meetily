@@ -193,6 +193,7 @@ pub struct RecordingManager {
     device_monitor: Option<AudioDeviceMonitor>,
     device_event_receiver: Option<mpsc::UnboundedReceiver<DeviceEvent>>,
     live_slot: LiveEngineSlot,
+    live_translation: crate::translation::LiveTranslation,
 }
 
 // SAFETY: RecordingManager contains types that we've marked as Send
@@ -205,6 +206,11 @@ impl RecordingManager {
         let stream_manager = AudioStreamManager::new(state.clone());
         let pipeline_manager = AudioPipelineManager::new();
         let (device_monitor, device_event_receiver) = AudioDeviceMonitor::new();
+        // Recording-relative clock for the translation on/off history.
+        let clock_state = state.clone();
+        let live_translation = crate::translation::LiveTranslation::new(std::sync::Arc::new(move || {
+            clock_state.get_active_recording_duration().unwrap_or(0.0)
+        }));
 
         Self {
             state,
@@ -214,6 +220,7 @@ impl RecordingManager {
             device_monitor: Some(device_monitor),
             device_event_receiver: Some(device_event_receiver),
             live_slot: LiveEngineSlot::new_off(),
+            live_translation,
         }
     }
 
@@ -548,6 +555,15 @@ impl RecordingManager {
     /// This session's live transcription slot (starts Off).
     pub fn live_slot(&self) -> &LiveEngineSlot {
         &self.live_slot
+    }
+
+    pub fn live_translation(&self) -> &crate::translation::LiveTranslation {
+        &self.live_translation
+    }
+
+    /// Record live translation use and its on/off history in metadata.json.
+    pub fn set_translation_record(&mut self, used: bool, changes: Vec<crate::translation::TranslationChange>) {
+        self.recording_saver.set_translation_record(used, changes);
     }
 
     /// Record the live transcription history and untranscribed ranges in metadata.json.

@@ -87,6 +87,19 @@ pub async fn save_translation_settings(pool: &SqlitePool, s: &TranslationSetting
     Ok(())
 }
 
+/// The stored Anthropic API key (shared with summaries), None when absent,
+/// NULL or blank. Reads the column as nullable, unlike
+/// `SettingsRepository::get_api_key`, so a settings row without a Claude key
+/// reads as "no key" rather than a decode error.
+pub async fn load_anthropic_api_key(pool: &SqlitePool) -> Result<Option<String>, String> {
+    let key: Option<Option<String>> =
+        sqlx::query_scalar("SELECT anthropicApiKey FROM settings WHERE id = '1' LIMIT 1")
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| format!("Failed to read API key: {e}"))?;
+    Ok(key.flatten().filter(|k| !k.trim().is_empty()))
+}
+
 /// Tauri commands (separate module so the command name does not clash with the
 /// repository function above).
 pub mod commands {
@@ -157,6 +170,20 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(load_translation_settings(&pool).await.unwrap(), TranslationSettings::defaults());
+    }
+
+    #[tokio::test]
+    async fn anthropic_key_missing_null_blank_or_present() {
+        use crate::database::repositories::setting::SettingsRepository;
+        let pool = pool().await;
+        assert_eq!(load_anthropic_api_key(&pool).await.unwrap(), None);
+        // A row with only another provider's key: the Claude column is NULL.
+        SettingsRepository::save_api_key(&pool, "openai", "sk-openai").await.unwrap();
+        assert_eq!(load_anthropic_api_key(&pool).await.unwrap(), None);
+        SettingsRepository::save_api_key(&pool, "claude", "  ").await.unwrap();
+        assert_eq!(load_anthropic_api_key(&pool).await.unwrap(), None);
+        SettingsRepository::save_api_key(&pool, "claude", "sk-ant-test").await.unwrap();
+        assert_eq!(load_anthropic_api_key(&pool).await.unwrap(), Some("sk-ant-test".to_string()));
     }
 
     #[test]

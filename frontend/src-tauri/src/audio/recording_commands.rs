@@ -41,6 +41,12 @@ use super::transcription::{
     TranscriptionEngine,
 };
 
+use crate::translation::session::{
+    check_translation_ready, TranslatorConfig, CLAUDE_TRANSLATION_CONSENT_KEY, ERR_LIVE_OFF,
+    LIVE_TRANSLATION_CHANGED_EVENT, STOP_DRAIN_TIMEOUT,
+};
+use crate::translation::{ClaudeTranslator, LiveTranslation, Translator};
+
 // Re-export TranscriptUpdate for backward compatibility
 pub use super::transcription::TranscriptUpdate;
 
@@ -497,6 +503,71 @@ async fn prime_live_slot(
     manager.set_live_transcription_record(slot.engine_changes(), Vec::new());
 }
 
+/// Build the live translator from the saved translation settings, after the
+/// privacy gate (consent to send transcript text to Anthropic, stored key).
+async fn build_live_translator<R: Runtime>(app: &AppHandle<R>) -> Result<Arc<dyn Translator>, String> {
+    let state = app
+        .try_state::<crate::state::AppState>()
+        .ok_or("App state not available")?;
+    let pool = state.db_manager.pool();
+    let settings = crate::translation::load_translation_settings(pool).await?;
+    let consent = transcription::engine_selection::load_engine_settings(pool)
+        .await?
+        .cloud_consent
+        .get(CLAUDE_TRANSLATION_CONSENT_KEY)
+        .copied()
+        .unwrap_or(false);
+    let api_key = crate::translation::settings::load_anthropic_api_key(pool).await?;
+    match check_translation_ready(&settings, consent, api_key.as_deref())? {
+        TranslatorConfig::Claude { api_key, model } => Ok(Arc::new(ClaudeTranslator::new(api_key, model))),
+    }
+}
+
+/// Start command asked for translation (`translation: true`) and live starts
+/// on: build the translator before the session exists. A failed check never
+/// fails the start (recording always runs): it is reported with
+/// `translation-error {kind:"startup"}` and translation stays off.
+async fn prepare_start_translation<R: Runtime>(
+    app: &AppHandle<R>,
+    translation: Option<bool>,
+    live_on: bool,
+) -> Option<Arc<dyn Translator>> {
+    if translation != Some(true) || !live_on {
+        return None;
+    }
+    match build_live_translator(app).await {
+        Ok(translator) => Some(translator),
+        Err(message) => {
+            warn!("Live translation not started with the recording: {}", message);
+            let _ = app.emit(
+                "translation-error",
+                serde_json::json!({ "kind": "startup", "message": message }),
+            );
+            None
+        }
+    }
+}
+
+/// Turn translation on at audio time 0 (after `prime_live_slot` put live on,
+/// before the manager is published, so no toggle can race it).
+fn enable_start_translation<R: Runtime>(
+    app: &AppHandle<R>,
+    manager: &RecordingManager,
+    translator: Option<Arc<dyn Translator>>,
+    live_on: bool,
+) -> bool {
+    let Some(translator) = translator else {
+        return false;
+    };
+    match manager.live_translation().enable(live_on, translator, app.clone()) {
+        Ok(_) => true,
+        Err(error) => {
+            warn!("Live translation not started with the recording: {}", error);
+            false
+        }
+    }
+}
+
 /// Shared tail of both start commands: publish the manager, start the device
 /// event processor, flip the recording live, start the transcription worker on
 /// the session's live slot (it always runs; chunks dequeued while live is off
@@ -514,6 +585,7 @@ fn activate_recording_session<R: Runtime>(
     let device_event_receiver = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
     let live_slot = manager.live_slot().clone();
+    let live_translation = manager.live_translation().clone();
 
     // Store the manager globally to keep it alive
     {
@@ -533,7 +605,7 @@ fn activate_recording_session<R: Runtime>(
 
     // Start the transcription worker and store its handle
     let task_handle =
-        transcription::start_transcription_task(app.clone(), transcription_receiver, live_slot);
+        transcription::start_transcription_task(app.clone(), transcription_receiver, live_slot, live_translation);
     {
         let mut global_task = TRANSCRIPTION_TASK.lock().unwrap();
         *global_task = Some(task_handle);
@@ -576,7 +648,7 @@ fn activate_recording_session<R: Runtime>(
 /// Start recording with default devices
 /// (live transcription off)
 pub async fn start_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
-    start_recording_with_meeting_name(app, None, None).await
+    start_recording_with_meeting_name(app, None, None, None).await
 }
 
 /// Start recording with default devices and optional meeting name
@@ -584,6 +656,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     app: AppHandle<R>,
     meeting_name: Option<String>,
     live_engine: Option<EngineSelection>,
+    translation: Option<bool>,
 ) -> Result<(), String> {
     info!(
         "Starting recording with default devices; meeting_name_configured={}",
@@ -605,6 +678,9 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
 
     // Validate and load the live engine (only when live transcription starts on)
     let initial_live = init_live_engine_for_start(&app, live_engine).await?;
+    // Translation applies only if live starts on.
+    let live_on_at_start = initial_live.is_some();
+    let start_translator = prepare_start_translation(&app, translation, live_on_at_start).await;
 
     // Notify frontend that startup has begun (surfaces STARTING state)
     app.emit("recording-starting", serde_json::json!({
@@ -661,6 +737,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     });
     manager.set_meeting_name(Some(effective_meeting_name));
     prime_live_slot(&mut manager, initial_live).await;
+    let translation_on = enable_start_translation(&app, &manager, start_translator, live_on_at_start);
 
     #[cfg(target_os = "linux")]
     {
@@ -707,6 +784,10 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
         engine_lifecycle_guard,
     );
 
+    if translation_on {
+        let _ = app.emit(LIVE_TRANSLATION_CHANGED_EVENT, serde_json::json!({ "enabled": true }));
+    }
+
     // Emit success event
     app.emit("recording-started", serde_json::json!({
         "message": "Recording started successfully with parallel processing",
@@ -728,7 +809,7 @@ pub async fn start_recording_with_devices<R: Runtime>(
     mic_device_name: Option<String>,
     system_device_name: Option<String>,
 ) -> Result<(), String> {
-    start_recording_with_devices_and_meeting(app, mic_device_name, system_device_name, None, None).await
+    start_recording_with_devices_and_meeting(app, mic_device_name, system_device_name, None, None, None).await
 }
 
 /// Start recording with specific devices and optional meeting name
@@ -738,6 +819,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     system_device_name: Option<String>,
     meeting_name: Option<String>,
     live_engine: Option<EngineSelection>,
+    translation: Option<bool>,
 ) -> Result<(), String> {
     info!(
         "Starting recording with specific devices; microphone_configured={}, system_audio_configured={}, meeting_name_configured={}",
@@ -761,6 +843,9 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
 
     // Validate and load the live engine (only when live transcription starts on)
     let initial_live = init_live_engine_for_start(&app, live_engine).await?;
+    // Translation applies only if live starts on.
+    let live_on_at_start = initial_live.is_some();
+    let start_translator = prepare_start_translation(&app, translation, live_on_at_start).await;
 
     // Notify frontend that startup has begun (surfaces STARTING state)
     app.emit("recording-starting", serde_json::json!({
@@ -801,6 +886,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     });
     manager.set_meeting_name(Some(effective_meeting_name));
     prime_live_slot(&mut manager, initial_live).await;
+    let translation_on = enable_start_translation(&app, &manager, start_translator, live_on_at_start);
 
     #[cfg(target_os = "linux")]
     {
@@ -846,6 +932,10 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         (mic_device_name.is_none(), system_device_name.is_none()),
         engine_lifecycle_guard,
     );
+
+    if translation_on {
+        let _ = app.emit(LIVE_TRANSLATION_CHANGED_EVENT, serde_json::json!({ "enabled": true }));
+    }
 
     // Emit success event
     app.emit("recording-started", serde_json::json!({
@@ -905,6 +995,7 @@ async fn stop_recording_for_session<R: Runtime>(
     };
 
     let live_slot = manager_for_cleanup.as_ref().map(|m| m.live_slot().clone());
+    let live_translation = manager_for_cleanup.as_ref().map(|m| m.live_translation().clone());
 
     // Emit shutdown progress to frontend
     let _ = app.emit(
@@ -1048,9 +1139,22 @@ async fn stop_recording_for_session<R: Runtime>(
         info!("ℹ️ No transcription task found to wait for");
     }
 
+    // Live translation: the transcription worker has drained (it forwards final
+    // lines while draining), so close the translation channel now and let the
+    // translation workers finish for up to 10 s; lines still unresolved are
+    // emitted `failed`. Runs even if the transcription wait above timed out.
+    // Late translations are in `outcomes()` from here on: Task 5 persists them
+    // at this point, before metadata and the recording are saved below.
+    let mut manager_for_cleanup = manager_for_cleanup;
+    if let Some(translation) = &live_translation {
+        translation.finish(STOP_DRAIN_TIMEOUT).await;
+        if let Some(manager) = manager_for_cleanup.as_mut() {
+            manager.set_translation_record(translation.used(), translation.changes());
+        }
+    }
+
     // The worker has drained: ranges are final. Ranges come from the chunks the
     // worker actually dropped, so they need no clamp to the recording end.
-    let mut manager_for_cleanup = manager_for_cleanup;
     if let (Some(slot), Some(manager)) = (&live_slot, manager_for_cleanup.as_mut()) {
         let ranges = slot.untranscribed_ranges(f64::INFINITY);
         info!("Live transcription summary: {} untranscribed range(s)", ranges.len());
@@ -1353,14 +1457,20 @@ pub async fn get_transcription_status() -> TranscriptionStatus {
 // LIVE TRANSCRIPTION TOGGLE
 // ============================================================================
 
-/// Slot and session of the live recording, cloned out of the manager lock.
-fn current_live_session() -> Result<(transcription::LiveEngineSlot, Arc<super::RecordingState>), String> {
+/// Slot, session and translation of the live recording, cloned out of the
+/// manager lock.
+fn current_live_session(
+) -> Result<(transcription::LiveEngineSlot, Arc<super::RecordingState>, LiveTranslation), String> {
     if !recording_live() {
         return Err("No recording in progress".to_string());
     }
     let guard = RECORDING_MANAGER.lock().unwrap();
     let manager = guard.as_ref().ok_or("No recording in progress")?;
-    Ok((manager.live_slot().clone(), manager.get_state().clone()))
+    Ok((
+        manager.live_slot().clone(),
+        manager.get_state().clone(),
+        manager.live_translation().clone(),
+    ))
 }
 
 /// Turn live transcription on (with `selection`), switch its engine, or turn it
@@ -1374,7 +1484,7 @@ pub async fn set_live_transcription<R: Runtime>(
     selection: Option<EngineSelection>,
 ) -> Result<(), String> {
     let _engine_lifecycle_guard = super::common::acquire_engine_lifecycle_lock().await;
-    let (slot, session) = current_live_session()?;
+    let (slot, session, translation) = current_live_session()?;
 
     let current = slot.current().await.map(|(selection, _)| selection);
     if current == selection {
@@ -1415,6 +1525,13 @@ pub async fn set_live_transcription<R: Runtime>(
         "live-transcription-changed",
         serde_json::json!({ "selection": selection }),
     );
+    // Live off turns translation off (live on again does not re-enable it).
+    // Engine switches, including the worker's cloud -> local fallback, leave
+    // translation on.
+    if translation.on_live_switched(selection.is_some()) {
+        info!("Live translation off (live transcription turned off) at {:.1}s", at_audio_time);
+        let _ = app.emit(LIVE_TRANSLATION_CHANGED_EVENT, serde_json::json!({ "enabled": false }));
+    }
     Ok(())
 }
 
@@ -1427,6 +1544,58 @@ pub async fn get_live_transcription_state() -> Option<EngineSelection> {
         .as_ref()
         .map(|manager| manager.live_slot().clone())?;
     slot.current().await.map(|(selection, _)| selection)
+}
+
+// ============================================================================
+// LIVE TRANSLATION TOGGLE
+// ============================================================================
+
+/// Turn live translation on or off during a recording. On requires live
+/// transcription on and, for Claude, consent plus a stored API key; the
+/// translator is built from the saved translation settings. Emits
+/// `live-translation-changed {enabled}`.
+///
+/// Holds the engine lifecycle lock throughout, so it serialises with
+/// `set_live_transcription` (live off turns translation off) and stop's fence.
+pub async fn set_live_translation<R: Runtime>(app: AppHandle<R>, enabled: bool) -> Result<(), String> {
+    let _engine_lifecycle_guard = super::common::acquire_engine_lifecycle_lock().await;
+    let (slot, session, translation) = current_live_session()?;
+
+    if !enabled {
+        if translation.disable() {
+            info!("Live translation off");
+        }
+        let _ = app.emit(LIVE_TRANSLATION_CHANGED_EVENT, serde_json::json!({ "enabled": false }));
+        return Ok(());
+    }
+    if translation.is_enabled() {
+        let _ = app.emit(LIVE_TRANSLATION_CHANGED_EVENT, serde_json::json!({ "enabled": true }));
+        return Ok(());
+    }
+    if slot.current().await.is_none() {
+        return Err(ERR_LIVE_OFF.to_string());
+    }
+    let translator = build_live_translator(&app).await?;
+
+    // Stop may have taken the session while settings were read.
+    if !session_live(&session) {
+        return Err("Recording is no longer active".to_string());
+    }
+    let live_on = slot.current().await.is_some();
+    translation.enable(live_on, translator, app.clone())?;
+    info!("Live translation on");
+    let _ = app.emit(LIVE_TRANSLATION_CHANGED_EVENT, serde_json::json!({ "enabled": true }));
+    Ok(())
+}
+
+/// Whether live translation is on (false when no recording is active).
+pub async fn get_live_translation_state() -> bool {
+    RECORDING_MANAGER
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|manager| manager.live_translation().is_enabled())
+        .unwrap_or(false)
 }
 
 /// Pause the current recording

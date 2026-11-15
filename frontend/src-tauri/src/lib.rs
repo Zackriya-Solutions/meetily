@@ -288,6 +288,7 @@ async fn start_recording<R: Runtime>(
         system_device_name,
         meeting_name.clone(),
         None,
+        None,
     )
     .await
     {
@@ -478,7 +479,7 @@ async fn start_recording_with_devices<R: Runtime>(
     mic_device_name: Option<String>,
     system_device_name: Option<String>,
 ) -> Result<(), String> {
-    start_recording_with_devices_and_meeting(app, mic_device_name, system_device_name, None, None).await
+    start_recording_with_devices_and_meeting(app, mic_device_name, system_device_name, None, None, None).await
 }
 
 /// Turn live transcription on/off or switch its engine during a recording
@@ -497,6 +498,18 @@ async fn get_live_transcription_state() -> Option<audio::transcription::engine_s
     audio::recording_commands::get_live_transcription_state().await
 }
 
+/// Turn live translation on/off during a recording (requires live transcription on).
+#[tauri::command]
+async fn set_live_translation<R: Runtime>(app: AppHandle<R>, enabled: bool) -> Result<(), String> {
+    audio::recording_commands::set_live_translation(app, enabled).await
+}
+
+/// Whether live translation is on (false when not recording).
+#[tauri::command]
+async fn get_live_translation_state() -> bool {
+    audio::recording_commands::get_live_translation_state().await
+}
+
 #[tauri::command]
 async fn start_recording_with_devices_and_meeting<R: Runtime>(
     app: AppHandle<R>,
@@ -504,6 +517,7 @@ async fn start_recording_with_devices_and_meeting<R: Runtime>(
     system_device_name: Option<String>,
     meeting_name: Option<String>,
     live_engine: Option<audio::transcription::engine_selection::EngineSelection>,
+    translation: Option<bool>,
 ) -> Result<(), String> {
     log_info!(
         "Recording start requested; microphone_configured={}, system_audio_configured={}, meeting_name_configured={}",
@@ -513,8 +527,13 @@ async fn start_recording_with_devices_and_meeting<R: Runtime>(
     );
     let meeting_name_for_notification = meeting_name.clone();
     let recording_result = if mic_device_name.is_none() && system_device_name.is_none() {
-        audio::recording_commands::start_recording_with_meeting_name(app.clone(), meeting_name, live_engine)
-            .await
+        audio::recording_commands::start_recording_with_meeting_name(
+            app.clone(),
+            meeting_name,
+            live_engine,
+            translation,
+        )
+        .await
     } else {
         audio::recording_commands::start_recording_with_devices_and_meeting(
             app.clone(),
@@ -522,6 +541,7 @@ async fn start_recording_with_devices_and_meeting<R: Runtime>(
             system_device_name,
             meeting_name,
             live_engine,
+            translation,
         )
         .await
     };
@@ -827,6 +847,8 @@ pub fn run() {
             start_recording_with_devices_and_meeting,
             set_live_transcription,
             get_live_transcription_state,
+            set_live_translation,
+            get_live_translation_state,
             start_audio_level_monitoring,
             stop_audio_level_monitoring,
             is_audio_level_monitoring,
