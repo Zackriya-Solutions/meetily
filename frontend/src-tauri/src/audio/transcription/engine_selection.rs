@@ -11,7 +11,10 @@ use crate::config::{DEFAULT_PARAKEET_MODEL, DEFAULT_WHISPER_MODEL};
 
 pub const PROVIDER_PARAKEET: &str = "parakeet";
 pub const PROVIDER_LOCAL_WHISPER: &str = "localWhisper";
-const KNOWN_PROVIDERS: &[&str] = &["parakeet", "localWhisper", "deepgram", "openai", "speechmatics"];
+/// Selectable providers. Speechmatics has a key field but no adapter yet, so it
+/// is not selectable; it stays in CLOUD_PROVIDERS so any stored value is still
+/// gated by consent.
+const KNOWN_PROVIDERS: &[&str] = &["parakeet", "localWhisper", "deepgram", "openai"];
 const CLOUD_PROVIDERS: &[&str] = &["deepgram", "openai", "speechmatics"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,6 +293,14 @@ mod tests {
         assert!(sel("speechmatics", "x", TranscriptLanguage::Ar).is_cloud());
     }
 
+    #[test]
+    fn speechmatics_is_not_selectable_until_implemented() {
+        let err = sel("speechmatics", "enhanced", TranscriptLanguage::Ar).validate().unwrap_err();
+        assert!(err.contains("Unknown transcription provider"), "{err}");
+        // Still treated as cloud (consent gate) if an old value is ever read back.
+        assert!(sel("speechmatics", "enhanced", TranscriptLanguage::Ar).is_cloud());
+    }
+
     #[tokio::test]
     async fn legacy_row_migrates() {
         let pool = pool().await;
@@ -329,7 +340,7 @@ mod tests {
         let pool = pool().await;
         let mut s = EngineSettings::defaults();
         s.live_engine = sel("deepgram", "nova-3", TranscriptLanguage::ArEn);
-        s.post_meeting_engine = sel("speechmatics", "enhanced", TranscriptLanguage::Ar);
+        s.post_meeting_engine = sel("openai", "gpt-4o-transcribe", TranscriptLanguage::Ar);
         s.live_starts_enabled = true;
         s.auto_transcribe_after_stop = false;
         s.auto_summarize_after_stop = false;
