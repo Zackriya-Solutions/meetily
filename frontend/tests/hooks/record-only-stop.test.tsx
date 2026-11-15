@@ -30,7 +30,12 @@ const push = mock((_url: string) => {});
 const setStatus = mock((_s: string, _m?: string) => {});
 const flushBuffer = mock(() => {});
 const toastMock = { success: () => {}, error: () => {}, warning: () => {}, info: () => {} };
-const listen = mock(async () => () => {});
+const handlers = new Map<string, (event: { payload: any }) => unknown>();
+const listen = mock(async (name: string, cb: (event: { payload: any }) => unknown) => {
+  handlers.set(name, cb);
+  return () => {};
+});
+const emit = async (name: string, payload: any) => { await handlers.get(name)?.({ payload }); };
 
 mock.module('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 mock.module('@tauri-apps/api/event', () => ({ listen }));
@@ -80,11 +85,25 @@ const storage = {
   removeItem: (k: string) => void store.delete(k),
 };
 
-async function stop(mode: string | null, opts: { autoTranscribe?: boolean } = {}) {
+type StopOpts = {
+  autoTranscribe?: boolean;
+  /** Fire `recording-stopped` for /rec/folder before stopping, as usually happens (default true). */
+  seed?: boolean;
+  /** Keys left over from an earlier recording, set before `recording-started` fires. */
+  stale?: Record<string, string>;
+  /** Fire `recording-started` before stopping. */
+  started?: boolean;
+  /** Fire `recording-stopped` with this payload this many ms after the stop handler starts. */
+  lateEvent?: { delayMs: number; payload: any };
+  callApi?: boolean;
+};
+
+async function stop(mode: string | null, opts: StopOpts = {}) {
   store.clear();
+  handlers.clear();
+  for (const [k, v] of Object.entries(opts.stale ?? {})) store.set(k, v);
   if (mode) store.set('last_recording_transcription_mode', mode);
-  store.set('last_recording_folder_path', '/rec/folder');
-  store.set('last_recording_meeting_name', 'Saved meeting');
+
   if (opts.autoTranscribe) store.set('auto_transcribe_after_record_only', 'true');
   invokeCalls.length = 0;
   for (const m of [getTranscriptionStatus, saveMeeting, push, setStatus, flushBuffer, invokeMock]) m.mockClear();
@@ -99,7 +118,15 @@ async function stop(mode: string | null, opts: { autoTranscribe?: boolean } = {}
     return null;
   };
   await act(async () => { create(<Probe />); });
-  await act(async () => { await handle(true); });
+  if (opts.started) await act(async () => { await emit('recording-started', {}); });
+  if (opts.seed ?? true) {
+    await act(async () => {
+      await emit('recording-stopped', { folder_path: '/rec/folder', meeting_name: 'Saved meeting' });
+    });
+  }
+  const late = opts.lateEvent;
+  if (late) setTimeout(() => { void emit('recording-stopped', late.payload); }, late.delayMs);
+  await act(async () => { await handle(opts.callApi ?? true); });
   await act(async () => { await new Promise(r => setTimeout(r, 10)); });
 }
 
@@ -147,5 +174,40 @@ describe('record-only stop flow', () => {
     expect(call?.[1]).toEqual({
       meetingId: 'm1', meetingFolderPath: '/rec/folder', language: 'en', model: 'base', provider: 'whisper',
     });
+  });
+
+  test('record_only waits for a recording-stopped event that arrives after stop_recording resolved', async () => {
+    await stop('record_only', {
+      seed: false,
+      lateEvent: { delayMs: 50, payload: { folder_path: '/rec/late', meeting_name: 'Late meeting' } },
+    });
+    expect(saveMeeting).toHaveBeenCalledTimes(1);
+    expect(saveMeeting.mock.calls[0]).toEqual(['Late meeting', [], '/rec/late']);
+  });
+
+  test('a folder left over from an earlier recording is never linked to the new one', async () => {
+    await stop('record_only', {
+      seed: false,
+      stale: { last_recording_folder_path: '/rec/old', last_recording_meeting_name: 'Old meeting' },
+      started: true,
+      lateEvent: { delayMs: 50, payload: { folder_path: '/rec/new', meeting_name: 'New meeting' } },
+    });
+    expect(saveMeeting.mock.calls[0]).toEqual(['New meeting', [], '/rec/new']);
+  });
+
+  test('a stop event without a folder clears the previous folder instead of keeping it', async () => {
+    await stop('record_only', {
+      seed: false,
+      stale: { last_recording_folder_path: '/rec/old', last_recording_meeting_name: 'Old meeting' },
+      lateEvent: { delayMs: 50, payload: { folder_path: null, meeting_name: null } },
+    });
+    expect(saveMeeting.mock.calls[0]?.[2]).toBeNull();
+  });
+
+  test('a stop that does not save still clears the folder keys', async () => {
+    await stop('record_only', { callApi: false });
+    expect(saveMeeting).not.toHaveBeenCalled();
+    expect(store.has('last_recording_folder_path')).toBe(false);
+    expect(store.has('last_recording_meeting_name')).toBe(false);
   });
 });

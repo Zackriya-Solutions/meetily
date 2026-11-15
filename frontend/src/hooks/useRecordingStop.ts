@@ -21,6 +21,20 @@ import {
 
 type SummaryStatus = 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
 
+const FOLDER_PATH_KEY = 'last_recording_folder_path';
+const MEETING_NAME_KEY = 'last_recording_meeting_name';
+/** How long a record-only stop waits for this recording's `recording-stopped` event. */
+const STOPPED_EVENT_WAIT_MS = 5000;
+
+function clearStoppedRecordingKeys() {
+  try {
+    sessionStorage.removeItem(FOLDER_PATH_KEY);
+    sessionStorage.removeItem(MEETING_NAME_KEY);
+  } catch {
+    // Storage unavailable: nothing to clear.
+  }
+}
+
 interface UseRecordingStopReturn {
   handleRecordingStop: (callApi: boolean) => Promise<void>;
   isStopping: boolean;
@@ -83,6 +97,38 @@ export function useRecordingStop(
   // Promise to track recording-stopped event data (fixes race condition with recording-stop-complete)
   const recordingStoppedDataRef = useRef<Promise<void> | null>(null);
 
+  // Whether `recording-stopped` has arrived for the current recording, and who is waiting for it.
+  // Event and stop_recording response order is not guaranteed, so a stop may have to wait.
+  const stoppedEventSeenRef = useRef(false);
+  const stoppedEventWaitersRef = useRef<Array<() => void>>([]);
+
+  const waitForStoppedEvent = useCallback(async (timeoutMs: number) => {
+    if (stoppedEventSeenRef.current) return;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(done, timeoutMs);
+      function done() {
+        clearTimeout(timer);
+        stoppedEventWaitersRef.current = stoppedEventWaitersRef.current.filter(w => w !== done);
+        resolve();
+      }
+      stoppedEventWaitersRef.current.push(done);
+    });
+  }, []);
+
+  // A new recording invalidates whatever the previous stop left behind.
+  useEffect(() => {
+    let unlistenFn: (() => void) | undefined;
+    let cancelled = false;
+    listen('recording-started', () => {
+      clearStoppedRecordingKeys();
+      recordingStoppedDataRef.current = null;
+      stoppedEventSeenRef.current = false;
+    })
+      .then((fn) => { if (cancelled) fn(); else unlistenFn = fn; })
+      .catch((error) => console.error('Failed to setup recording started listener:', error));
+    return () => { cancelled = true; unlistenFn?.(); };
+  }, []);
+
   // Set up recording-stopped listener for meeting navigation
   useEffect(() => {
     let unlistenFn: (() => void) | undefined;
@@ -99,14 +145,24 @@ export function useRecordingStop(
           recordingStoppedDataRef.current = (async () => {
             const { folder_path, meeting_name } = event.payload;
 
-            // Store folder_path and meeting_name for later use in handleRecordingStop
+            // Store folder_path and meeting_name for later use in handleRecordingStop.
+            // A missing value clears the key so an older recording's folder is never reused.
             if (folder_path) {
-              sessionStorage.setItem('last_recording_folder_path', folder_path);
+              sessionStorage.setItem(FOLDER_PATH_KEY, folder_path);
+            } else {
+              sessionStorage.removeItem(FOLDER_PATH_KEY);
             }
             if (meeting_name) {
-              sessionStorage.setItem('last_recording_meeting_name', meeting_name);
+              sessionStorage.setItem(MEETING_NAME_KEY, meeting_name);
+            } else {
+              sessionStorage.removeItem(MEETING_NAME_KEY);
             }
           })();
+
+          stoppedEventSeenRef.current = true;
+          const waiters = stoppedEventWaitersRef.current;
+          stoppedEventWaitersRef.current = [];
+          void recordingStoppedDataRef.current.finally(() => waiters.forEach(w => w()));
 
         });
         console.log('Recording stopped listener setup complete');
@@ -264,9 +320,18 @@ export function useRecordingStop(
         // Get fresh transcript state (ALL transcripts including late ones)
         const freshTranscripts = isRecordOnly ? [] : [...transcriptsRef.current];
 
+        // Record-only saves right away, so this recording's recording-stopped event may not
+        // have arrived yet (live mode waits several seconds above, which hides the race).
+        if (isRecordOnly) {
+          await waitForStoppedEvent(STOPPED_EVENT_WAIT_MS);
+          if (recordingStoppedDataRef.current) {
+            await recordingStoppedDataRef.current;
+          }
+        }
+
         // Get folder_path and meeting_name from recording-stopped event
-        const folderPath = sessionStorage.getItem('last_recording_folder_path');
-        const savedMeetingName = sessionStorage.getItem('last_recording_meeting_name');
+        const folderPath = sessionStorage.getItem(FOLDER_PATH_KEY);
+        const savedMeetingName = sessionStorage.getItem(MEETING_NAME_KEY);
 
         console.log('💾 Saving COMPLETE transcripts to database...', {
           transcript_count: freshTranscripts.length,
@@ -321,8 +386,7 @@ export function useRecordingStop(
           await markMeetingAsSaved();
 
           // Clean up session storage
-          sessionStorage.removeItem('last_recording_folder_path');
-          sessionStorage.removeItem('last_recording_meeting_name');
+          clearStoppedRecordingKeys();
           // Clean up IndexedDB meeting ID (redundant with markMeetingAsSaved cleanup, but ensures cleanup)
           sessionStorage.removeItem('indexeddb_current_meeting_id');
 
@@ -461,6 +525,9 @@ export function useRecordingStop(
       // isRecording already set to false at function start
       setIsRecordingDisabled(false);
     } finally {
+      // This recording's folder is consumed (or abandoned): never let a later stop reuse it.
+      clearStoppedRecordingKeys();
+      stoppedEventSeenRef.current = false;
       // Always reset the guard flag when done
       stopInProgressRef.current = false;
     }
@@ -481,6 +548,7 @@ export function useRecordingStop(
     router,
     selectedLanguage,
     transcriptModelConfig,
+    waitForStoppedEvent,
   ]);
 
   // Expose handleRecordingStop function to window for Rust callbacks
