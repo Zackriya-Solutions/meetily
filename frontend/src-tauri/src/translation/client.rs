@@ -52,6 +52,46 @@ struct ApiBlock {
     text: Option<String>,
 }
 
+/// Request parameters a model accepts. Unknown and older models get neither
+/// (a parameter a model does not know is a 400).
+#[derive(Debug, PartialEq, Eq)]
+struct ModelSupport {
+    effort: bool,
+    fallbacks: bool,
+}
+
+/// Models that accept `output_config.effort` and server-side `fallbacks`.
+const EFFORT_AND_FALLBACK_MODELS: &[&str] = &[
+    "claude-opus-5-5",
+    "claude-opus-5",
+    "claude-sonnet-5-5",
+    "claude-fable-5-2",
+    "claude-fable-5-1",
+    "claude-fable-5",
+];
+/// Effort, but no server-side fallback.
+const EFFORT_ONLY_MODELS: &[&str] = &["claude-haiku-5-5"];
+
+/// `model` without a trailing `-YYYYMMDD` snapshot date (ids listed by
+/// /v1/models may carry one).
+fn model_base(model: &str) -> &str {
+    match model.rsplit_once('-') {
+        Some((base, date)) if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) => base,
+        _ => model,
+    }
+}
+
+fn model_support(model: &str) -> ModelSupport {
+    let base = model_base(model);
+    if EFFORT_AND_FALLBACK_MODELS.contains(&base) {
+        ModelSupport { effort: true, fallbacks: true }
+    } else if EFFORT_ONLY_MODELS.contains(&base) {
+        ModelSupport { effort: true, fallbacks: false }
+    } else {
+        ModelSupport { effort: false, fallbacks: false }
+    }
+}
+
 impl ClaudeTranslator {
     pub fn new(api_key: String, model: String) -> Self {
         Self::with_base_url(api_key, model, DEFAULT_BASE_URL.to_string())
@@ -76,14 +116,20 @@ impl ClaudeTranslator {
 
     fn request_body(&self, lines: &[LineToTranslate], context: &[(String, String)]) -> serde_json::Value {
         // No temperature/top_p/thinking: Opus 5.5 rejects them.
-        serde_json::json!({
+        let mut body = serde_json::json!({
             "model": self.model,
             "max_tokens": Self::max_tokens_for(lines.len()),
             "system": SYSTEM_PROMPT,
             "messages": [{ "role": "user", "content": build_user_prompt(lines, context) }],
-            "output_config": { "effort": "low" },
-            "fallbacks": "default",
-        })
+        });
+        let support = model_support(&self.model);
+        if support.effort {
+            body["output_config"] = serde_json::json!({ "effort": "low" });
+        }
+        if support.fallbacks {
+            body["fallbacks"] = serde_json::json!("default");
+        }
+        body
     }
 }
 
@@ -102,12 +148,16 @@ impl Translator for ClaudeTranslator {
             return Ok(Vec::new());
         }
         let key = reqwest::header::HeaderValue::from_str(&self.api_key).map_err(|_| TranslateError::Auth)?;
-        let response = self
+        let mut request = self
             .http
             .post(format!("{}/v1/messages", self.base_url))
             .header("x-api-key", key)
-            .header("anthropic-version", "2023-06-01")
-            .header("anthropic-beta", FALLBACK_BETA)
+            .header("anthropic-version", "2023-06-01");
+        // The beta header goes only with the `fallbacks` parameter it enables.
+        if model_support(&self.model).fallbacks {
+            request = request.header("anthropic-beta", FALLBACK_BETA);
+        }
+        let response = request
             .json(&self.request_body(lines, context))
             .send()
             .await
@@ -115,8 +165,15 @@ impl Translator for ClaudeTranslator {
             .map_err(|e| TranslateError::Transient(format!("network error: {}", e.without_url())))?;
 
         let status = response.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(TranslateError::Auth);
+        }
+        if status == reqwest::StatusCode::FORBIDDEN {
+            return Err(TranslateError::Forbidden);
+        }
+        // Model not found / parameter not accepted: retrying cannot help.
+        if status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::NOT_FOUND {
+            return Err(TranslateError::Rejected);
         }
         if !status.is_success() {
             // Body deliberately not included: it may echo meeting text.
@@ -127,8 +184,11 @@ impl Translator for ClaudeTranslator {
             .await
             .map_err(|_| TranslateError::Transient("unreadable response".to_string()))?;
 
-        if parsed.stop_reason.as_deref() == Some("refusal") {
-            return Err(TranslateError::Refusal);
+        match parsed.stop_reason.as_deref() {
+            Some("refusal") => return Err(TranslateError::Refusal),
+            // Cut off: a partial translation is never shown as a finished one.
+            Some("max_tokens") => return Err(TranslateError::BadShape),
+            _ => {}
         }
         let text: String = parsed
             .content

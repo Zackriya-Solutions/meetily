@@ -133,6 +133,8 @@ pub async fn run_meeting_translation(
     progress(0);
 
     let auth_failed = AtomicBool::new(false);
+    // First fatal error (key, model access, rejected model): its message is shown.
+    let fatal_error: std::sync::Mutex<Option<TranslateError>> = std::sync::Mutex::new(None);
     let mut outcome = MeetingTranslationOutcome { total, ..Default::default() };
     let mut skipped = 0usize;
     let mut done = 0usize;
@@ -142,6 +144,7 @@ pub async fn run_meeting_translation(
             let translator = translator.clone();
             let provider = provider.as_str();
             let auth_failed = &auth_failed;
+            let fatal_error = &fatal_error;
             async move {
                 if is_cancelled() || auth_failed.load(Ordering::SeqCst) {
                     return LineResult::Skipped;
@@ -162,8 +165,10 @@ pub async fn run_meeting_translation(
                             }
                         }
                     }
-                    Err(TranslateError::Auth) => {
-                        auth_failed.store(true, Ordering::SeqCst);
+                    Err(e) if e.is_fatal() => {
+                        if !auth_failed.swap(true, Ordering::SeqCst) {
+                            *fatal_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                        }
                         LineResult::Auth
                     }
                     // Refusal, bad shape, exhausted retries: left empty, retried by the next run.
@@ -193,7 +198,11 @@ pub async fn run_meeting_translation(
             "translation-error",
             serde_json::json!({
                 "kind": "auth",
-                "message": "Anthropic rejected the API key. Check it in Settings.",
+                "message": match fatal_error.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                    Some(TranslateError::Forbidden) => "The API key lacks access to this model. Choose another model in Settings.",
+                    Some(TranslateError::Rejected) => "Anthropic rejected the request for this model. Choose another model in Settings.",
+                    _ => "Anthropic rejected the API key. Check it in Settings.",
+                },
                 "meeting_id": meeting_id,
             }),
         );
@@ -530,6 +539,24 @@ mod tests {
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0]["kind"], "auth");
         assert!(sink.events("translation-complete").is_empty());
+    }
+
+    #[tokio::test]
+    async fn model_rejection_stops_the_run_with_one_error() {
+        let rows: Vec<(String, String)> = (0..6).map(|i| (format!("r{i}"), format!("english sentence number {i} here"))).collect();
+        let spec: Vec<(&str, &str, f64, Option<&str>)> =
+            rows.iter().enumerate().map(|(i, (id, t))| (id.as_str(), t.as_str(), i as f64, None)).collect();
+        let pool = pool_with(&spec).await;
+        let translator = Arc::new(FakeTranslator::default());
+        for (_, t) in &rows {
+            translator.fail.lock().unwrap().insert(t.clone(), TranslateError::Rejected);
+        }
+        let sink = Recorder::new();
+        let out = run_meeting_translation(&pool, "m1", translator, &sink, NEVER).await.unwrap();
+        assert!(out.auth_failed, "a rejected model stops the run like a bad key");
+        let errors = sink.events("translation-error");
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0]["message"].as_str().unwrap().contains("model"));
     }
 
     #[tokio::test]

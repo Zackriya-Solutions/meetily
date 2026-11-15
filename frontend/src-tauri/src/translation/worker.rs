@@ -53,14 +53,35 @@ pub struct TranslationUpdate {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TranslateError {
-    /// Bad/missing/forbidden API key (HTTP 401/403).
+    /// Bad or missing API key (HTTP 401).
     Auth,
+    /// The key has no access to the chosen model (HTTP 403).
+    Forbidden,
+    /// The request was rejected for this model (HTTP 400/404): e.g. a model id
+    /// the account cannot use or a parameter it does not accept.
+    Rejected,
     /// The model refused the request.
     Refusal,
     /// Network, 429 or 5xx: worth one retry.
     Transient(String),
     /// A coalesced reply could not be split back into one text per line.
     BadShape,
+}
+
+impl TranslateError {
+    /// Retrying cannot help: translation is switched off with one message.
+    pub fn is_fatal(&self) -> bool {
+        matches!(self, Self::Auth | Self::Forbidden | Self::Rejected)
+    }
+
+    /// The message shown once when a fatal error switches translation off.
+    pub fn fatal_message(&self) -> &'static str {
+        match self {
+            Self::Forbidden => "Translation stopped: the API key lacks access to this model. Choose another model in settings.",
+            Self::Rejected => "Translation stopped: Anthropic rejected the request for this model. Choose another model in settings.",
+            _ => "Translation stopped: the Anthropic API key was rejected. Check the key in settings.",
+        }
+    }
 }
 
 #[async_trait]
@@ -142,8 +163,10 @@ impl<S: TranslationSink> Worker<S> {
         self.context.push_back((english.to_string(), arabic.to_string()));
     }
 
-    /// Auth failed: tell the user once, fail everything waiting, stop translating.
-    fn switch_off(&mut self) {
+    /// A fatal error (key, model access, rejected model): tell the user once,
+    /// fail everything waiting, stop translating. Kind stays "auth" for every
+    /// fatal error: the session and the UI switch translation off on it.
+    fn switch_off(&mut self, error: &TranslateError) {
         if self.disabled {
             return;
         }
@@ -152,7 +175,7 @@ impl<S: TranslationSink> Worker<S> {
             "translation-error",
             serde_json::json!({
                 "kind": "auth",
-                "message": "Translation stopped: the Anthropic API key was rejected. Check the key in settings.",
+                "message": error.fatal_message(),
             }),
         );
         while let Some(q) = self.queue.pop_front() {
@@ -224,7 +247,7 @@ async fn run_worker(
             }
         };
 
-        let mut auth_failed = false;
+        let mut fatal: Option<TranslateError> = None;
         for (q, result) in batch.iter().zip(results) {
             match result {
                 Ok(text) => {
@@ -232,13 +255,15 @@ async fn run_worker(
                     w.emit_update(q.line.sequence_id, Some(text), TranslationStatus::Ok);
                 }
                 Err(e) => {
-                    auth_failed |= e == TranslateError::Auth;
+                    if e.is_fatal() && fatal.is_none() {
+                        fatal = Some(e);
+                    }
                     w.emit_update(q.line.sequence_id, None, TranslationStatus::Failed);
                 }
             }
         }
-        if auth_failed {
-            w.switch_off();
+        if let Some(error) = fatal {
+            w.switch_off(&error);
         }
     }
 }
@@ -273,17 +298,17 @@ async fn translate_batch(
         Err(TranslateError::Transient(m)) => {
             return lines.iter().map(|_| Err(TranslateError::Transient(m.clone()))).collect()
         }
-        Err(TranslateError::Auth) => return lines.iter().map(|_| Err(TranslateError::Auth)).collect(),
+        Err(e) if e.is_fatal() => return lines.iter().map(|_| Err(e.clone())).collect(),
         // Bad shape (or a refusal that may come from one line only): one line at a time.
-        Ok(_) | Err(TranslateError::BadShape) | Err(TranslateError::Refusal) => {}
+        Ok(_) | Err(_) => {}
     }
 
     let mut out = Vec::with_capacity(lines.len());
     let mut ctx: Vec<(String, String)> = context.to_vec();
-    let mut auth = false;
+    let mut fatal: Option<TranslateError> = None;
     for line in lines {
-        if auth {
-            out.push(Err(TranslateError::Auth));
+        if let Some(e) = &fatal {
+            out.push(Err(e.clone()));
             continue;
         }
         let r = match call_with_retry(translator, std::slice::from_ref(line), &ctx).await {
@@ -298,7 +323,7 @@ async fn translate_batch(
                 }
                 ctx.push((line.text.clone(), t.clone()));
             }
-            Err(TranslateError::Auth) => auth = true,
+            Err(e) if e.is_fatal() => fatal = Some(e.clone()),
             Err(_) => {}
         }
         out.push(r);
@@ -659,7 +684,9 @@ mod tests {
     async fn http_and_shape_errors_are_classified() {
         for (status, expect) in [
             (401u16, TranslateError::Auth),
-            (403, TranslateError::Auth),
+            (403, TranslateError::Forbidden),
+            (400, TranslateError::Rejected),
+            (404, TranslateError::Rejected),
             (429, TranslateError::Transient("HTTP 429".into())),
             (503, TranslateError::Transient("HTTP 503".into())),
         ] {
@@ -705,6 +732,79 @@ mod tests {
         assert_eq!(finals.len(), 3);
         assert!(finals.iter().all(|(_, s, _)| s == "failed"));
         assert_eq!(rec.events("translation-update")[0]["provider"], "claude");
+    }
+
+    async fn sent_with_model(model: &str) -> (Value, Option<String>) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ok_body("مرحبا")))
+            .mount(&server)
+            .await;
+        let t = ClaudeTranslator::with_base_url("k".into(), model.into(), server.uri());
+        t.translate(&[l(1)], &[]).await.unwrap();
+        let req = server.received_requests().await.unwrap().remove(0);
+        let beta = req.headers.get("anthropic-beta").map(|v| v.to_str().unwrap().to_string());
+        (serde_json::from_slice(&req.body).unwrap(), beta)
+    }
+
+    #[tokio::test]
+    async fn effort_and_fallbacks_only_for_models_that_accept_them() {
+        for model in [
+            "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5",
+            "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5", "claude-opus-5-5-20261101",
+        ] {
+            let (body, beta) = sent_with_model(model).await;
+            assert_eq!(body["output_config"]["effort"], "low", "{model}");
+            assert_eq!(body["fallbacks"], "default", "{model}");
+            assert_eq!(beta.as_deref(), Some("server-side-fallback-2026-07-01"), "{model}");
+        }
+        // Haiku 5.5 takes effort but has no server-side fallback.
+        let (body, beta) = sent_with_model("claude-haiku-5-5").await;
+        assert_eq!(body["output_config"]["effort"], "low");
+        assert!(body.get("fallbacks").is_none());
+        assert!(beta.is_none());
+        // Older or unknown models: neither.
+        for model in ["claude-sonnet-4-6", "claude-haiku-4-5", "claude-opus-4-8", "claude-opus-5-55"] {
+            let (body, beta) = sent_with_model(model).await;
+            assert!(body.get("output_config").is_none(), "{model}");
+            assert!(body.get("fallbacks").is_none(), "{model}");
+            assert!(beta.is_none(), "{model}");
+        }
+    }
+
+    #[tokio::test]
+    async fn max_tokens_stop_is_never_ok() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"content": [{"type": "text", "text": "نص مقطوع"}], "stop_reason": "max_tokens"}),
+            ))
+            .mount(&server)
+            .await;
+        assert_eq!(claude(&server).translate(&[l(1)], &[]).await, Err(TranslateError::BadShape));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn model_errors_switch_off_like_auth_with_their_own_message() {
+        for (error, needle) in [
+            (TranslateError::Forbidden, "API key lacks access to this model"),
+            (TranslateError::Rejected, "rejected the request for this model"),
+        ] {
+            let fake = Arc::new(FakeTranslator::scripted(vec![Err(error.clone())]));
+            let (tx, rec, h) = start(fake.clone());
+            for id in 1..=3 {
+                tx.send(l(id)).unwrap();
+            }
+            drop(tx);
+            h.await.unwrap();
+            assert_eq!(fake.calls().len(), 1, "{error:?}: no retry, no further calls");
+            let errs = rec.events("translation-error");
+            assert_eq!(errs.len(), 1, "{error:?}");
+            // Same kind as auth: the session switches translation off.
+            assert_eq!(errs[0]["kind"], "auth");
+            assert!(errs[0]["message"].as_str().unwrap().contains(needle), "{:?}", errs[0]);
+            assert!(rec.finals().iter().all(|(_, s, _)| s == "failed"));
+        }
     }
 
     #[test]
