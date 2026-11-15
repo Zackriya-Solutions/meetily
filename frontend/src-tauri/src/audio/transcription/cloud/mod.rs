@@ -5,6 +5,7 @@
 // into the existing `TranscriptionProvider` trait.
 
 pub mod deepgram;
+pub mod openai;
 pub mod http;
 pub mod wav;
 pub mod commands;
@@ -22,12 +23,14 @@ pub use wav::encode_wav_16k_mono;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloudKind {
     Deepgram,
+    OpenAi,
 }
 
 impl CloudKind {
     pub fn from_provider_id(id: &str) -> Option<Self> {
         match id {
             "deepgram" => Some(Self::Deepgram),
+            "openai" => Some(Self::OpenAi),
             _ => None,
         }
     }
@@ -36,12 +39,21 @@ impl CloudKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Deepgram => "deepgram",
+            Self::OpenAi => "openai",
         }
     }
 
     pub fn default_base_url(&self) -> &'static str {
         match self {
             Self::Deepgram => deepgram::DEFAULT_BASE_URL,
+            Self::OpenAi => openai::DEFAULT_BASE_URL,
+        }
+    }
+
+    pub fn default_model(&self) -> &'static str {
+        match self {
+            Self::Deepgram => deepgram::DEFAULT_MODEL,
+            Self::OpenAi => openai::DEFAULT_MODEL,
         }
     }
 }
@@ -138,6 +150,49 @@ impl CloudProvider {
             deepgram::parse_response(&body).ok_or_else(|| http::parse_error(self.kind))?;
         Ok(TranscriptResult { text, confidence, is_partial: false })
     }
+
+    async fn transcribe_openai(&self, wav: Vec<u8>) -> Result<TranscriptResult, TranscriptionError> {
+        let url = format!("{}/v1/audio/transcriptions", self.base_url);
+        let file = reqwest::multipart::Part::bytes(wav)
+            .file_name("chunk.wav")
+            .mime_str("audio/wav")
+            .map_err(|_| http::parse_error(self.kind))?;
+        let mut form = reqwest::multipart::Form::new();
+        for (name, value) in openai::form_fields(&self.model, self.language) {
+            form = form.text(name, value);
+        }
+        form = form.part("file", file);
+        let started = Instant::now();
+        let response = self
+            .client
+            .post(url)
+            .header("Authorization", openai::auth_header(&self.api_key))
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| http::transport_error(self.kind, &e))?;
+        let status = response.status();
+        perf_debug!(
+            "cloud {} status={} latency_ms={}",
+            self.kind.as_str(),
+            status.as_u16(),
+            started.elapsed().as_millis()
+        );
+        if !status.is_success() {
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            return Err(http::status_error(self.kind, status.as_u16(), retry_after.as_deref()));
+        }
+        let body = response
+            .bytes()
+            .await
+            .map_err(|e| http::transport_error(self.kind, &e))?;
+        let text = openai::parse_response(&body).ok_or_else(|| http::parse_error(self.kind))?;
+        Ok(TranscriptResult { text, confidence: None, is_partial: false })
+    }
 }
 
 #[async_trait]
@@ -153,6 +208,7 @@ impl TranscriptionProvider for CloudProvider {
         let wav = encode_wav_16k_mono(&audio);
         match self.kind {
             CloudKind::Deepgram => self.transcribe_deepgram(wav).await,
+            CloudKind::OpenAi => self.transcribe_openai(wav).await,
         }
     }
 
@@ -167,6 +223,7 @@ impl TranscriptionProvider for CloudProvider {
     fn provider_name(&self) -> &'static str {
         match self.kind {
             CloudKind::Deepgram => "Deepgram (cloud)",
+            CloudKind::OpenAi => "OpenAI (cloud)",
         }
     }
 }
@@ -183,7 +240,7 @@ pub async fn probe_key(
         kind,
         base_url,
         api_key,
-        deepgram::DEFAULT_MODEL.to_string(),
+        kind.default_model().to_string(),
         TranscriptLanguage::En,
         true, // zero-content probe, see above
     )?;
@@ -378,6 +435,141 @@ mod tests {
         assert!(CloudProvider::from_selection(&sel, KEY.into(), false).is_err());
         let other = EngineSelection { provider: "speechmatics".into(), ..sel };
         assert!(CloudProvider::from_selection(&other, KEY.into(), true).is_err());
+    }
+
+    fn openai_provider(server: &MockServer, language: TranscriptLanguage) -> CloudProvider {
+        CloudProvider::new(
+            CloudKind::OpenAi,
+            Some(server.uri()),
+            KEY.to_string(),
+            "gpt-4o-transcribe".to_string(),
+            language,
+            true,
+        )
+        .unwrap()
+    }
+
+    fn multipart_text(req: &wiremock::Request) -> String {
+        String::from_utf8_lossy(&req.body).into_owned()
+    }
+
+    #[tokio::test]
+    async fn openai_request_shape() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header("Authorization", format!("Bearer {}", KEY).as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": "مرحبا hello"})))
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        // Mixed: no `language` field, mixed-language prompt present.
+        let p = openai_provider(&server, TranscriptLanguage::ArEn);
+        let result = p.transcribe(vec![0.1f32; 16_000], Some("ar".into())).await.unwrap();
+        assert_eq!(result.text, "مرحبا hello");
+        assert_eq!(result.confidence, None);
+        assert!(!result.is_partial);
+        let reqs = server.received_requests().await.unwrap();
+        let ct = reqs[0].headers.get("content-type").unwrap().to_str().unwrap().to_string();
+        assert!(ct.starts_with("multipart/form-data"), "{ct}");
+        let body = multipart_text(&reqs[0]);
+        assert!(body.contains("name=\"model\"\r\n\r\ngpt-4o-transcribe"), "{body}");
+        assert!(body.contains("name=\"response_format\"\r\n\r\njson"));
+        assert!(body.contains("name=\"file\"; filename=\"chunk.wav\""));
+        assert!(body.contains("Content-Type: audio/wav"));
+        assert!(body.contains("RIFF"));
+        assert!(!body.contains("name=\"language\""), "ar-en must not pin a language");
+        assert!(body.contains("name=\"prompt\""));
+        assert!(body.contains(
+            "The speakers mix Arabic and English. Transcribe each word in the language it was spoken; write Arabic in Arabic script; do not translate."
+        ));
+
+        // Single languages: `language` present, no prompt.
+        for (lang, code) in [(TranscriptLanguage::Ar, "ar"), (TranscriptLanguage::En, "en")] {
+            let p = openai_provider(&server, lang);
+            p.transcribe(vec![0.0; 1600], None).await.unwrap();
+            let reqs = server.received_requests().await.unwrap();
+            let body = multipart_text(reqs.last().unwrap());
+            assert!(body.contains(&format!("name=\"language\"\r\n\r\n{code}\r\n")), "{body}");
+            assert!(!body.contains("name=\"prompt\""));
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_errors_classified_and_not_retried() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(401)).expect(1).mount(&server).await;
+        let err = openai_provider(&server, TranscriptLanguage::En)
+            .transcribe(vec![0.0; 1600], None).await.unwrap_err();
+        assert_eq!(classify(&err), CloudErrorKind::Auth);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "3"))
+            .mount(&server).await;
+        let err = openai_provider(&server, TranscriptLanguage::En)
+            .transcribe(vec![0.0; 1600], None).await.unwrap_err();
+        assert_eq!(classify(&err), CloudErrorKind::RateLimited { retry_after_ms: Some(3000) });
+        assert!(!err.to_string().contains(KEY));
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(502)).mount(&server).await;
+        let err = openai_provider(&server, TranscriptLanguage::En)
+            .transcribe(vec![0.0; 1600], None).await.unwrap_err();
+        assert_eq!(classify(&err), CloudErrorKind::Transient);
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(400)).mount(&server).await;
+        let err = openai_provider(&server, TranscriptLanguage::En)
+            .transcribe(vec![0.0; 1600], None).await.unwrap_err();
+        assert_eq!(classify(&err), CloudErrorKind::Other);
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_string("nope")).mount(&server).await;
+        let err = openai_provider(&server, TranscriptLanguage::En)
+            .transcribe(vec![0.0; 1600], None).await.unwrap_err();
+        assert_eq!(classify(&err), CloudErrorKind::Other);
+    }
+
+    #[test]
+    fn openai_selection_and_ids() {
+        assert_eq!(CloudKind::from_provider_id("openai"), Some(CloudKind::OpenAi));
+        assert_eq!(CloudKind::OpenAi.as_str(), "openai");
+        let sel = EngineSelection {
+            provider: "openai".into(),
+            model: "gpt-4o-transcribe".into(),
+            language: TranscriptLanguage::ArEn,
+        };
+        let p = CloudProvider::from_selection(&sel, KEY.into(), true).unwrap();
+        assert_eq!(p.provider_name(), "OpenAI (cloud)");
+        assert!(CloudProvider::from_selection(&sel, KEY.into(), false).is_err());
+    }
+
+    #[tokio::test]
+    async fn openai_probe_uses_default_model_and_friendly_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": ""})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        probe_key(CloudKind::OpenAi, Some(server.uri()), KEY.into()).await.unwrap();
+        let body = multipart_text(&server.received_requests().await.unwrap()[0]);
+        assert!(body.contains("gpt-4o-transcribe"));
+
+        for (status, expected) in [
+            (401, "OpenAI rejected the API key"),
+            (429, "OpenAI rate limit reached \u{2014} try again shortly"),
+            (503, "Couldn't reach OpenAI"),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST")).respond_with(ResponseTemplate::new(status)).mount(&server).await;
+            let err = probe_key(CloudKind::OpenAi, Some(server.uri()), KEY.into()).await.unwrap_err();
+            assert_eq!(err, expected);
+        }
     }
 
     #[tokio::test]

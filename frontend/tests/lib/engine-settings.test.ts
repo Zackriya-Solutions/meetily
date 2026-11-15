@@ -41,6 +41,10 @@ describe('engineChoices', () => {
     expect(engine.engineChoices('en', {}).map(key)).not.toContain('deepgram');
     expect(engine.engineChoices('en', { deepgram: false }).map(key)).not.toContain('deepgram');
     expect(engine.engineChoices('en', { deepgram: true }).map(key)).toContain('deepgram');
+    expect(engine.engineChoices('en', { openai: true }).map(key)).toContain('openai');
+    expect(engine.engineChoices('ar-en', { openai: true }).find(c => c.provider === 'openai'))
+      .toEqual({ provider: 'openai', model: 'gpt-4o-transcribe', language: 'ar-en' });
+    expect(engine.engineChoices('en', { speechmatics: true }).map(key)).not.toContain('speechmatics');
   });
 });
 

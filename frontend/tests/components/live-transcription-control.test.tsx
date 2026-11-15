@@ -285,6 +285,15 @@ describe('cloud engine in the live picker', () => {
     expect(sent('api_get_transcript_api_key')).toHaveLength(0);
   });
 
+  test('live picker offers OpenAI when its key is present and asks consent naming OpenAI', async () => {
+    presence = { openai: true };
+    await render(true);
+    expect(values()).toContain('openai:gpt-4o-transcribe');
+    await pick('openai:gpt-4o-transcribe');
+    expect(text()).toContain('Meeting audio will be sent to OpenAI for transcription.');
+    expect(sent('set_live_transcription')).toHaveLength(0);
+  });
+
   test('live picker hides Deepgram without a key', async () => {
     await render(false);
     expect(values()).not.toContain('deepgram:nova-3');

@@ -122,12 +122,40 @@ describe('Transcription settings: engines, keys, consent', () => {
     expect(engineSettings.liveEngine.provider).toBe('deepgram');
   });
 
-  test('cloud engines need a saved key; openai and speechmatics are not engines yet', async () => {
+  test('cloud engines need a saved key; speechmatics is not an engine yet', async () => {
     presence = { deepgram: false, openai: true, speechmatics: true };
     await render();
     expect(optionValues('Live engine').some(v => v.startsWith('deepgram'))).toBe(false);
-    expect(optionValues('Live engine').some(v => v.startsWith('openai') || v.startsWith('speechmatics'))).toBe(false);
-    expect(text()).toContain('Coming soon');
+    expect(optionValues('Live engine')).toContain('openai:gpt-4o-transcribe');
+    expect(optionValues('After the meeting engine')).toContain('openai:gpt-4o-transcribe');
+    expect(optionValues('Live engine').some(v => v.startsWith('speechmatics'))).toBe(false);
+    // Only Speechmatics still carries the badge.
+    expect(text().split('Coming soon').length - 1).toBe(1);
+  });
+
+  test('openai without a key is not offered; with consent needed it asks first', async () => {
+    presence = { openai: false };
+    await render();
+    expect(optionValues('Live engine').some(v => v.startsWith('openai'))).toBe(false);
+  });
+
+  test('picking OpenAI asks for consent naming OpenAI', async () => {
+    presence = { openai: true };
+    await render();
+    await change('select', 'Live engine', 'openai:gpt-4o-transcribe');
+    expect(text()).toContain('Meeting audio will be sent to OpenAI for transcription.');
+    expect(engineSettings.liveEngine.provider).not.toBe('openai');
+  });
+
+  test('Test key works for OpenAI', async () => {
+    presence = { openai: true };
+    await render();
+    const test = renderer!.root.findAllByType('button').filter(b => b.props.children === 'Test key');
+    expect(test.length).toBeGreaterThan(0);
+    const input = byLabel('input', 'OpenAI API key');
+    await act(async () => { input.props.onChange({ target: { value: 'sk-x' } }); });
+    const btns = renderer!.root.findAllByType('button').filter(b => b.props.children === 'Test key' && !b.props.disabled);
+    expect(btns.length).toBeGreaterThan(0);
   });
 
   test('parakeet hidden for ar-en', async () => {

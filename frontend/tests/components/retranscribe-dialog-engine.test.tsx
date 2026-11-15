@@ -103,6 +103,12 @@ test('lists a cloud engine only when its key exists and sends the chosen cloud s
   expect(started()[0][1].selection).toEqual({ provider: 'deepgram', model: 'nova-3', language: 'ar' });
 });
 
+test('OpenAI is listed once its key exists', async () => {
+  keys = { deepgram: 'dg-key', openai: 'sk-key' };
+  await render();
+  expect(renderer!.root.findAll(n => n.props?.value === 'openai:gpt-4o-transcribe' && n.type !== Select).length).toBeGreaterThan(0);
+});
+
 test('a language that the engine cannot do moves the choice to one it can', async () => {
   settings.postMeetingEngine = { provider: 'parakeet', model: 'p', language: 'en' };
   await render();

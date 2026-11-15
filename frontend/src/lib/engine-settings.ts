@@ -36,18 +36,20 @@ export const LANGUAGE_LABELS: Record<TranscriptLanguage, string> = {
   'ar-en': 'Arabic + English',
 };
 
-// Cloud engines offered in the pickers, and only with a saved key. OpenAI and Speechmatics have
-// key fields in settings but no engine yet (Task 10), so they are not selectable: offering an
-// engine that cannot run would only produce an error at recording start. The native side also
-// checks the key and the user's consent before it sends any audio.
+// Cloud engines offered in the pickers, and only with a saved key. Speechmatics has a key field
+// in settings but no engine yet, so it is not selectable: offering an engine that cannot run
+// would only produce an error at recording start. OpenAI is offered for live too: its real
+// per-chunk latency has not been measured here (manual check). The native side also checks the
+// key and the user's consent before it sends any audio.
 const CLOUD_CHOICES: Array<{ provider: string; model: string }> = [
   { provider: 'deepgram', model: 'nova-3' },
+  { provider: 'openai', model: 'gpt-4o-transcribe' },
 ];
 
 /** Providers with an API key field in settings. `available` = has a working engine today. */
 export const CLOUD_KEY_PROVIDERS: Array<{ provider: string; label: string; available: boolean }> = [
   { provider: 'deepgram', label: 'Deepgram', available: true },
-  { provider: 'openai', label: 'OpenAI', available: false },
+  { provider: 'openai', label: 'OpenAI', available: true },
   { provider: 'speechmatics', label: 'Speechmatics', available: false },
 ];
 
