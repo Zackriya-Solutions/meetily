@@ -24,6 +24,27 @@ const MEETING_NAME_KEY = 'last_recording_meeting_name';
 /** How long a record-only stop waits for this recording's `recording-stopped` event. */
 const STOPPED_EVENT_WAIT_MS = 5000;
 
+interface StoppedPayload {
+  folder_path?: string | null;
+  meeting_name?: string | null;
+}
+
+/**
+ * Shared by every mounted copy of this hook (app/page.tsx and RecordingPostProcessingProvider
+ * both mount it): a per-copy guard let one copy clear the folder another copy's stop still needed.
+ */
+const shared: { stopInProgress: boolean; stopped: StoppedPayload | null } = {
+  stopInProgress: false,
+  /** Latest `recording-stopped` payload no stop has taken yet. */
+  stopped: null,
+};
+
+/** Test hook: module state outlives mounted components. */
+export function resetRecordingStopState(): void {
+  shared.stopInProgress = false;
+  shared.stopped = null;
+}
+
 function clearStoppedRecordingKeys() {
   try {
     sessionStorage.removeItem(FOLDER_PATH_KEY);
@@ -120,8 +141,9 @@ export function useRecordingStop(
     let cancelled = false;
     listen('recording-started', () => {
       // A stop still saving (e.g. a tray start during the live wait) owns the keys and
-      // clears them itself when it finishes.
-      if (stopInProgressRef.current) return;
+      // clears them itself when it finishes, whichever mounted copy runs it.
+      if (stopInProgressRef.current || shared.stopInProgress) return;
+      shared.stopped = null;
       clearStoppedRecordingKeys();
       recordingStoppedDataRef.current = null;
       stoppedEventSeenRef.current = false;
@@ -144,6 +166,7 @@ export function useRecordingStop(
           meeting_name?: string;
         }>('recording-stopped', async (event) => {
           // Create promise that resolves when sessionStorage is set (prevents race condition)
+          shared.stopped = { folder_path: event.payload?.folder_path ?? null, meeting_name: event.payload?.meeting_name ?? null };
           recordingStoppedDataRef.current = (async () => {
             const { folder_path, meeting_name } = event.payload;
 
@@ -189,11 +212,16 @@ export function useRecordingStop(
       await recordingStoppedDataRef.current;
     }
 
-    // Guard: prevent duplicate/concurrent stop calls
-    if (stopInProgressRef.current) {
+    // Guard: prevent duplicate/concurrent stop calls, across every mounted copy too
+    if (stopInProgressRef.current || shared.stopInProgress) {
       return;
     }
     stopInProgressRef.current = true;
+    shared.stopInProgress = true;
+    // This stop's `recording-stopped` payload, taken now so a later recording's event can
+    // never replace it (taken at save time instead if it has not arrived yet).
+    let thisStop: StoppedPayload | null = shared.stopped;
+    shared.stopped = null;
 
     // Was live transcription on when the recording ended? Taken from what the recording used
     // (remembered at start / on every switch), because the native slot is gone after stop.
@@ -341,9 +369,14 @@ export function useRecordingStop(
           }
         }
 
-        // Get folder_path and meeting_name from recording-stopped event
-        const folderPath = sessionStorage.getItem(FOLDER_PATH_KEY);
-        const savedMeetingName = sessionStorage.getItem(MEETING_NAME_KEY);
+        // Get folder_path and meeting_name from this stop's recording-stopped event; the
+        // session keys are only a fallback when no payload was captured.
+        if (thisStop === null && shared.stopped !== null) {
+          thisStop = shared.stopped;
+          shared.stopped = null;
+        }
+        const folderPath = thisStop ? thisStop.folder_path ?? null : sessionStorage.getItem(FOLDER_PATH_KEY);
+        const savedMeetingName = thisStop ? thisStop.meeting_name ?? null : sessionStorage.getItem(MEETING_NAME_KEY);
 
         console.log('💾 Saving COMPLETE transcripts to database...', {
           transcript_count: freshTranscripts.length,
@@ -535,6 +568,7 @@ export function useRecordingStop(
       stoppedEventSeenRef.current = false;
       // Always reset the guard flag when done
       stopInProgressRef.current = false;
+      shared.stopInProgress = false;
     }
   }, [
     setIsRecording,

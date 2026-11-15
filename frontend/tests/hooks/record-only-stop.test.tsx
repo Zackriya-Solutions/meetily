@@ -41,12 +41,16 @@ const LIVE_TRANSCRIPT = { id: 'x', text: 'live text', timestamp: '00:00' };
 const transcriptsRef: { current: Array<typeof LIVE_TRANSCRIPT & { sequence_id?: number }> } = { current: [] };
 const translationsRef: { current: Record<number, any> } = { current: {} };
 let transcriptModelConfig = { provider: 'localWhisper', model: 'base' };
-const handlers = new Map<string, (event: { payload: any }) => unknown>();
+// Every listener of an event gets it (two mounted copies of the hook both listen).
+const handlers = new Map<string, Set<(event: { payload: any }) => unknown>>();
 const listen = mock(async (name: string, cb: (event: { payload: any }) => unknown) => {
-  handlers.set(name, cb);
-  return () => {};
+  if (!handlers.has(name)) handlers.set(name, new Set());
+  handlers.get(name)!.add(cb);
+  return () => { handlers.get(name)?.delete(cb); };
 });
-const emit = async (name: string, payload: any) => { await handlers.get(name)?.({ payload }); };
+const emit = async (name: string, payload: any) => {
+  await Promise.all([...(handlers.get(name) ?? [])].map(cb => cb({ payload })));
+};
 
 mock.module('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 mock.module('@tauri-apps/api/event', () => ({ listen }));
@@ -87,7 +91,7 @@ mock.module('../../src/lib/summary-language-preferences', () => ({
   detectAndCacheSummaryLanguage: async () => ({}),
 }));
 
-const { useRecordingStop } = await import('../../src/hooks/useRecordingStop');
+const { useRecordingStop, resetRecordingStopState } = await import('../../src/hooks/useRecordingStop');
 const engine = await import('../../src/lib/engine-settings');
 const translation = await import('../../src/lib/translation');
 const LIVE = { provider: 'localWhisper', model: 'base', language: 'en' as const };
@@ -121,6 +125,7 @@ type StopOpts = {
 async function stop(mode: 'live' | 'record_only' | null, opts: StopOpts = {}) {
   store.clear();
   handlers.clear();
+  resetRecordingStopState();
   for (const [k, v] of Object.entries(opts.stale ?? {})) store.set(k, v);
   if (mode === 'live') engine.rememberLiveSelection(LIVE);
   else if (mode === 'record_only') engine.rememberLiveSelection(null);
@@ -327,11 +332,35 @@ describe('record-only stop flow', () => {
     expect(store.has('last_recording_meeting_name')).toBe(false);
   });
 
+  test('two mounted copies: a recording started during one copy\'s stop does not drop its folder', async () => {
+    // app/page.tsx and RecordingPostProcessingProvider both mount useRecordingStop. Copy A
+    // runs the stop; copy B must not clear A's folder when a new recording starts meanwhile.
+    store.clear();
+    handlers.clear();
+    resetRecordingStopState();
+    engine.rememberLiveSelection(LIVE);
+    transcriptsRef.current = [LIVE_TRANSCRIPT];
+    for (const m of [saveMeeting, getTranscriptionStatus]) m.mockClear();
+    const win = { localStorage: storage, sessionStorage: storage, addEventListener() {}, removeEventListener() {} };
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: win });
+    Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: storage });
+    let handleA: (callApi: boolean) => Promise<void> = async () => {};
+    const ProbeA = () => { handleA = useRecordingStop(() => {}, () => {}).handleRecordingStop; return null; };
+    const ProbeB = () => { useRecordingStop(() => {}, () => {}); return null; };
+    await act(async () => { create(<><ProbeA /><ProbeB /></>); });
+    await act(async () => { await emit('recording-stopped', { folder_path: '/rec/live', meeting_name: 'Live' }); });
+    setTimeout(() => { void emit('recording-started', {}); }, 100);
+    await act(async () => { await handleA(true); });
+    expect(saveMeeting.mock.calls[0]?.[2]).toBe('/rec/live');
+    expect(saveMeeting.mock.calls[0]?.[0]).toBe('Live');
+  }, 15000);
+
   test('a recording started while the previous stop is still saving does not drop its folder', async () => {
     // Live stop: the folder event has arrived; a new recording starts (e.g. from the tray)
     // during the live wait, before the earlier meeting is saved.
     store.clear();
     handlers.clear();
+    resetRecordingStopState();
     engine.rememberLiveSelection(LIVE);
     transcriptsRef.current = [LIVE_TRANSCRIPT];
     for (const m of [saveMeeting, getTranscriptionStatus]) m.mockClear();
