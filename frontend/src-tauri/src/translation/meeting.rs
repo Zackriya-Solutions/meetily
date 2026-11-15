@@ -239,14 +239,31 @@ pub fn translation_used_in(folder: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// After a re-transcription: when translation was used for this meeting, run
-/// `start` (which starts `translate_meeting`). Returns whether it ran.
-pub async fn translate_after_retranscription<F, Fut>(folder: &Path, start: F) -> bool
+/// Whether any of the meeting's rows has a translation. Read before a
+/// re-transcription replaces the rows (which drops the translations).
+pub async fn meeting_has_translations(pool: &SqlitePool, meeting_id: &str) -> bool {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM transcripts WHERE meeting_id = ? AND TRIM(COALESCE(translation, '')) != '')",
+    )
+    .bind(meeting_id)
+    .fetch_one(pool)
+    .await
+    .map(|found| found != 0)
+    .unwrap_or_else(|e| {
+        warn!("Could not check for translations: {e}");
+        false
+    })
+}
+
+/// After a re-transcription: when translation was used for this meeting (live,
+/// per metadata.json) or it had any translations (e.g. translated after the
+/// meeting), run `start` (which starts `translate_meeting`). Returns whether it ran.
+pub async fn translate_after_retranscription<F, Fut>(folder: &Path, had_translations: bool, start: F) -> bool
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = ()>,
 {
-    if !translation_used_in(folder) {
+    if !had_translations && !translation_used_in(folder) {
         return false;
     }
     start().await;
@@ -287,9 +304,14 @@ pub async fn start_meeting_translation<R: Runtime>(app: AppHandle<R>, meeting_id
 }
 
 /// Called when a re-transcription finishes: re-translate if it was used.
-pub async fn retranslate_after_retranscription<R: Runtime>(app: AppHandle<R>, meeting_id: String, folder: String) {
+pub async fn retranslate_after_retranscription<R: Runtime>(
+    app: AppHandle<R>,
+    meeting_id: String,
+    folder: String,
+    had_translations: bool,
+) {
     let app2 = app.clone();
-    translate_after_retranscription(Path::new(&folder), || async move {
+    translate_after_retranscription(Path::new(&folder), had_translations, || async move {
         if let Err(message) = start_meeting_translation(app2.clone(), meeting_id).await {
             warn!("Translation after re-transcription not started: {message}");
             let _ = app2.emit(
@@ -607,13 +629,35 @@ mod tests {
         std::fs::write(dir.path().join("metadata.json"), r#"{"translation_used": true}"#).unwrap();
         let started = Arc::new(AtomicBool::new(false));
         let s = started.clone();
-        assert!(translate_after_retranscription(dir.path(), || async move { s.store(true, Ordering::SeqCst) }).await);
+        assert!(translate_after_retranscription(dir.path(), false, || async move { s.store(true, Ordering::SeqCst) }).await);
         assert!(started.load(Ordering::SeqCst));
 
         std::fs::write(dir.path().join("metadata.json"), r#"{"translation_used": false}"#).unwrap();
         let started = Arc::new(AtomicBool::new(false));
         let s = started.clone();
-        assert!(!translate_after_retranscription(dir.path(), || async move { s.store(true, Ordering::SeqCst) }).await);
+        assert!(!translate_after_retranscription(dir.path(), false, || async move { s.store(true, Ordering::SeqCst) }).await);
         assert!(!started.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn retranscription_of_a_translated_meeting_translates_again_without_live_use() {
+        // Translated after the meeting (no `translation_used` in metadata.json).
+        let dir = tempfile::tempdir().unwrap();
+        let started = Arc::new(AtomicBool::new(false));
+        let s = started.clone();
+        assert!(translate_after_retranscription(dir.path(), true, || async move { s.store(true, Ordering::SeqCst) }).await);
+        assert!(started.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn meeting_has_translations_reads_the_rows() {
+        let pool = pool_with(&[("a", "first english sentence here", 0.0, None)]).await;
+        assert!(!meeting_has_translations(&pool, "m1").await);
+        let pool = pool_with(&[
+            ("a", "first english sentence here", 0.0, None),
+            ("b", "second english sentence here", 1.0, Some("ترجمة")),
+        ])
+        .await;
+        assert!(meeting_has_translations(&pool, "m1").await);
     }
 }

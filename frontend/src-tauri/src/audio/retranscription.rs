@@ -129,6 +129,11 @@ pub async fn start_retranscription<R: Runtime>(
     let is_local = !selection.is_cloud();
     let use_parakeet = selection.provider == PROVIDER_PARAKEET;
     let folder_for_translation = meeting_folder_path.clone();
+    // Read before the rows are replaced (which drops their translations).
+    let had_translations = match app.try_state::<AppState>() {
+        Some(state) => crate::translation::meeting::meeting_has_translations(state.db_manager.pool(), &meeting_id).await,
+        None => false,
+    };
     let result = run_retranscription(app.clone(), meeting_id.clone(), meeting_folder_path, selection).await;
 
     // Unload a local engine after the batch job (success, failure, or cancellation).
@@ -155,6 +160,7 @@ pub async fn start_retranscription<R: Runtime>(
                 app.clone(),
                 res.meeting_id.clone(),
                 folder_for_translation,
+                had_translations,
             )
             .await;
         }
