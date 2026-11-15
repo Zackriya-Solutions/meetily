@@ -15,7 +15,7 @@ import {
 } from '@/lib/translation';
 
 /** `transcription-warning` kinds shown as warning toasts (Rust: transcription/worker.rs). */
-const WARNING_KINDS = new Set(['fallback_unavailable', 'cloud_stopped', 'chunk_failed']);
+const WARNING_KINDS = new Set(['fallback_unavailable', 'cloud_stopped', 'chunk_failed', 'live_unavailable']);
 
 interface FallbackWarning {
   kind: string;

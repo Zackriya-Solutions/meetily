@@ -474,9 +474,11 @@ async fn init_live_engine_for_start<R: Runtime>(
         ));
     }
 
-    if let Err(error) = super::retranscription::check_live_engine_against_retranscription(&selection) {
-        emit_startup_error(&error);
-        return Err(error);
+    if !live_allowed_alongside_retranscription(
+        app,
+        super::retranscription::check_live_engine_against_retranscription(&selection),
+    ) {
+        return Ok(None);
     }
     info!(
         "🔍 Loading live engine before starting recording: provider={}, model={}",
@@ -491,6 +493,27 @@ async fn init_live_engine_for_start<R: Runtime>(
             error!("Live engine initialization failed: {}", error);
             emit_startup_error(&error);
             Err(error)
+        }
+    }
+}
+
+/// Start-time answer to a running retranscription that uses another model of
+/// the same local engine: `true` = load the live engine. A conflict never
+/// refuses the recording (manual or Meet start): it starts with live off and a
+/// `live_unavailable` warning.
+fn live_allowed_alongside_retranscription<S: transcription::worker::EventSink>(
+    sink: &S,
+    check: Result<(), String>,
+) -> bool {
+    match check {
+        Ok(()) => true,
+        Err(error) => {
+            warn!("Live transcription off at start: {}", error);
+            let _ = sink.emit_json("transcription-warning", serde_json::json!({
+                "kind": "live_unavailable",
+                "message": "Live transcript is off while another meeting is being transcribed with a different model.",
+            }));
+            false
         }
     }
 }
@@ -2709,6 +2732,44 @@ pub fn read_recording_metadata(folder: &std::path::Path) -> RecordingMetadataInf
 #[tauri::command]
 pub async fn get_recording_metadata(folder_path: String) -> Result<RecordingMetadataInfo, String> {
     Ok(read_recording_metadata(std::path::Path::new(&folder_path)))
+}
+
+#[cfg(test)]
+mod live_start_retranscription_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<(String, serde_json::Value)>>>);
+    impl transcription::worker::EventSink for Sink {
+        fn emit_json(&self, event: &str, payload: serde_json::Value) -> bool {
+            self.0.lock().unwrap().push((event.to_string(), payload));
+            true
+        }
+    }
+
+    #[test]
+    fn no_conflict_loads_the_live_engine_silently() {
+        let sink = Sink::default();
+        assert_eq!(live_allowed_alongside_retranscription(&sink, Ok(())), true);
+        assert!(sink.0.lock().unwrap().is_empty());
+    }
+
+    /// Manual and Meet starts both go through init_live_engine_for_start:
+    /// the recording must start (live off), never be refused.
+    #[test]
+    fn a_conflicting_retranscription_starts_with_live_off_and_warns() {
+        let sink = Sink::default();
+        assert!(!live_allowed_alongside_retranscription(&sink, Err("busy".into())));
+        let seen = sink.0.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "transcription-warning");
+        assert_eq!(seen[0].1["kind"], "live_unavailable");
+        assert_eq!(
+            seen[0].1["message"],
+            "Live transcript is off while another meeting is being transcribed with a different model."
+        );
+    }
 }
 
 #[cfg(test)]

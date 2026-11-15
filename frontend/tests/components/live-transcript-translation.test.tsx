@@ -223,6 +223,15 @@ describe('transcription events', () => {
     expect(toastError).not.toHaveBeenCalled();
   });
 
+  test('a live_unavailable warning (retranscription running at start) shows as a warning toast', async () => {
+    toastWarning.mockClear();
+    toastError.mockClear();
+    const message = 'Live transcript is off while another meeting is being transcribed with a different model.';
+    await emit('transcription-warning', { kind: 'live_unavailable', message });
+    expect(toastWarning.mock.calls.map(c => c[0])).toEqual([message]);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
   test('a gap shows a muted line at its position in the transcript', async () => {
     await emit('transcript-gap', { audio_start_time: 2.5, audio_end_time: 4.5 });
     await emit('transcript-gap', { audio_start_time: 2.5, audio_end_time: 4.5 }); // repeated: shown once
