@@ -38,6 +38,9 @@ pub struct MeetingMetadata {
     pub transcript_file: String,
     pub sample_rate: u32,
     pub status: String,  // "recording", "completed", "error"
+    /// Defaults to `Live` so metadata.json files written before this field existed still load.
+    #[serde(default)]
+    pub transcription_mode: super::transcription_mode::TranscriptionMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +55,7 @@ pub struct RecordingSaver {
     meeting_folder: Option<PathBuf>,
     meeting_name: Option<String>,
     metadata: Option<MeetingMetadata>,
+    transcription_mode: super::transcription_mode::TranscriptionMode,
     transcript_segments: Arc<Mutex<Vec<TranscriptSegment>>>,
     is_saving: Arc<Mutex<bool>>,
 }
@@ -63,6 +67,7 @@ impl RecordingSaver {
             meeting_folder: None,
             meeting_name: None,
             metadata: None,
+            transcription_mode: Default::default(),
             transcript_segments: Arc::new(Mutex::new(Vec::new())),
             is_saving: Arc::new(Mutex::new(false)),
         }
@@ -71,6 +76,11 @@ impl RecordingSaver {
     /// Set the meeting name for this recording session
     pub fn set_meeting_name(&mut self, name: Option<String>) {
         self.meeting_name = name;
+    }
+
+    /// Set the transcription mode recorded in metadata.json (call before recording starts)
+    pub fn set_transcription_mode(&mut self, mode: super::transcription_mode::TranscriptionMode) {
+        self.transcription_mode = mode;
     }
 
     /// Set device information in metadata
@@ -253,6 +263,7 @@ impl RecordingSaver {
             transcript_file: "transcripts.json".to_string(),
             sample_rate: 48000,
             status: "recording".to_string(),
+            transcription_mode: self.transcription_mode,
         };
 
         // Write initial metadata.json
@@ -474,5 +485,30 @@ impl RecordingSaver {
 impl Default for RecordingSaver {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod metadata_mode_tests {
+    use super::*;
+    use crate::audio::transcription_mode::TranscriptionMode;
+
+    const BASE: &str = r#""version":"1.0","meeting_id":null,"meeting_name":"m","created_at":"2026-01-01T00:00:00Z","completed_at":null,"duration_seconds":null,"devices":{"microphone":null,"system_audio":null},"audio_file":"audio.mp4","transcript_file":"transcripts.json","sample_rate":48000,"status":"completed""#;
+
+    #[test]
+    fn metadata_without_mode_defaults_to_live() {
+        let m: MeetingMetadata = serde_json::from_str(&format!("{{{}}}", BASE)).unwrap();
+        assert_eq!(m.transcription_mode, TranscriptionMode::Live);
+    }
+
+    #[test]
+    fn metadata_record_only_round_trips() {
+        let m: MeetingMetadata =
+            serde_json::from_str(&format!("{{{},\"transcription_mode\":\"record_only\"}}", BASE)).unwrap();
+        assert_eq!(m.transcription_mode, TranscriptionMode::RecordOnly);
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.contains("\"transcription_mode\":\"record_only\""));
+        let back: MeetingMetadata = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.transcription_mode, TranscriptionMode::RecordOnly);
     }
 }

@@ -542,6 +542,11 @@ impl RecordingManager {
         self.recording_saver.set_meeting_name(name);
     }
 
+    /// Set the transcription mode written to metadata.json (call before `start_recording`)
+    pub fn set_transcription_mode(&mut self, mode: super::transcription_mode::TranscriptionMode) {
+        self.recording_saver.set_transcription_mode(mode);
+    }
+
     /// Add a structured transcript segment to be saved later
     pub fn add_transcript_segment(&self, segment: super::recording_saver::TranscriptSegment) {
         self.recording_saver.add_transcript_segment(segment);
