@@ -8,6 +8,7 @@ import { cachedDeviceLabel } from '@/lib/audioDevices';
 import { toast } from 'sonner';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { useConfig } from '@/contexts/ConfigContext';
+import { MeetingDetectionSettings } from '@/components/MeetingDetectionSettings';
 import { getEngineSettings, updateEngineSettings } from '@/lib/engine-settings';
 
 export interface RecordingPreferences {
@@ -307,6 +308,9 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
           </div>
         </div>
       </div>
+
+      {/* Google Meet auto-detect */}
+      <MeetingDetectionSettings />
     </div>
   );
 }

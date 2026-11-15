@@ -45,3 +45,20 @@ pub async fn request_screen_recording_permission() -> bool {
     super::request_screen_recording_permission_async().await;
     super::screen_recording_permission_async().await
 }
+
+/// Opens System Settings at Privacy & Security > Screen Recording (macOS only).
+#[tauri::command]
+pub async fn open_screen_recording_settings() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to open System Settings: {e}"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(())
+    }
+}

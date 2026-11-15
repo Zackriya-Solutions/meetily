@@ -909,6 +909,7 @@ pub fn run() {
             meeting_detect::commands::cancel_auto_recording,
             meeting_detect::commands::get_screen_recording_permission,
             meeting_detect::commands::request_screen_recording_permission,
+            meeting_detect::commands::open_screen_recording_settings,
             translation::meeting::translate_meeting,
             translation::meeting::cancel_translate_meeting,
             api::api_save_transcript_config,
