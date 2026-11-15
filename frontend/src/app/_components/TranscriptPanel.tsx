@@ -57,12 +57,12 @@ export function TranscriptPanel({
           <div className="flex  flex-col space-y-2">
             <div className="flex justify-center  items-center space-x-2">
               <ButtonGroup>
-                {transcripts?.length > 0 && (
+                {(transcripts?.length > 0 || isRecording) && (
                   <Button
                     variant="outline"
                     size="sm"
                     onClick={copyTranscript}
-                    title="Copy Transcript"
+                    title="Copy the transcript from the start up to now"
                   >
                     <Copy />
                     <span className='hidden md:inline'>

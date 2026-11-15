@@ -464,12 +464,21 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
       return `[${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}]`;
     };
 
+    if (transcripts.length === 0) {
+      toast.info("Nothing to copy yet", {
+        description: "Turn on live transcript to capture text during the meeting.",
+      });
+      return;
+    }
+
     const fullTranscript = transcripts
       .map(t => `${formatTime(t.audio_start_time)} ${t.text}`)
       .join('\n');
-    navigator.clipboard.writeText(fullTranscript);
 
-    toast.success("Transcript copied to clipboard");
+    navigator.clipboard.writeText(fullTranscript).then(
+      () => toast.success(`Copied ${transcripts.length} lines up to now`),
+      () => toast.error("Couldn't copy the transcript. Try again."),
+    );
   }, [transcripts]);
 
   // Force flush buffer (for final transcript processing)
