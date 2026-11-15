@@ -53,6 +53,7 @@ pub mod openrouter;
 pub mod parakeet_engine;
 pub mod state;
 pub mod summary;
+pub mod translation;
 pub mod tray;
 pub mod utils;
 pub mod whisper_engine;
@@ -867,6 +868,8 @@ pub fn run() {
             api::api_get_transcript_config,
             audio::transcription::engine_selection::commands::get_engine_settings,
             audio::transcription::engine_selection::commands::save_engine_settings,
+            translation::settings::commands::get_translation_settings,
+            translation::settings::commands::save_translation_settings,
             api::api_save_transcript_config,
             api::api_get_transcript_api_key,
             api::api_delete_meeting,
