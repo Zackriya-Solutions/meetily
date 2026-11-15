@@ -6,6 +6,7 @@
 
 pub mod deepgram;
 pub mod openai;
+pub mod custom;
 pub mod http;
 pub mod wav;
 pub mod commands;
@@ -24,6 +25,7 @@ pub use wav::encode_wav_16k_mono;
 pub enum CloudKind {
     Deepgram,
     OpenAi,
+    CustomOpenAi,
 }
 
 impl CloudKind {
@@ -31,6 +33,7 @@ impl CloudKind {
         match id {
             "deepgram" => Some(Self::Deepgram),
             "openai" => Some(Self::OpenAi),
+            custom::PROVIDER_ID => Some(Self::CustomOpenAi),
             _ => None,
         }
     }
@@ -40,6 +43,7 @@ impl CloudKind {
         match self {
             Self::Deepgram => "deepgram",
             Self::OpenAi => "openai",
+            Self::CustomOpenAi => custom::PROVIDER_ID,
         }
     }
 
@@ -47,6 +51,8 @@ impl CloudKind {
         match self {
             Self::Deepgram => deepgram::DEFAULT_BASE_URL,
             Self::OpenAi => openai::DEFAULT_BASE_URL,
+            // No default: the user's endpoint is required (see `from_selection_with_base`).
+            Self::CustomOpenAi => "",
         }
     }
 
@@ -54,6 +60,7 @@ impl CloudKind {
         match self {
             Self::Deepgram => deepgram::DEFAULT_MODEL,
             Self::OpenAi => openai::DEFAULT_MODEL,
+            Self::CustomOpenAi => custom::FALLBACK_MODEL,
         }
     }
 }
@@ -90,7 +97,12 @@ impl CloudProvider {
         }
         Ok(Self {
             kind,
-            client: http::build_client()?,
+            client: if kind == CloudKind::CustomOpenAi {
+                // A user-supplied host must not bounce the audio elsewhere (e.g. to http).
+                http::build_client_no_redirect()?
+            } else {
+                http::build_client()?
+            },
             base_url: base_url
                 .unwrap_or_else(|| kind.default_base_url().to_string())
                 .trim_end_matches('/')
@@ -102,16 +114,36 @@ impl CloudProvider {
     }
 
     /// Build from a session selection; the language comes from the selection.
+    /// The custom endpoint needs its base URL: use `from_selection_with_base`.
     pub fn from_selection(
         selection: &EngineSelection,
         api_key: String,
         consent: bool,
     ) -> Result<Self, String> {
+        Self::from_selection_with_base(selection, api_key, consent, None)
+    }
+
+    /// Like `from_selection`; `base_url` is the saved endpoint of the custom provider (ignored by
+    /// the others). It is validated again here: the stored value is never trusted blindly.
+    pub fn from_selection_with_base(
+        selection: &EngineSelection,
+        api_key: String,
+        consent: bool,
+        base_url: Option<String>,
+    ) -> Result<Self, String> {
         selection.validate()?;
         let kind = CloudKind::from_provider_id(&selection.provider).ok_or_else(|| {
             format!("Cloud provider '{}' is not supported yet", selection.provider)
         })?;
-        Self::new(kind, None, api_key, selection.model.clone(), selection.language, consent)
+        let base = if kind == CloudKind::CustomOpenAi {
+            let raw = base_url
+                .filter(|b| !b.trim().is_empty())
+                .ok_or_else(|| "No base URL is set for the custom transcription endpoint.".to_string())?;
+            Some(custom::validate_base_url(&raw)?)
+        } else {
+            None
+        };
+        Self::new(kind, base, api_key, selection.model.clone(), selection.language, consent)
     }
 
     async fn transcribe_deepgram(&self, wav: Vec<u8>) -> Result<TranscriptResult, TranscriptionError> {
@@ -152,13 +184,24 @@ impl CloudProvider {
     }
 
     async fn transcribe_openai(&self, wav: Vec<u8>) -> Result<TranscriptResult, TranscriptionError> {
-        let url = format!("{}/v1/audio/transcriptions", self.base_url);
+        // The fixed OpenAI base has no version prefix; the custom base carries its own.
+        let (url, fields) = if self.kind == CloudKind::CustomOpenAi {
+            (
+                format!("{}/audio/transcriptions", self.base_url),
+                custom::form_fields(&self.model, self.language),
+            )
+        } else {
+            (
+                format!("{}/v1/audio/transcriptions", self.base_url),
+                openai::form_fields(&self.model, self.language),
+            )
+        };
         let file = reqwest::multipart::Part::bytes(wav)
             .file_name("chunk.wav")
             .mime_str("audio/wav")
             .map_err(|_| http::parse_error(self.kind))?;
         let mut form = reqwest::multipart::Form::new();
-        for (name, value) in openai::form_fields(&self.model, self.language) {
+        for (name, value) in fields {
             form = form.text(name, value);
         }
         form = form.part("file", file);
@@ -208,7 +251,7 @@ impl TranscriptionProvider for CloudProvider {
         let wav = encode_wav_16k_mono(&audio);
         match self.kind {
             CloudKind::Deepgram => self.transcribe_deepgram(wav).await,
-            CloudKind::OpenAi => self.transcribe_openai(wav).await,
+            CloudKind::OpenAi | CloudKind::CustomOpenAi => self.transcribe_openai(wav).await,
         }
     }
 
@@ -224,6 +267,7 @@ impl TranscriptionProvider for CloudProvider {
         match self.kind {
             CloudKind::Deepgram => "Deepgram (cloud)",
             CloudKind::OpenAi => "OpenAI (cloud)",
+            CloudKind::CustomOpenAi => "Custom (OpenAI-compatible) (cloud)",
         }
     }
 }
@@ -236,11 +280,21 @@ pub async fn probe_key(
     base_url: Option<String>,
     api_key: String,
 ) -> Result<(), String> {
+    probe_key_with_model(kind, base_url, api_key, None).await
+}
+
+/// `probe_key` with an explicit model (the custom endpoint's saved one); `None` = the default.
+pub async fn probe_key_with_model(
+    kind: CloudKind,
+    base_url: Option<String>,
+    api_key: String,
+    model: Option<String>,
+) -> Result<(), String> {
     let provider = CloudProvider::new(
         kind,
         base_url,
         api_key,
-        kind.default_model().to_string(),
+        model.unwrap_or_else(|| kind.default_model().to_string()),
         TranscriptLanguage::En,
         true, // zero-content probe, see above
     )?;
@@ -609,5 +663,154 @@ mod tests {
         }
         let err = probe_key(CloudKind::Deepgram, None, "  ".into()).await.unwrap_err();
         assert!(err.contains("API key"), "{err}");
+    }
+
+    // ----- Custom OpenAI-compatible endpoint -----
+
+    fn custom_provider(server: &MockServer, base_path: &str, language: TranscriptLanguage) -> CloudProvider {
+        CloudProvider::new(
+            CloudKind::CustomOpenAi,
+            Some(format!("{}{}", server.uri(), base_path)),
+            KEY.to_string(),
+            "nidal-stt".to_string(),
+            language,
+            true,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn custom_request_goes_to_the_custom_base_path_with_model_and_language() {
+        let server = MockServer::start().await;
+        // Base `{server}/router/v1/` (trailing slash) -> `/router/v1/audio/transcriptions`, no extra `/v1`.
+        Mock::given(method("POST"))
+            .and(path("/router/v1/audio/transcriptions"))
+            .and(header("Authorization", format!("Bearer {}", KEY).as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": "مرحبا hello"})))
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        let p = custom_provider(&server, "/router/v1/", TranscriptLanguage::ArEn);
+        let result = p.transcribe(vec![0.1f32; 16_000], Some("en".into())).await.unwrap();
+        assert_eq!(result.text, "مرحبا hello");
+        assert_eq!(result.confidence, None);
+        let reqs = server.received_requests().await.unwrap();
+        let ct = reqs[0].headers.get("content-type").unwrap().to_str().unwrap().to_string();
+        assert!(ct.starts_with("multipart/form-data"), "{ct}");
+        let body = multipart_text(&reqs[0]);
+        assert!(body.contains("name=\"model\"\r\n\r\nnidal-stt\r\n"), "{body}");
+        assert!(body.contains("name=\"response_format\"\r\n\r\njson"));
+        assert!(body.contains("name=\"file\"; filename=\"chunk.wav\""));
+        assert!(body.contains("RIFF"));
+        // Mixed: language pinned to ar (Whisper translates on a wrong hint) plus the prompt.
+        assert!(body.contains("name=\"language\"\r\n\r\nar\r\n"), "{body}");
+        assert!(body.contains(
+            "name=\"prompt\"\r\n\r\nThe speakers mix Arabic and English. Write English words in English as spoken; do not translate.\r\n"
+        ));
+
+        for (lang, code) in [(TranscriptLanguage::Ar, "ar"), (TranscriptLanguage::En, "en")] {
+            let p = custom_provider(&server, "/router/v1/", lang);
+            p.transcribe(vec![0.0; 1600], None).await.unwrap();
+            let reqs = server.received_requests().await.unwrap();
+            let body = multipart_text(reqs.last().unwrap());
+            assert!(body.contains(&format!("name=\"language\"\r\n\r\n{code}\r\n")), "{body}");
+            assert!(!body.contains("name=\"prompt\""));
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_errors_are_classified_and_never_follow_redirects() {
+        for (status, expected) in [
+            (401, CloudErrorKind::Auth),
+            (403, CloudErrorKind::Auth),
+            (500, CloudErrorKind::Transient),
+            (502, CloudErrorKind::Transient),
+            (400, CloudErrorKind::Other),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST")).respond_with(ResponseTemplate::new(status)).expect(1).mount(&server).await;
+            let err = custom_provider(&server, "/v1", TranscriptLanguage::En)
+                .transcribe(vec![0.0; 1600], None).await.unwrap_err();
+            assert_eq!(classify(&err), expected, "{status}");
+            assert!(!err.to_string().contains(KEY));
+            assert_eq!(server.received_requests().await.unwrap().len(), 1, "no retry for {status}");
+        }
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "4"))
+            .mount(&server).await;
+        let err = custom_provider(&server, "/v1", TranscriptLanguage::En)
+            .transcribe(vec![0.0; 1600], None).await.unwrap_err();
+        assert_eq!(classify(&err), CloudErrorKind::RateLimited { retry_after_ms: Some(4000) });
+
+        // A redirect is an error, not followed: the audio never goes to another host.
+        let target = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"text":"x"})))
+            .mount(&target).await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(307).insert_header("Location", format!("{}/v1/audio/transcriptions", target.uri()).as_str()))
+            .mount(&server).await;
+        let err = custom_provider(&server, "/v1", TranscriptLanguage::En)
+            .transcribe(vec![0.0; 1600], None).await.unwrap_err();
+        assert_eq!(classify(&err), CloudErrorKind::Other);
+        assert!(target.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn custom_selection_needs_a_valid_base_url_and_consent() {
+        let sel = EngineSelection {
+            provider: "custom-openai".into(),
+            model: "nidal-stt".into(),
+            language: TranscriptLanguage::ArEn,
+        };
+        assert_eq!(CloudKind::from_provider_id("custom-openai"), Some(CloudKind::CustomOpenAi));
+        assert_eq!(CloudKind::CustomOpenAi.as_str(), "custom-openai");
+        let ok = |base: Option<&str>, consent| {
+            CloudProvider::from_selection_with_base(&sel, KEY.into(), consent, base.map(str::to_owned))
+        };
+        let p = ok(Some("https://oroute.sslab.om/v1/"), true).unwrap();
+        assert_eq!(p.base_url, "https://oroute.sslab.om/v1");
+        assert_eq!(p.provider_name(), "Custom (OpenAI-compatible) (cloud)");
+        assert!(ok(Some("https://oroute.sslab.om/v1"), false).is_err());
+        assert!(ok(None, true).is_err());
+        assert!(ok(Some("  "), true).is_err());
+        assert!(ok(Some("http://oroute.sslab.om/v1"), true).is_err());
+        assert!(ok(Some("https://user:pw@oroute.sslab.om/v1"), true).is_err());
+        assert!(ok(Some("https://oroute.sslab.om/v1?x=1"), true).is_err());
+        // Without a base URL the plain constructor path refuses too.
+        assert!(CloudProvider::from_selection(&sel, KEY.into(), true).is_err());
+    }
+
+    #[tokio::test]
+    async fn custom_probe_uses_saved_model_and_friendly_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": ""})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let base = format!("{}/v1", server.uri());
+        probe_key_with_model(CloudKind::CustomOpenAi, Some(base.clone()), KEY.into(), Some("nidal-stt".into()))
+            .await.unwrap();
+        let body = multipart_text(&server.received_requests().await.unwrap()[0]);
+        assert!(body.contains("name=\"model\"\r\n\r\nnidal-stt"), "{body}");
+
+        for (status, expected) in [
+            (401, "Custom (OpenAI-compatible) rejected the API key"),
+            (429, "Custom (OpenAI-compatible) rate limit reached \u{2014} try again shortly"),
+            (503, "Couldn't reach Custom (OpenAI-compatible)"),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST")).respond_with(ResponseTemplate::new(status)).mount(&server).await;
+            let err = probe_key_with_model(
+                CloudKind::CustomOpenAi, Some(format!("{}/v1", server.uri())), KEY.into(), None,
+            ).await.unwrap_err();
+            assert_eq!(err, expected);
+            assert!(!err.contains(KEY));
+        }
     }
 }

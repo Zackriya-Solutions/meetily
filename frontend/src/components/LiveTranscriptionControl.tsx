@@ -8,8 +8,10 @@ import { ConsentDialog } from '@/components/ConsentDialog';
 import { useTranscriptionModels } from '@/hooks/useTranscriptionModels';
 import {
   CLAUDE_TRANSLATION_CONSENT_TEXT,
-  CLOUD_PROVIDER_LABELS,
   cloudConsentText,
+  loadCustomSttSettings,
+  providerDisplayName,
+  type CustomSttSettings,
   cloudKeyPresence,
   isCloudProvider,
   CLAUDE_TRANSLATION_CONSENT_TITLE,
@@ -46,6 +48,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   deepgram: 'Deepgram',
   openai: 'OpenAI',
   speechmatics: 'Speechmatics',
+  'custom-openai': 'Custom (OpenAI-compatible)',
 };
 
 const LANGUAGES: TranscriptLanguage[] = ['en', 'ar', 'ar-en'];
@@ -79,6 +82,7 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
   const [translatePending, setTranslatePending] = useState(false);
   const [consentOpen, setConsentOpen] = useState(false);
   const [keys, setKeys] = useState<Record<string, boolean>>({});
+  const [customStt, setCustomStt] = useState<CustomSttSettings | null>(null);
   const [pendingCloud, setPendingCloud] = useState<EngineSelection | null>(null);
   const { availableModels, fetchModels } = useTranscriptionModels(undefined);
   const isRecordingRef = useRef(isRecording);
@@ -92,6 +96,7 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
     let cancelled = false;
     const refresh = () => {
       cloudKeyPresence().then((presence) => { if (!cancelled) setKeys(presence); });
+      loadCustomSttSettings().then((saved) => { if (!cancelled) setCustomStt(saved); });
     };
     refresh();
     const win = typeof window !== 'undefined' && typeof window.addEventListener === 'function' ? window : null;
@@ -165,7 +170,7 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
   }), [availableModels]);
 
   const choicesFor = useCallback((language: TranscriptLanguage) =>
-    engineChoices(language, keys, models), [keys, models]);
+    engineChoices(language, keys, models, customStt), [keys, models, customStt]);
 
   const options = useMemo(() => {
     if (!selection) return [];
@@ -369,8 +374,8 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
       </label>
       <ConsentDialog
         open={pendingCloud !== null}
-        title={`Send audio to ${pendingCloud ? (CLOUD_PROVIDER_LABELS[pendingCloud.provider] ?? pendingCloud.provider) : ''}?`}
-        description={pendingCloud ? cloudConsentText(pendingCloud.provider) : ''}
+        title={`Send audio to ${pendingCloud ? providerDisplayName(pendingCloud.provider, customStt?.baseUrl) : ''}?`}
+        description={pendingCloud ? cloudConsentText(pendingCloud.provider, customStt?.baseUrl) : ''}
         onAccept={() => void acceptCloudConsent()}
         onCancel={() => setPendingCloud(null)}
       />

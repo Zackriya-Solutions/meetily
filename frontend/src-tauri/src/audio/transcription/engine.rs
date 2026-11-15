@@ -82,10 +82,11 @@ pub(crate) fn check_cloud_ready(
 }
 
 /// Read the stored key and consent for a cloud selection and run the gate.
+/// Returns the key and, for the custom endpoint, its saved base URL.
 async fn load_cloud_credentials<R: Runtime>(
     app: &AppHandle<R>,
     selection: &EngineSelection,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
     let state = app
         .try_state::<crate::state::AppState>()
         .ok_or("App state not available")?;
@@ -102,7 +103,15 @@ async fn load_cloud_credentials<R: Runtime>(
         .get(&selection.provider)
         .copied()
         .unwrap_or(false);
-    check_cloud_ready(selection, api_key, consent)
+    let key = check_cloud_ready(selection, api_key, consent)?;
+    let base_url = if selection.provider == super::cloud::custom::PROVIDER_ID {
+        Some(super::cloud::commands::load_custom_stt(pool).await.map_err(|e| {
+            format!("{e}. Add it in the transcription settings.")
+        })?.0)
+    } else {
+        None
+    };
+    Ok((key, base_url))
 }
 
 /// Check that `selection` can start: valid, and for cloud providers a stored
@@ -514,9 +523,10 @@ pub async fn init_engine_for<R: Runtime>(
 ) -> Result<TranscriptionEngine, String> {
     selection.validate()?;
     if selection.is_cloud() {
-        let api_key = load_cloud_credentials(app, selection).await?;
+        let (api_key, base_url) = load_cloud_credentials(app, selection).await?;
         // Consent was just verified from the stored settings.
-        let provider = super::cloud::CloudProvider::from_selection(selection, api_key, true)?;
+        let provider =
+            super::cloud::CloudProvider::from_selection_with_base(selection, api_key, true, base_url)?;
         return Ok(TranscriptionEngine::Provider(Arc::new(provider)));
     }
     if let Some(engine) = lookup_cached_engine(&LOCAL_ENGINE_CACHE, selection).await {

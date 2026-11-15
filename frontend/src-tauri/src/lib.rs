@@ -907,6 +907,8 @@ pub fn run() {
             audio::transcription::cloud::commands::get_transcript_api_key_presence,
             audio::transcription::cloud::commands::save_transcription_api_key,
             audio::transcription::cloud::commands::test_transcription_api_key,
+            audio::transcription::cloud::commands::get_custom_stt_settings,
+            audio::transcription::cloud::commands::save_custom_stt_settings,
             translation::settings::commands::get_translation_settings,
             translation::settings::commands::save_translation_settings,
             meeting_detect::commands::get_meeting_detection_settings,

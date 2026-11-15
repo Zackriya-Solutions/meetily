@@ -28,6 +28,15 @@ pub fn build_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("Failed to build HTTP client: {}", e.without_url()))
 }
 
+/// Client that never follows redirects (user-supplied endpoints).
+pub fn build_client_no_redirect() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {}", e.without_url()))
+}
+
 /// Error for a non-success HTTP status: `"<kind>:<status>"`, plus
 /// `":<retry_after_ms>"` for 429 when the server sent Retry-After (seconds).
 pub fn status_error(kind: CloudKind, status: u16, retry_after: Option<&str>) -> TranscriptionError {
@@ -76,6 +85,7 @@ pub fn provider_label(id: &str) -> &str {
     match id {
         "deepgram" => "Deepgram",
         "openai" => "OpenAI",
+        "custom-openai" => "Custom (OpenAI-compatible)",
         "speechmatics" => "Speechmatics",
         other => other,
     }

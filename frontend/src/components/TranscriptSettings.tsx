@@ -12,6 +12,11 @@ import {
     ARABIC_FALLBACK_WARNING,
     CLOUD_KEY_PROVIDERS,
     CLOUD_PROVIDER_LABELS,
+    PROVIDER_CUSTOM_OPENAI,
+    loadCustomSttSettings,
+    providerDisplayName,
+    saveCustomSttSettings,
+    type CustomSttSettings,
     DEFAULT_WHISPER_MODEL,
     LANGUAGE_LABELS,
     PROVIDER_LOCAL_WHISPER,
@@ -75,6 +80,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
     const [keys, setKeys] = useState<Record<string, boolean>>({});
     const [pending, setPending] = useState<PendingConsent | null>(null);
     const [saving, setSaving] = useState(false);
+    const [customStt, setCustomStt] = useState<CustomSttSettings>({ baseUrl: null, model: null });
     const { availableModels, fetchModels } = useTranscriptionModels(undefined);
     const mounted = useRef(true);
 
@@ -92,6 +98,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
             }
         })();
         cloudKeyPresence().then((presence) => { if (!cancelled) setKeys(presence); });
+        loadCustomSttSettings().then((saved) => { if (!cancelled) setCustomStt(saved); });
         return () => { cancelled = true; };
     }, []);
 
@@ -101,7 +108,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
     }), [availableModels]);
 
     const choicesFor = useCallback((language: TranscriptLanguage) =>
-        engineChoices(language, keys, models), [keys, models]);
+        engineChoices(language, keys, models, customStt), [keys, models, customStt]);
 
     const persist = useCallback(async (patch: Partial<EngineSettings>) => {
         setSaving(true);
@@ -171,6 +178,25 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
         const valid = !(current.provider === PROVIDER_PARAKEET && current.language !== 'en');
         return valid && !list.some((c) => optionKey(c) === optionKey(current)) ? [...list, current] : list;
     };
+
+    // The endpoint was saved: refresh the pickers' data, and keep an engine that already uses the
+    // custom provider pointed at the saved model. Native side withdraws consent when the host changed.
+    const onCustomSaved = useCallback(async (saved: CustomSttSettings) => {
+        setCustomStt(saved);
+        try {
+            const fresh = await getEngineSettings();
+            const patch: Partial<EngineSettings> = { cloudConsent: fresh.cloudConsent };
+            for (const slot of ['liveEngine', 'postMeetingEngine'] as const) {
+                if (fresh[slot].provider === PROVIDER_CUSTOM_OPENAI && saved.model && fresh[slot].model !== saved.model) {
+                    patch[slot] = { ...fresh[slot], model: saved.model };
+                }
+            }
+            if (mounted.current) setSettings(fresh);
+            if (Object.keys(patch).length > 1) await persist(patch);
+        } catch (error) {
+            console.error('Failed to refresh engine settings:', error);
+        }
+    }, [persist]);
 
     const handleWhisperModelSelect = (modelName: string) => {
         setTranscriptModelConfig({ ...transcriptModelConfig, provider: 'localWhisper', model: modelName });
@@ -245,7 +271,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                         A cloud engine appears above once its key is saved. Keys are stored on this device and are never shown again.
                     </p>
                 </div>
-                {CLOUD_KEY_PROVIDERS.map((p) => (
+                {CLOUD_KEY_PROVIDERS.filter((p) => p.provider !== PROVIDER_CUSTOM_OPENAI).map((p) => (
                     <KeyField
                         key={p.provider}
                         provider={p.provider}
@@ -256,6 +282,13 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                     />
                 ))}
             </section>
+
+            <CustomEndpointSection
+                saved={customStt}
+                keySaved={keys[PROVIDER_CUSTOM_OPENAI] === true}
+                onSaved={(saved) => void onCustomSaved(saved)}
+                onKeySaved={(has) => setKeys((prev) => ({ ...prev, [PROVIDER_CUSTOM_OPENAI]: has }))}
+            />
 
             <section className="space-y-4">
                 <h3 className="text-base font-semibold text-gray-900">Local models</h3>
@@ -273,8 +306,8 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
 
             <ConsentDialog
                 open={pending !== null}
-                title={`Send audio to ${pending ? (CLOUD_PROVIDER_LABELS[pending.selection.provider] ?? pending.selection.provider) : ''}?`}
-                description={pending ? cloudConsentText(pending.selection.provider) : ''}
+                title={`Send audio to ${pending ? providerDisplayName(pending.selection.provider, customStt.baseUrl) : ''}?`}
+                description={pending ? cloudConsentText(pending.selection.provider, customStt.baseUrl) : ''}
                 busy={saving}
                 onAccept={() => void acceptConsent()}
                 onCancel={() => setPending(null)}
@@ -290,11 +323,13 @@ interface KeyFieldProps {
     available: boolean;
     saved: boolean;
     onSaved: (hasKey: boolean) => void;
+    /** false = testing needs something else first (the custom endpoint's saved base URL). */
+    testable?: boolean;
 }
 
 type KeyStatus = { kind: 'ok' | 'error'; message: string } | null;
 
-function KeyField({ provider, label, available, saved, onSaved }: KeyFieldProps) {
+function KeyField({ provider, label, available, saved, onSaved, testable = true }: KeyFieldProps) {
     const [value, setValue] = useState('');
     const [busy, setBusy] = useState(false);
     const [status, setStatus] = useState<KeyStatus>(null);
@@ -350,7 +385,7 @@ function KeyField({ provider, label, available, saved, onSaved }: KeyFieldProps)
         }
     };
 
-    const canTest = available && (saved || value.trim().length > 0);
+    const canTest = available && testable && (saved || value.trim().length > 0);
 
     return (
         <div className="mx-1 space-y-1">
@@ -379,5 +414,94 @@ function KeyField({ provider, label, available, saved, onSaved }: KeyFieldProps)
                 </p>
             )}
         </div>
+    );
+}
+
+interface CustomEndpointSectionProps {
+    saved: CustomSttSettings;
+    keySaved: boolean;
+    onSaved: (saved: CustomSttSettings) => void;
+    onKeySaved: (hasKey: boolean) => void;
+}
+
+/** Base URL + model + write-only key of the user's own OpenAI-compatible transcription endpoint. */
+function CustomEndpointSection({ saved, keySaved, onSaved, onKeySaved }: CustomEndpointSectionProps) {
+    const [baseUrl, setBaseUrl] = useState('');
+    const [model, setModel] = useState('');
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState<string | null>(null);
+    const edited = useRef(false);
+
+    // Show what is stored until the user starts typing.
+    useEffect(() => {
+        if (edited.current) return;
+        setBaseUrl(saved.baseUrl ?? '');
+        setModel(saved.model ?? '');
+    }, [saved.baseUrl, saved.model]);
+
+    const dirty = baseUrl.trim() !== (saved.baseUrl ?? '') || model.trim() !== (saved.model ?? '');
+
+    const handleSave = async () => {
+        if (busy) return;
+        setBusy(true);
+        setError(null);
+        try {
+            const result = await saveCustomSttSettings(baseUrl.trim(), model.trim());
+            edited.current = false;
+            setBaseUrl(result.baseUrl ?? '');
+            setModel(result.model ?? '');
+            onSaved(result);
+        } catch (e) {
+            setError(errorText(e));
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    return (
+        <section className="space-y-3">
+            <div>
+                <h3 className="text-base font-semibold text-gray-900">Custom (OpenAI-compatible)</h3>
+                <p className="text-sm text-gray-600">
+                    Your own endpoint that accepts OpenAI transcription requests (for example a router over Whisper).
+                    It appears above once the base URL, model and key are saved. The base URL must use https and must not contain a password.
+                </p>
+            </div>
+            <div className="mx-1 space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                    <Input
+                        type="url"
+                        aria-label="Custom endpoint base URL"
+                        autoComplete="off"
+                        className="max-w-md"
+                        value={baseUrl}
+                        onChange={(e) => { edited.current = true; setBaseUrl(e.target.value); }}
+                        placeholder="https://example.com/v1"
+                    />
+                    <Input
+                        type="text"
+                        aria-label="Custom endpoint model"
+                        autoComplete="off"
+                        className="max-w-xs"
+                        value={model}
+                        onChange={(e) => { edited.current = true; setModel(e.target.value); }}
+                        placeholder="Model name"
+                    />
+                    <Button type="button" size="sm" onClick={() => void handleSave()} disabled={busy || !dirty}>Save endpoint</Button>
+                </div>
+                {saved.baseUrl && (
+                    <p className="text-xs text-green-700">Saved{saved.model ? ` · ${saved.model}` : ''}</p>
+                )}
+                {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
+            </div>
+            <KeyField
+                provider={PROVIDER_CUSTOM_OPENAI}
+                label="Custom (OpenAI-compatible)"
+                available
+                testable={Boolean(saved.baseUrl)}
+                saved={keySaved}
+                onSaved={onKeySaved}
+            />
+        </section>
     );
 }

@@ -14,8 +14,8 @@ pub const PROVIDER_LOCAL_WHISPER: &str = "localWhisper";
 /// Selectable providers. Speechmatics has a key field but no adapter yet, so it
 /// is not selectable; it stays in CLOUD_PROVIDERS so any stored value is still
 /// gated by consent.
-const KNOWN_PROVIDERS: &[&str] = &["parakeet", "localWhisper", "deepgram", "openai"];
-const CLOUD_PROVIDERS: &[&str] = &["deepgram", "openai", "speechmatics"];
+const KNOWN_PROVIDERS: &[&str] = &["parakeet", "localWhisper", "deepgram", "openai", "custom-openai"];
+const CLOUD_PROVIDERS: &[&str] = &["deepgram", "openai", "speechmatics", "custom-openai"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -227,7 +227,7 @@ pub async fn save_engine_settings(pool: &SqlitePool, s: &EngineSettings) -> Resu
 
 /// Keys `set_cloud_consent` accepts: cloud transcription providers plus the
 /// translation consent (`translation::session::CLAUDE_TRANSLATION_CONSENT_KEY`).
-const CONSENT_KEYS: &[&str] = &["deepgram", "openai", "speechmatics", "claude-translation"];
+const CONSENT_KEYS: &[&str] = &["deepgram", "openai", "speechmatics", "custom-openai", "claude-translation"];
 
 /// Grant or withdraw one consent without touching the others.
 pub async fn set_cloud_consent(pool: &SqlitePool, key: &str, granted: bool) -> Result<(), String> {

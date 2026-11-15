@@ -46,11 +46,21 @@ const CLOUD_CHOICES: Array<{ provider: string; model: string }> = [
   { provider: 'openai', model: 'gpt-4o-transcribe' },
 ];
 
+/** Provider id of the user's own OpenAI-compatible endpoint (mirrors cloud/custom.rs). */
+export const PROVIDER_CUSTOM_OPENAI = 'custom-openai';
+
+/** Saved endpoint of the custom provider. Neither field is secret; the key never reaches the webview. */
+export interface CustomSttSettings {
+  baseUrl: string | null;
+  model: string | null;
+}
+
 /** Providers with an API key field in settings. `available` = has a working engine today. */
 export const CLOUD_KEY_PROVIDERS: Array<{ provider: string; label: string; available: boolean }> = [
   { provider: 'deepgram', label: 'Deepgram', available: true },
   { provider: 'openai', label: 'OpenAI', available: true },
   { provider: 'speechmatics', label: 'Speechmatics', available: false },
+  { provider: PROVIDER_CUSTOM_OPENAI, label: 'Custom (OpenAI-compatible)', available: true },
 ];
 
 export const CLOUD_PROVIDER_LABELS: Record<string, string> = Object.fromEntries(
@@ -59,8 +69,24 @@ export const CLOUD_PROVIDER_LABELS: Record<string, string> = Object.fromEntries(
 
 export const isCloudProvider = (provider: string) => provider in CLOUD_PROVIDER_LABELS;
 
-export const cloudConsentText = (provider: string) =>
-  `Meeting audio will be sent to ${CLOUD_PROVIDER_LABELS[provider] ?? provider} for transcription.`;
+/** Host (and port) of a base URL, or null when it is not a URL. */
+export function hostOf(baseUrl: string | null | undefined): string | null {
+  if (!baseUrl) return null;
+  try {
+    return new URL(baseUrl).host || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Name shown for a provider; the custom endpoint is named by its host once one is saved. */
+export const providerDisplayName = (provider: string, customBaseUrl?: string | null) =>
+  provider === PROVIDER_CUSTOM_OPENAI
+    ? (hostOf(customBaseUrl) ?? CLOUD_PROVIDER_LABELS[provider])
+    : (CLOUD_PROVIDER_LABELS[provider] ?? provider);
+
+export const cloudConsentText = (provider: string, customBaseUrl?: string | null) =>
+  `Meeting audio will be sent to ${providerDisplayName(provider, customBaseUrl)} for transcription.`;
 
 export const ARABIC_FALLBACK_WARNING =
   "No local engine supports Arabic; if the internet drops, Arabic speech won't be transcribed until you re-transcribe.";
@@ -111,6 +137,34 @@ export async function saveTranscriptionApiKey(provider: string, apiKey: string):
     window.dispatchEvent(new Event(TRANSCRIPTION_KEYS_CHANGED_EVENT));
   } catch {
     // No window (tests / SSR): the pickers still refresh on focus.
+  }
+}
+
+/** Saved base URL and model of the custom endpoint. A failed read counts as "nothing saved". */
+export async function loadCustomSttSettings(): Promise<CustomSttSettings> {
+  try {
+    const saved = await invoke<Partial<CustomSttSettings> | null>('get_custom_stt_settings');
+    return { baseUrl: saved?.baseUrl || null, model: saved?.model || null };
+  } catch {
+    return { baseUrl: null, model: null };
+  }
+}
+
+/**
+ * Saves the custom endpoint (empty base URL clears it). Rejects with the validation message
+ * (https only, no credentials in the URL). The key is saved separately, write-only.
+ */
+export async function saveCustomSttSettings(baseUrl: string, model: string): Promise<CustomSttSettings> {
+  try {
+    const saved = await invoke<CustomSttSettings>('save_custom_stt_settings', { baseUrl, model });
+    try {
+      window.dispatchEvent(new Event(TRANSCRIPTION_KEYS_CHANGED_EVENT));
+    } catch {
+      // No window (tests / SSR).
+    }
+    return { baseUrl: saved?.baseUrl || null, model: saved?.model || null };
+  } catch (error) {
+    throw error instanceof Error ? error : new Error(String(error));
   }
 }
 
@@ -213,11 +267,13 @@ export async function resolveLiveEngineForStart(): Promise<EngineSelection | nul
 /**
  * Engines the picker can offer. Parakeet is English only; cloud providers need a saved key.
  * `models.whisper` / `models.parakeet` list downloaded local models (defaults when omitted).
+ * The custom endpoint is offered only with a saved key, base URL and model (`custom`).
  */
 export function engineChoices(
   language: TranscriptLanguage,
   keys: Record<string, boolean>,
   models: { whisper?: string[]; parakeet?: string[] } = {},
+  custom?: CustomSttSettings | null,
 ): EngineSelection[] {
   const choices: EngineSelection[] = [];
   if (language === 'en') {
@@ -230,6 +286,9 @@ export function engineChoices(
   }
   for (const cloud of CLOUD_CHOICES) {
     if (keys[cloud.provider]) choices.push({ ...cloud, language });
+  }
+  if (keys[PROVIDER_CUSTOM_OPENAI] && custom?.baseUrl && custom.model) {
+    choices.push({ provider: PROVIDER_CUSTOM_OPENAI, model: custom.model, language });
   }
   return choices;
 }

@@ -26,6 +26,8 @@ import {
   PROVIDER_PARAKEET,
   cloudKeyPresence,
   engineChoices,
+  loadCustomSttSettings,
+  type CustomSttSettings,
   getEngineSettings,
   type EngineSelection,
   type TranscriptLanguage,
@@ -38,6 +40,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   deepgram: 'Deepgram',
   openai: 'OpenAI',
   speechmatics: 'Speechmatics',
+  'custom-openai': 'Custom (OpenAI-compatible)',
 };
 const LANGUAGE_ORDER: TranscriptLanguage[] = ['en', 'ar', 'ar-en'];
 const engineKey = (s: Pick<EngineSelection, 'provider' | 'model'>) => `${s.provider}:${s.model}`;
@@ -86,6 +89,7 @@ export function RetranscribeDialog({
   const [selection, setSelection] = useState<EngineSelection | null>(null);
   const [defaultEngine, setDefaultEngine] = useState<EngineSelection | null>(null);
   const [keys, setKeys] = useState<Record<string, boolean>>({});
+  const [customStt, setCustomStt] = useState<CustomSttSettings | null>(null);
 
   // Downloaded local models
   const { availableModels, loadingModels, fetchModels } = useTranscriptionModels(undefined);
@@ -107,13 +111,13 @@ export function RetranscribeDialog({
   // Engines offered for a language. The post-meeting default stays listed even when its model
   // is not downloaded or its key is missing, so the user sees it and gets the real reason.
   const optionsFor = useCallback((lang: TranscriptLanguage): EngineSelection[] => {
-    const list = engineChoices(lang, keys, models);
+    const list = engineChoices(lang, keys, models, customStt);
     if (defaultEngine && defaultEngine.language === lang
       && !list.some((c) => engineKey(c) === engineKey(defaultEngine))) {
       list.push(defaultEngine);
     }
     return list;
-  }, [keys, models, defaultEngine]);
+  }, [keys, models, customStt, defaultEngine]);
 
   const options = useMemo(() => optionsFor(language), [optionsFor, language]);
 
@@ -146,9 +150,12 @@ export function RetranscribeDialog({
       let cancelled = false;
       (async () => {
         try {
-          const [settings, presence] = await Promise.all([getEngineSettings(), cloudKeyPresence()]);
+          const [settings, presence, custom] = await Promise.all([
+            getEngineSettings(), cloudKeyPresence(), loadCustomSttSettings(),
+          ]);
           if (cancelled || !settings?.postMeetingEngine) return;
           setKeys(presence);
+          setCustomStt(custom);
           setDefaultEngine(settings.postMeetingEngine);
           setLanguage(settings.postMeetingEngine.language);
           setSelection(settings.postMeetingEngine);

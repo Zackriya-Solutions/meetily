@@ -24,6 +24,31 @@ beforeEach(() => {
   engine.forgetLiveSelection();
 });
 
+describe('engineChoices: custom endpoint', () => {
+  const saved = { baseUrl: 'https://oroute.sslab.om/v1', model: 'nidal-stt' };
+  test('needs key, base URL and model', () => {
+    const has = (keys: any, custom: any, lang: any = 'ar-en') =>
+      engine.engineChoices(lang, keys, {}, custom).some(c => c.provider === 'custom-openai');
+    expect(has({ 'custom-openai': true }, saved)).toBe(true);
+    expect(has({ 'custom-openai': false }, saved)).toBe(false);
+    expect(has({ 'custom-openai': true }, { ...saved, baseUrl: null })).toBe(false);
+    expect(has({ 'custom-openai': true }, { ...saved, model: null })).toBe(false);
+    expect(has({ 'custom-openai': true }, null)).toBe(false);
+    expect(has({ 'custom-openai': true }, undefined)).toBe(false);
+  });
+  test('carries the saved model and the language, and is a cloud provider', () => {
+    const c = engine.engineChoices('ar', { 'custom-openai': true }, {}, saved).find(x => x.provider === 'custom-openai');
+    expect(c).toEqual({ provider: 'custom-openai', model: 'nidal-stt', language: 'ar' });
+    expect(engine.isCloudProvider('custom-openai')).toBe(true);
+  });
+  test('consent text names the host', () => {
+    expect(engine.cloudConsentText('custom-openai', saved.baseUrl))
+      .toBe('Meeting audio will be sent to oroute.sslab.om for transcription.');
+    expect(engine.cloudConsentText('openai')).toBe('Meeting audio will be sent to OpenAI for transcription.');
+    expect(engine.hostOf('not a url')).toBeNull();
+  });
+});
+
 describe('engineChoices', () => {
   test('hides parakeet for ar and ar-en', () => {
     expect(engine.engineChoices('ar', {}).map(key)).not.toContain('parakeet');

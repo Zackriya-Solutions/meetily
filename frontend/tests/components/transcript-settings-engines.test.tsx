@@ -19,6 +19,7 @@ const resetSettings = () => Object.assign(engineSettings, {
 let presence: Record<string, boolean> = {};
 let whisperModels: string[] = [];
 let testResult: 'ok' | string = 'ok';
+let customStt: { baseUrl: string | null; model: string | null } = { baseUrl: null, model: null };
 const calls: Array<[string, any]> = [];
 const invokeMock = mock(async (cmd: string, args?: any) => {
   calls.push([cmd, args]);
@@ -29,6 +30,12 @@ const invokeMock = mock(async (cmd: string, args?: any) => {
   if (cmd === 'get_transcript_api_key_presence') return { deepgram: false, openai: false, speechmatics: false, ...presence };
   if (cmd === 'save_transcription_api_key') { presence[args.provider] = args.apiKey.length > 0; return undefined; }
   if (cmd === 'test_transcription_api_key') { if (testResult !== 'ok') throw testResult; return undefined; }
+  if (cmd === 'get_custom_stt_settings') return structuredClone(customStt);
+  if (cmd === 'save_custom_stt_settings') {
+    if (!/^https:\/\//.test(args.baseUrl) && args.baseUrl !== '') throw 'The base URL must start with https://';
+    customStt = args.baseUrl === '' ? { baseUrl: null, model: null } : { baseUrl: args.baseUrl.replace(/\/$/, ''), model: args.model };
+    return structuredClone(customStt);
+  }
   if (cmd === 'whisper_get_available_models') return whisperModels.map(name => ({ name, size_mb: 1, status: 'Available' }));
   if (cmd === 'parakeet_get_available_models') return [{ name: 'parakeet-tdt-0.6b-v3-int8', size_mb: 1, status: 'Available' }];
   return undefined;
@@ -79,6 +86,7 @@ beforeEach(() => {
   calls.length = 0;
   resetSettings();
   presence = { deepgram: true }; whisperModels = ['base']; testResult = 'ok';
+  customStt = { baseUrl: null, model: null };
 });
 afterEach(async () => { if (renderer) await act(async () => renderer!.unmount()); renderer = undefined; });
 
@@ -229,5 +237,94 @@ describe('Transcription settings: engines, keys, consent', () => {
     await click('Test key');
     expect(text()).toContain('Deepgram rejected the API key');
     expect(text()).not.toContain('Deepgram key works');
+  });
+});
+
+describe('Transcription settings: custom OpenAI-compatible endpoint', () => {
+  const CUSTOM = 'custom-openai:nidal-stt';
+  const saveEndpoint = async (url = 'https://oroute.sslab.om/v1/', model = 'nidal-stt') => {
+    await act(async () => { byLabel('input', 'Custom endpoint base URL').props.onChange({ target: { value: url } }); });
+    await act(async () => { byLabel('input', 'Custom endpoint model').props.onChange({ target: { value: model } }); });
+    await click('Save endpoint');
+  };
+
+  test('shows the endpoint fields, a write-only key field and a Test key button', async () => {
+    await render();
+    expect(byLabel('input', 'Custom endpoint base URL')).toBeDefined();
+    expect(byLabel('input', 'Custom endpoint model')).toBeDefined();
+    const key = byLabel('input', 'Custom (OpenAI-compatible) API key');
+    expect(key.props.type).toBe('password');
+    expect(byLabel('button', 'Test Custom (OpenAI-compatible) key')).toBeDefined();
+  });
+
+  test('not offered until both the base URL and the key are saved', async () => {
+    presence = { 'custom-openai': true };
+    await render();
+    expect(optionValues('Live engine')).not.toContain(CUSTOM); // key, but no base URL
+    await act(async () => renderer!.unmount());
+
+    customStt = { baseUrl: 'https://oroute.sslab.om/v1', model: 'nidal-stt' };
+    presence = {};
+    await render();
+    expect(optionValues('Live engine')).not.toContain(CUSTOM); // base URL, but no key
+    await act(async () => renderer!.unmount());
+
+    presence = { 'custom-openai': true };
+    await render();
+    expect(optionValues('Live engine')).toContain(CUSTOM);
+    expect(optionValues('After the meeting engine')).toContain(CUSTOM);
+    const label = byLabel('select', 'Live engine').findAllByType('option').find(o => o.props.value === CUSTOM)!;
+    expect(JSON.stringify(label.props.children)).toContain('Custom (OpenAI-compatible)');
+  });
+
+  test('saving the endpoint sends the typed URL and model; the key is saved write-only', async () => {
+    await render();
+    await saveEndpoint();
+    expect(sent('save_custom_stt_settings')[0][1]).toEqual({ baseUrl: 'https://oroute.sslab.om/v1/', model: 'nidal-stt' });
+    expect(byLabel('input', 'Custom endpoint base URL').props.value).toBe('https://oroute.sslab.om/v1');
+
+    await act(async () => { byLabel('input', 'Custom (OpenAI-compatible) API key').props.onChange({ target: { value: 'sk-secret-1' } }); });
+    const save = renderer!.root.findAllByType('button').filter(b => b.props.children === 'Save' && !b.props.disabled);
+    await act(async () => { await save[save.length - 1].props.onClick(); });
+    expect(sent('save_transcription_api_key').at(-1)![1]).toEqual({ provider: 'custom-openai', apiKey: 'sk-secret-1' });
+    expect(byLabel('input', 'Custom (OpenAI-compatible) API key').props.value).toBe('');
+    expect(text()).not.toContain('sk-secret-1');
+    await act(async () => { await new Promise(r => setTimeout(r, 0)); });
+    expect(optionValues('Live engine')).toContain(CUSTOM);
+  });
+
+  test('an http:// base URL is rejected with the reason and nothing is saved', async () => {
+    await render();
+    await saveEndpoint('http://oroute.sslab.om/v1');
+    expect(text()).toContain('The base URL must start with https://');
+    expect(customStt.baseUrl).toBeNull();
+    expect(optionValues('Live engine')).not.toContain(CUSTOM);
+  });
+
+  test('Test key is disabled until a base URL is saved, then probes with the saved endpoint', async () => {
+    presence = { 'custom-openai': true };
+    await render();
+    expect(byLabel('button', 'Test Custom (OpenAI-compatible) key').props.disabled).toBe(true);
+    await saveEndpoint();
+    const btn = byLabel('button', 'Test Custom (OpenAI-compatible) key');
+    expect(btn.props.disabled).toBe(false);
+    await act(async () => { await btn.props.onClick(); });
+    expect(sent('test_transcription_api_key').at(-1)![1]).toEqual({ provider: 'custom-openai' });
+    expect(text()).toContain('Custom (OpenAI-compatible) key works');
+  });
+
+  test('picking it asks for consent naming the endpoint host, then saves with the saved model', async () => {
+    presence = { 'custom-openai': true };
+    customStt = { baseUrl: 'https://oroute.sslab.om/v1', model: 'nidal-stt' };
+    await render();
+    await change('select', 'Live engine', CUSTOM);
+    expect(text()).toContain('Meeting audio will be sent to oroute.sslab.om for transcription.');
+    expect(text()).toContain('Send audio to oroute.sslab.om?');
+    expect(engineSettings.liveEngine.provider).not.toBe('custom-openai');
+    expect(sent('save_engine_settings')).toHaveLength(0);
+
+    await click('Allow');
+    expect(engineSettings.cloudConsent['custom-openai']).toBe(true);
+    expect(engineSettings.liveEngine).toMatchObject({ provider: 'custom-openai', model: 'nidal-stt' });
   });
 });

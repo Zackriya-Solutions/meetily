@@ -185,6 +185,7 @@ impl SettingsRepository {
             "groq" => "groqApiKey",
             "openai" => "openaiApiKey",
             "speechmatics" => "speechmaticsApiKey",
+            "custom-openai" => "customSttApiKey",
             _ => {
                 return Err(sqlx::Error::Protocol(
                     format!("Invalid provider: {}", provider).into(),
@@ -218,6 +219,7 @@ impl SettingsRepository {
             "groq" => "groqApiKey",
             "openai" => "openaiApiKey",
             "speechmatics" => "speechmaticsApiKey",
+            "custom-openai" => "customSttApiKey",
             _ => {
                 return Err(sqlx::Error::Protocol(
                     format!("Invalid provider: {}", provider).into(),
@@ -345,6 +347,40 @@ impl SettingsRepository {
         .execute(pool)
         .await?;
 
+        Ok(())
+    }
+
+    // ===== CUSTOM TRANSCRIPTION ENDPOINT (base URL + model; the key uses the transcript key path) =====
+
+    /// Saved `(base URL, model)` of the custom OpenAI-compatible transcription endpoint.
+    pub async fn get_custom_stt_settings(
+        pool: &SqlitePool,
+    ) -> std::result::Result<(Option<String>, Option<String>), sqlx::Error> {
+        let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT customSttBaseUrl, customSttModel FROM transcript_settings WHERE id = '1' LIMIT 1",
+        )
+        .fetch_optional(pool)
+        .await?;
+        Ok(row.unwrap_or((None, None)))
+    }
+
+    /// Save (or with `None` clear) the custom endpoint's base URL and model. Callers validate.
+    pub async fn save_custom_stt_settings(
+        pool: &SqlitePool,
+        base_url: Option<&str>,
+        model: Option<&str>,
+    ) -> std::result::Result<(), sqlx::Error> {
+        let query = format!(
+            r#"
+            INSERT INTO transcript_settings (id, provider, model, customSttBaseUrl, customSttModel)
+            VALUES ('1', 'parakeet', '{}', $1, $2)
+            ON CONFLICT(id) DO UPDATE SET
+                customSttBaseUrl = excluded.customSttBaseUrl,
+                customSttModel = excluded.customSttModel
+            "#,
+            crate::config::DEFAULT_PARAKEET_MODEL
+        );
+        sqlx::query(&query).bind(base_url).bind(model).execute(pool).await?;
         Ok(())
     }
 }
