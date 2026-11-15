@@ -9,13 +9,6 @@ import { toast } from 'sonner';
 
 export const AUTO_TRANSCRIBE_MEETING_KEY = 'auto_transcribe_meeting_id';
 
-/** Providers that can transcribe a saved recording on this machine. */
-const LOCAL_TRANSCRIPTION_PROVIDERS = ['localWhisper', 'parakeet'];
-
-export function canAutoTranscribe(provider: string | null | undefined): boolean {
-  return !!provider && LOCAL_TRANSCRIPTION_PROVIDERS.includes(provider);
-}
-
 export function markAutoTranscribeMeeting(meetingId: string): void {
   try {
     sessionStorage.setItem(AUTO_TRANSCRIBE_MEETING_KEY, meetingId);

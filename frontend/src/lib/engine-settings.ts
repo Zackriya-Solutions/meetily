@@ -29,13 +29,31 @@ export const LANGUAGE_LABELS: Record<TranscriptLanguage, string> = {
   'ar-en': 'Arabic + English',
 };
 
-// Cloud providers are offered only with a saved key. The native side still rejects them
-// until the cloud engines land, so the picker passes an empty key map for now.
+// Cloud providers are offered only with a saved key. The native side also checks the key and
+// the user's consent before it sends any audio.
 const CLOUD_CHOICES: Array<{ provider: string; model: string }> = [
   { provider: 'deepgram', model: 'nova-3' },
   { provider: 'openai', model: 'gpt-4o-transcribe' },
   { provider: 'speechmatics', model: 'enhanced' },
 ];
+
+/**
+ * Which cloud providers have a saved API key. Only presence is kept; the key itself is never
+ * stored or logged here. A lookup that fails counts as "no key".
+ */
+export async function cloudKeyPresence(): Promise<Record<string, boolean>> {
+  const entries = await Promise.all(
+    CLOUD_CHOICES.map(async ({ provider }) => {
+      try {
+        const key = await invoke<string | null>('api_get_transcript_api_key', { provider });
+        return [provider, typeof key === 'string' && key.trim().length > 0] as const;
+      } catch {
+        return [provider, false] as const;
+      }
+    }),
+  );
+  return Object.fromEntries(entries);
+}
 
 export function getEngineSettings(): Promise<EngineSettings> {
   return invoke<EngineSettings>('get_engine_settings');

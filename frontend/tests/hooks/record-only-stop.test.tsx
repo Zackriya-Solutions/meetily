@@ -21,10 +21,11 @@ afterAll(() => {
 
 const invokeCalls: Array<[string, any]> = [];
 let autoTranscribeSetting = false;
+let postMeetingEngine: any = { provider: 'localWhisper', model: 'small', language: 'ar-en' };
 let nativeLiveState: unknown = null;
 const invokeMock = mock(async (cmd: string, args?: any) => {
   invokeCalls.push([cmd, args]);
-  if (cmd === 'get_engine_settings') return { autoTranscribeAfterStop: autoTranscribeSetting };
+  if (cmd === 'get_engine_settings') return { autoTranscribeAfterStop: autoTranscribeSetting, postMeetingEngine };
   if (cmd === 'get_live_transcription_state') return nativeLiveState;
   return cmd === 'plugin:store|get' ? [null, false] : undefined;
 });
@@ -219,7 +220,8 @@ describe('record-only stop flow', () => {
     await stop('record_only', { autoTranscribe: true });
     const call = invokeCalls.find(c => c[0] === 'start_retranscription_command');
     expect(call?.[1]).toEqual({
-      meetingId: 'm1', meetingFolderPath: '/rec/folder', language: 'en', model: 'base', provider: 'localWhisper',
+      meetingId: 'm1', meetingFolderPath: '/rec/folder',
+      selection: { provider: 'localWhisper', model: 'small', language: 'ar-en' },
     });
     // The meeting page uses this marker to show the background job and report its errors.
     expect(store.get('auto_transcribe_meeting_id')).toBe('m1');
@@ -242,17 +244,18 @@ describe('record-only stop flow', () => {
     expect(toastError).not.toHaveBeenCalled();
   });
 
-  test('auto-transcribe is skipped with an explanation when the provider is not a local model', async () => {
-    transcriptModelConfig = { provider: 'deepgram', model: 'nova' };
+  test('auto-transcribe uses the post-meeting engine, even a cloud one, whatever live used', async () => {
+    postMeetingEngine = { provider: 'deepgram', model: 'nova-3', language: 'ar' };
+    transcriptModelConfig = { provider: 'parakeet', model: 'p' };
     try {
       await stop('record_only', { autoTranscribe: true });
     } finally {
+      postMeetingEngine = { provider: 'localWhisper', model: 'small', language: 'ar-en' };
       transcriptModelConfig = { provider: 'localWhisper', model: 'base' };
     }
-    expect(saveMeeting).toHaveBeenCalledTimes(1);
-    expect(invokeCalls.map(c => c[0])).not.toContain('start_retranscription_command');
-    expect(toastInfo).toHaveBeenCalledTimes(1);
-    expect(store.has('auto_transcribe_meeting_id')).toBe(false);
+    const call = invokeCalls.find(c => c[0] === 'start_retranscription_command');
+    expect(call?.[1].selection).toEqual({ provider: 'deepgram', model: 'nova-3', language: 'ar' });
+    expect(toastInfo).not.toHaveBeenCalled();
   });
 
   test('record_only waits for a recording-stopped event that arrives after stop_recording resolved', async () => {

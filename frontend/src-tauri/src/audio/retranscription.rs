@@ -4,16 +4,17 @@ use crate::audio::decoder::decode_audio_file;
 use crate::audio::vad::get_speech_chunks_with_progress;
 use super::common::{create_transcript_segments, split_segment_at_silence, write_transcripts_json};
 use super::constants::AUDIO_EXTENSIONS;
-use crate::config::{DEFAULT_WHISPER_MODEL, DEFAULT_PARAKEET_MODEL};
-use crate::parakeet_engine::ParakeetEngine;
+use super::transcription::cloud::{classify, CloudErrorKind};
+use super::transcription::engine::{init_engine_for, validate_selection_ready, TranscriptionEngine};
+use super::transcription::engine_selection::{EngineSelection, PROVIDER_PARAKEET};
+use super::transcription::provider::TranscriptionError;
 use crate::state::AppState;
-use crate::whisper_engine::WhisperEngine;
 use anyhow::{anyhow, Result};
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
+use sqlx::SqlitePool;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 /// Global flag to track if retranscription is in progress
@@ -75,6 +76,8 @@ pub struct RetranscriptionResult {
 pub struct RetranscriptionError {
     pub meeting_id: String,
     pub error: String,
+    /// "auth" | "network" | "rate_limit" | "other"
+    pub kind: FailureKind,
 }
 
 /// Check if retranscription is currently in progress
@@ -87,14 +90,12 @@ pub fn cancel_retranscription() {
     RETRANSCRIPTION_CANCELLED.store(true, Ordering::SeqCst);
 }
 
-/// Start retranscription of a meeting's audio
+/// Start retranscription of a meeting's audio with any engine selection.
 pub async fn start_retranscription<R: Runtime>(
     app: AppHandle<R>,
     meeting_id: String,
     meeting_folder_path: String,
-    language: Option<String>,
-    model: Option<String>,
-    provider: Option<String>,
+    selection: EngineSelection,
 ) -> Result<RetranscriptionResult> {
     // Acquire guard - ensures flag is cleared even on panic/early return
     let _guard = RetranscriptionGuard::acquire().map_err(|e| anyhow!(e))?;
@@ -102,14 +103,15 @@ pub async fn start_retranscription<R: Runtime>(
     // Reset cancellation flag
     RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
 
-    let use_parakeet = provider.as_deref() == Some("parakeet");
-    let result = run_retranscription(app.clone(), meeting_id.clone(), meeting_folder_path, language, model, provider).await;
+    let is_local = !selection.is_cloud();
+    let use_parakeet = selection.provider == PROVIDER_PARAKEET;
+    let result = run_retranscription(app.clone(), meeting_id.clone(), meeting_folder_path, selection).await;
 
-    // Unload the engine after the batch job (success, failure, or cancellation)
-    super::common::unload_engine_after_batch(use_parakeet).await;
-
-    // Guard will automatically clear flag on drop
-    // No need for manual: RETRANSCRIPTION_IN_PROGRESS.store(false, Ordering::SeqCst);
+    // Unload a local engine after the batch job (success, failure, or cancellation).
+    // Cloud engines hold nothing to unload.
+    if is_local {
+        super::common::unload_engine_after_batch(use_parakeet).await;
+    }
 
     match &result {
         Ok(res) => {
@@ -129,6 +131,7 @@ pub async fn start_retranscription<R: Runtime>(
                 RetranscriptionError {
                     meeting_id: meeting_id.clone(),
                     error: e.to_string(),
+                    kind: failure_kind_of(e),
                 },
             );
         }
@@ -169,25 +172,313 @@ fn find_audio_file(folder: &Path) -> Result<PathBuf> {
     Err(anyhow!("No audio file found in: {}", folder.display()))
 }
 
+/// Maximum cloud requests in flight at once. Local engines run one at a time.
+const CLOUD_CONCURRENCY: usize = 3;
+
+/// Segments longer than this are split at a silence boundary.
+const MAX_SEGMENT_SAMPLES: usize = 25 * 16000; // 25 seconds at 16kHz
+
+/// Segments shorter than this are skipped (100 ms at 16 kHz).
+const MIN_SEGMENT_SAMPLES: usize = 1600;
+
+/// Confidence assumed when an engine does not report one.
+const DEFAULT_CONFIDENCE: f32 = 0.9;
+
+/// Longest wait honoured for a rate-limit `Retry-After` before the single retry.
+const MAX_RETRY_DELAY_MS: u64 = 10_000;
+
+/// Coarse failure category sent to the UI in `retranscription-error`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    Auth,
+    Network,
+    RateLimit,
+    Other,
+}
+
+impl From<CloudErrorKind> for FailureKind {
+    fn from(kind: CloudErrorKind) -> Self {
+        match kind {
+            CloudErrorKind::Auth => Self::Auth,
+            CloudErrorKind::RateLimited { .. } => Self::RateLimit,
+            CloudErrorKind::Transient => Self::Network,
+            CloudErrorKind::Other => Self::Other,
+        }
+    }
+}
+
+/// A segment that could not be transcribed. Never carries a URL, key or body:
+/// it is built from the kind only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentFailure {
+    pub segment: usize,
+    pub kind: FailureKind,
+}
+
+impl std::fmt::Display for SegmentFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = match self.kind {
+            FailureKind::Auth => "the cloud service rejected the API key. Check the key in the transcription settings",
+            FailureKind::Network => "the cloud service could not be reached. Check your connection and try again",
+            FailureKind::RateLimit => "the cloud service is rate limiting requests. Try again in a moment",
+            FailureKind::Other => "the transcription engine reported an error",
+        };
+        write!(
+            f,
+            "Transcription failed on segment {}: {}. Your existing transcript was kept.",
+            self.segment + 1,
+            reason
+        )
+    }
+}
+
+impl std::error::Error for SegmentFailure {}
+
+/// Category of a job error for the UI.
+fn failure_kind_of(error: &anyhow::Error) -> FailureKind {
+    error
+        .downcast_ref::<SegmentFailure>()
+        .map(|f| f.kind)
+        .unwrap_or(FailureKind::Other)
+}
+
+/// One transcribed segment, in recording order.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TranscribedSegment {
+    pub text: String,
+    pub start_ms: f64,
+    pub end_ms: f64,
+    pub confidence: f32,
+}
+
+/// Transcribe one segment through whichever engine is loaded.
+async fn transcribe_one(
+    engine: &TranscriptionEngine,
+    samples: Vec<f32>,
+    language_hint: Option<String>,
+) -> std::result::Result<(String, f32), TranscriptionError> {
+    match engine {
+        TranscriptionEngine::Whisper(e) => e
+            .transcribe_audio_with_confidence(samples, language_hint)
+            .await
+            .map(|(text, conf, _)| (text, conf))
+            .map_err(|e| TranscriptionError::EngineFailed(e.to_string())),
+        TranscriptionEngine::Parakeet(e) => e
+            .transcribe_audio(samples)
+            .await
+            .map(|text| (text, DEFAULT_CONFIDENCE))
+            .map_err(|e| TranscriptionError::EngineFailed(e.to_string())),
+        TranscriptionEngine::Provider(p) => p
+            .transcribe(samples, language_hint)
+            .await
+            .map(|r| (r.text, r.confidence.unwrap_or(DEFAULT_CONFIDENCE))),
+    }
+}
+
+/// Wait before the single retry of a failed cloud call.
+fn retry_delay(kind: CloudErrorKind) -> std::time::Duration {
+    let ms = match kind {
+        CloudErrorKind::RateLimited { retry_after_ms } => {
+            retry_after_ms.unwrap_or(1_000).min(MAX_RETRY_DELAY_MS)
+        }
+        CloudErrorKind::Transient => 500,
+        _ => 0,
+    };
+    std::time::Duration::from_millis(ms)
+}
+
+/// Transcribe a segment. Cloud engines get one retry; an auth failure is never
+/// retried. Local engines are not retried (a failure there is deterministic).
+async fn transcribe_with_retry(
+    engine: &TranscriptionEngine,
+    index: usize,
+    samples: &[f32],
+    language_hint: Option<String>,
+) -> std::result::Result<(String, f32), SegmentFailure> {
+    let retries = matches!(engine, TranscriptionEngine::Provider(_));
+    let mut attempt = 0;
+    loop {
+        match transcribe_one(engine, samples.to_vec(), language_hint.clone()).await {
+            Ok(done) => return Ok(done),
+            Err(error) => {
+                let kind = classify(&error);
+                attempt += 1;
+                if !retries || attempt > 1 || kind == CloudErrorKind::Auth {
+                    warn!("Segment {} failed ({:?}) after {} attempt(s)", index, kind, attempt);
+                    return Err(SegmentFailure { segment: index, kind: kind.into() });
+                }
+                tokio::time::sleep(retry_delay(kind)).await;
+            }
+        }
+    }
+}
+
+/// One segment of the batch: cancellation check, short-segment skip, transcription.
+async fn transcribe_indexed(
+    engine: &TranscriptionEngine,
+    index: usize,
+    segment: &crate::audio::vad::SpeechSegment,
+    language_hint: Option<&String>,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<TranscribedSegment>> {
+    if is_cancelled() {
+        return Err(anyhow!("Retranscription cancelled"));
+    }
+    if segment.samples.len() < MIN_SEGMENT_SAMPLES {
+        debug!("Skipping short segment {} with {} samples", index, segment.samples.len());
+        return Ok(None);
+    }
+    let (text, confidence) =
+        transcribe_with_retry(engine, index, &segment.samples, language_hint.cloned()).await?;
+    Ok(Some(TranscribedSegment {
+        text,
+        start_ms: segment.start_timestamp_ms,
+        end_ms: segment.end_timestamp_ms,
+        confidence,
+    }))
+}
+
+/// Transcribe every segment with at most `concurrency` in flight, returning the
+/// non-empty results in segment order. The first segment to fail (after its
+/// retry) aborts the whole call; nothing is written here, so the caller's
+/// existing transcript is untouched.
+pub(crate) async fn transcribe_segments(
+    engine: &TranscriptionEngine,
+    segments: &[crate::audio::vad::SpeechSegment],
+    language_hint: Option<String>,
+    concurrency: usize,
+    is_cancelled: impl Fn() -> bool + Sync,
+    on_progress: impl Fn(usize, usize),
+) -> Result<Vec<TranscribedSegment>> {
+    use futures_util::stream::{self, StreamExt};
+
+    let total = segments.len();
+    let is_cancelled: &(dyn Fn() -> bool + Sync) = &is_cancelled;
+    let hint = language_hint.as_ref();
+    let mut pending = Vec::with_capacity(total);
+    for (i, segment) in segments.iter().enumerate() {
+        pending.push(transcribe_indexed(engine, i, segment, hint, is_cancelled));
+    }
+    let mut results = stream::iter(pending).buffered(concurrency.max(1));
+
+    let mut transcribed = Vec::new();
+    let mut done = 0;
+    while let Some(result) = results.next().await {
+        let item: Option<TranscribedSegment> = result?;
+        done += 1;
+        on_progress(done, total);
+        if let Some(segment) = item.filter(|s| !s.text.trim().is_empty()) {
+            transcribed.push(segment);
+        }
+    }
+    Ok(transcribed)
+}
+
+/// Replace a meeting's transcript rows in one transaction.
+async fn replace_transcripts(
+    pool: &SqlitePool,
+    meeting_id: &str,
+    segments: &[crate::api::TranscriptSegment],
+) -> Result<()> {
+    let mut conn = pool.acquire().await.map_err(|e| anyhow!("DB error: {}", e))?;
+    let mut tx = sqlx::Connection::begin(&mut *conn)
+        .await
+        .map_err(|e| anyhow!("Failed to start transaction: {}", e))?;
+
+    sqlx::query("DELETE FROM transcripts WHERE meeting_id = ?")
+        .bind(meeting_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| anyhow!("Failed to delete existing transcripts: {}", e))?;
+
+    for segment in segments {
+        sqlx::query(
+            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration)
+             VALUES (?, ?, ?, ?, ?, ?, ?)"
+        )
+        .bind(&segment.id)
+        .bind(meeting_id)
+        .bind(&segment.text)
+        .bind(&segment.timestamp)
+        .bind(segment.audio_start_time)
+        .bind(segment.audio_end_time)
+        .bind(segment.duration)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| anyhow!("Failed to insert transcript: {}", e))?;
+    }
+
+    tx.commit().await
+        .map_err(|e| anyhow!("Failed to commit transaction: {}", e))?;
+    Ok(())
+}
+
+/// Transcribe all segments, then (only if every one succeeded) replace the
+/// meeting's transcript. Any failure or cancellation returns before the
+/// DELETE, leaving the existing rows as they were.
+pub(crate) async fn transcribe_and_store(
+    pool: &SqlitePool,
+    meeting_id: &str,
+    engine: &TranscriptionEngine,
+    segments: &[crate::audio::vad::SpeechSegment],
+    language_hint: Option<String>,
+    concurrency: usize,
+    is_cancelled: impl Fn() -> bool + Sync,
+    on_progress: impl Fn(usize, usize),
+    on_saving: impl FnOnce(),
+) -> Result<Vec<crate::api::TranscriptSegment>> {
+    let transcribed = transcribe_segments(
+        engine,
+        segments,
+        language_hint,
+        concurrency,
+        &is_cancelled,
+        on_progress,
+    )
+    .await?;
+
+    if is_cancelled() {
+        return Err(anyhow!("Retranscription cancelled"));
+    }
+
+    let confidence_sum: f32 = transcribed.iter().map(|s| s.confidence).sum();
+    info!(
+        "Transcription complete: {} of {} segments, avg confidence {:.2}",
+        transcribed.len(),
+        segments.len(),
+        if transcribed.is_empty() { 0.0 } else { confidence_sum / transcribed.len() as f32 }
+    );
+
+    on_saving();
+    let rows: Vec<(String, f64, f64)> = transcribed
+        .into_iter()
+        .map(|s| (s.text, s.start_ms, s.end_ms))
+        .collect();
+    let transcript_segments = create_transcript_segments(&rows);
+    replace_transcripts(pool, meeting_id, &transcript_segments).await?;
+    Ok(transcript_segments)
+}
+
 /// Internal function to run retranscription
 async fn run_retranscription<R: Runtime>(
     app: AppHandle<R>,
     meeting_id: String,
     meeting_folder_path: String,
-    language: Option<String>,
-    model: Option<String>,
-    provider: Option<String>,
+    selection: EngineSelection,
 ) -> Result<RetranscriptionResult> {
     let folder_path = PathBuf::from(&meeting_folder_path);
     let audio_path = find_audio_file(&folder_path)?;
 
-    // Determine which provider to use (default to whisper)
-    let use_parakeet = provider.as_deref() == Some("parakeet");
-
     info!(
-        "Starting retranscription for meeting {} with language {:?}, model {:?}, provider {:?}",
-        meeting_id, language, model, provider
+        "Starting retranscription for meeting {} with engine {}/{} ({:?})",
+        meeting_id, selection.provider, selection.model, selection.language
     );
+
+    // Fail fast on a missing key or consent, before any decoding work.
+    validate_selection_ready(&app, &selection)
+        .await
+        .map_err(|e| anyhow!(e))?;
 
     // Emit progress: decoding
     emit_progress(&app, &meeting_id, "decoding", 5, "Decoding audio file...");
@@ -297,25 +588,17 @@ async fn run_retranscription<R: Runtime>(
         return Err(anyhow!("No speech detected in audio file"));
     }
 
+
     emit_progress(&app, &meeting_id, "transcribing", 25, "Loading transcription engine...");
 
-    // Initialize the appropriate engine once (not per-segment)
-    let whisper_engine = if !use_parakeet {
-        Some(get_or_init_whisper(&app, model.as_deref()).await?)
-    } else {
-        None
-    };
-    let parakeet_engine = if use_parakeet {
-        Some(get_or_init_parakeet(&app, model.as_deref()).await?)
-    } else {
-        None
-    };
+    // Build the engine once (not per-segment).
+    let engine = init_engine_for(&app, &selection)
+        .await
+        .map_err(|e| anyhow!(e))?;
 
     // Split very long segments at silence boundaries for better transcription quality.
     // Hard cuts at arbitrary sample positions lose words at boundaries. Instead, scan
     // for the lowest-energy window near the target split point and cut there.
-    const MAX_SEGMENT_SAMPLES: usize = 25 * 16000; // 25 seconds at 16kHz
-
     let mut processable_segments: Vec<crate::audio::vad::SpeechSegment> = Vec::new();
     for segment in &speech_segments {
         if segment.samples.len() > MAX_SEGMENT_SAMPLES {
@@ -336,129 +619,41 @@ async fn run_retranscription<R: Runtime>(
     let processable_count = processable_segments.len();
     info!("Processing {} segments (after splitting)", processable_count);
 
-    // Process each speech segment with progress updates
-    let mut all_transcripts: Vec<(String, f64, f64)> = Vec::new(); // (text, start_ms, end_ms)
-    let mut total_confidence = 0.0f32;
-
-    for (i, segment) in processable_segments.iter().enumerate() {
-        // Check for cancellation before each segment
-        if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
-            return Err(anyhow!("Retranscription cancelled"));
-        }
-
-        // Calculate progress (25% to 80% range for transcription)
-        let progress = 25 + ((i as f32 / processable_count as f32) * 55.0) as u32;
-        let segment_duration_sec = (segment.end_timestamp_ms - segment.start_timestamp_ms) / 1000.0;
-        emit_progress(
-            &app,
-            &meeting_id,
-            "transcribing",
-            progress,
-            &format!(
-                "Transcribing segment {} of {} ({:.1}s)...",
-                i + 1,
-                processable_count,
-                segment_duration_sec
-            ),
-        );
-
-        // Skip very short segments (< 100ms of audio = 1600 samples at 16kHz)
-        if segment.samples.len() < 1600 {
-            debug!("Skipping short segment {} with {} samples", i, segment.samples.len());
-            continue;
-        }
-
-        // Transcribe this segment
-        let (text, conf) = if use_parakeet {
-            let engine = parakeet_engine.as_ref().unwrap();
-            let text = engine
-                .transcribe_audio(segment.samples.clone())
-                .await
-                .map_err(|e| anyhow!("Parakeet transcription failed on segment {}: {}", i, e))?;
-            (text, 0.9f32)
-        } else {
-            let engine = whisper_engine.as_ref().unwrap();
-            let (text, conf, _) = engine
-                .transcribe_audio_with_confidence(segment.samples.clone(), language.clone())
-                .await
-                .map_err(|e| anyhow!("Whisper transcription failed on segment {}: {}", i, e))?;
-            (text, conf)
-        };
-
-        // Skip empty transcripts
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            debug!(
-                "Segment {}/{}: {:.1}s, conf={:.2}, text='{}'",
-                i + 1, processable_count, segment_duration_sec, conf,
-                if trimmed.len() > 80 { let mut end = 80; while !trimmed.is_char_boundary(end) { end -= 1; } &trimmed[..end] } else { trimmed }
-            );
-            all_transcripts.push((text, segment.start_timestamp_ms, segment.end_timestamp_ms));
-            total_confidence += conf;
-        } else {
-            debug!("Segment {}/{}: {:.1}s — empty transcription", i + 1, processable_count, segment_duration_sec);
-        }
-    }
-
-    let transcribed_count = all_transcripts.len();
-    let avg_confidence = if transcribed_count > 0 {
-        total_confidence / transcribed_count as f32
-    } else {
-        0.0
-    };
-
-    info!(
-        "Transcription complete: {} segments transcribed out of {}, avg confidence: {:.2}",
-        transcribed_count, processable_count, avg_confidence
-    );
+    let concurrency = if selection.is_cloud() { CLOUD_CONCURRENCY } else { 1 };
 
     // Check for cancellation
     if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
         return Err(anyhow!("Retranscription cancelled"));
     }
 
-    emit_progress(&app, &meeting_id, "saving", 80, "Saving transcripts...");
-
-    // Create transcript segments with proper timestamps from VAD
-    let segments = create_transcript_segments(&all_transcripts);
-
-    // Save to database
     let app_state = app
         .try_state::<AppState>()
         .ok_or_else(|| anyhow!("App state not available"))?;
 
-    // Wrap delete+insert+update in a transaction to prevent data loss
-    let pool = app_state.db_manager.pool();
-    let mut conn = pool.acquire().await.map_err(|e| anyhow!("DB error: {}", e))?;
-    let mut tx = sqlx::Connection::begin(&mut *conn)
-        .await
-        .map_err(|e| anyhow!("Failed to start transaction: {}", e))?;
-
-    sqlx::query("DELETE FROM transcripts WHERE meeting_id = ?")
-        .bind(&meeting_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| anyhow!("Failed to delete existing transcripts: {}", e))?;
-
-    for segment in &segments {
-        sqlx::query(
-            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration)
-             VALUES (?, ?, ?, ?, ?, ?, ?)"
-        )
-        .bind(&segment.id)
-        .bind(&meeting_id)
-        .bind(&segment.text)
-        .bind(&segment.timestamp)
-        .bind(segment.audio_start_time)
-        .bind(segment.audio_end_time)
-        .bind(segment.duration)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| anyhow!("Failed to insert transcript: {}", e))?;
-    }
-
-    tx.commit().await
-        .map_err(|e| anyhow!("Failed to commit transaction: {}", e))?;
+    // Transcribe everything first; the existing transcript is replaced only if
+    // every segment succeeded (all-or-nothing, in one transaction).
+    let segments = transcribe_and_store(
+        app_state.db_manager.pool(),
+        &meeting_id,
+        &engine,
+        &processable_segments,
+        selection.whisper_language_hint(),
+        concurrency,
+        || RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst),
+        |done, total| {
+            // Calculate progress (25% to 80% range for transcription)
+            let progress = 25 + ((done as f32 / total.max(1) as f32) * 55.0) as u32;
+            emit_progress(
+                &app,
+                &meeting_id,
+                "transcribing",
+                progress,
+                &format!("Transcribed segment {} of {}", done, total),
+            );
+        },
+        || emit_progress(&app, &meeting_id, "saving", 80, "Saving transcripts..."),
+    )
+    .await?;
 
     info!(
         "Updated {} transcripts for meeting {} in transaction",
@@ -495,7 +690,9 @@ async fn run_retranscription<R: Runtime>(
         meeting_id,
         segments_count: segments.len(),
         duration_seconds,
-        language,
+        language: serde_json::to_value(selection.language)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string)),
     })
 }
 
@@ -516,209 +713,6 @@ fn emit_progress<R: Runtime>(
             message: message.to_string(),
         },
     );
-}
-
-/// Get or initialize the Whisper engine, auto-loading the model if needed
-/// If `requested_model` is provided, ensures that specific model is loaded
-async fn get_or_init_whisper<R: Runtime>(
-    app: &AppHandle<R>,
-    requested_model: Option<&str>,
-) -> Result<Arc<WhisperEngine>> {
-    use crate::whisper_engine::commands::WHISPER_ENGINE;
-
-    let engine = {
-        let guard = WHISPER_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().cloned()
-    };
-
-    match engine {
-        Some(e) => {
-            // Determine which model to use
-            let target_model = match requested_model {
-                Some(model) => model.to_string(),
-                None => get_configured_whisper_model(app).await?,
-            };
-
-            // Check if the correct model is already loaded
-            let current_model = e.get_current_model().await;
-            let needs_load = match &current_model {
-                Some(loaded) => loaded != &target_model,
-                None => true,
-            };
-
-            if needs_load {
-                info!(
-                    "Loading Whisper model '{}' (current: {:?})",
-                    target_model, current_model
-                );
-
-                // Discover available models first (populates the internal cache)
-                info!("Discovering available Whisper models...");
-                if let Err(discover_err) = e.discover_models().await {
-                    warn!("Error during model discovery (continuing anyway): {}", discover_err);
-                }
-
-                match e.load_model(&target_model).await {
-                    Ok(_) => {
-                        info!("Whisper model '{}' loaded successfully", target_model);
-                        Ok(e)
-                    }
-                    Err(load_err) => {
-                        error!("Failed to load Whisper model '{}': {}", target_model, load_err);
-                        Err(anyhow!("Failed to load Whisper model '{}': {}", target_model, load_err))
-                    }
-                }
-            } else {
-                info!("Whisper model '{}' already loaded", target_model);
-                Ok(e)
-            }
-        }
-        None => Err(anyhow!("Whisper engine not initialized")),
-    }
-}
-
-/// Get the configured Whisper model name from the database
-async fn get_configured_whisper_model<R: Runtime>(app: &AppHandle<R>) -> Result<String> {
-    debug!("Getting configured Whisper model from database...");
-
-    let app_state = app
-        .try_state::<AppState>()
-        .ok_or_else(|| {
-            error!("App state not available");
-            anyhow!("App state not available")
-        })?;
-
-    debug!("Querying transcript_settings table...");
-
-    // Query the transcript settings from the database - get both provider and model
-    let result: Option<(String, String)> = sqlx::query_as(
-        "SELECT provider, model FROM transcript_settings WHERE id = '1'"
-    )
-    .fetch_optional(app_state.db_manager.pool())
-    .await
-    .map_err(|e| {
-        error!("Failed to query transcript config: {}", e);
-        anyhow!("Failed to query transcript config: {}", e)
-    })?;
-
-    match result {
-        Some((provider, model)) => {
-            info!("Found transcript config: provider={}, model={}", provider, model);
-
-            // Check if provider is Whisper-based
-            if provider == "localWhisper" || provider == "whisper" {
-                Ok(model)
-            } else {
-                error!("Retranscription requires Whisper provider, but configured provider is: {}", provider);
-                Err(anyhow!("Retranscription requires Whisper. Current provider '{}' does not support retranscription with language selection.", provider))
-            }
-        },
-        None => {
-            // Default to configured Whisper model if no config exists
-            warn!("No transcript config found, using default model '{}'", DEFAULT_WHISPER_MODEL);
-            Ok(DEFAULT_WHISPER_MODEL.to_string())
-        }
-    }
-}
-
-/// Get or initialize the Parakeet engine, auto-loading the model if needed
-async fn get_or_init_parakeet<R: Runtime>(
-    app: &AppHandle<R>,
-    requested_model: Option<&str>,
-) -> Result<Arc<ParakeetEngine>> {
-    use crate::parakeet_engine::commands::PARAKEET_ENGINE;
-
-    let engine = {
-        let guard = PARAKEET_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().cloned()
-    };
-
-    match engine {
-        Some(e) => {
-            // Determine which model to use
-            let target_model = match requested_model {
-                Some(model) => model.to_string(),
-                None => get_configured_parakeet_model(app).await?,
-            };
-
-            // Check if the correct model is already loaded
-            let current_model = e.get_current_model().await;
-            let needs_load = match &current_model {
-                Some(loaded) => loaded != &target_model,
-                None => true,
-            };
-
-            if needs_load {
-                info!(
-                    "Loading Parakeet model '{}' (current: {:?})",
-                    target_model, current_model
-                );
-
-                // Discover available models first
-                info!("Discovering available Parakeet models...");
-                if let Err(discover_err) = e.discover_models().await {
-                    warn!("Error during Parakeet model discovery (continuing anyway): {}", discover_err);
-                }
-
-                match e.load_model(&target_model).await {
-                    Ok(_) => {
-                        info!("Parakeet model '{}' loaded successfully", target_model);
-                        Ok(e)
-                    }
-                    Err(load_err) => {
-                        error!("Failed to load Parakeet model '{}': {}", target_model, load_err);
-                        Err(anyhow!("Failed to load Parakeet model '{}': {}", target_model, load_err))
-                    }
-                }
-            } else {
-                info!("Parakeet model '{}' already loaded", target_model);
-                Ok(e)
-            }
-        }
-        None => Err(anyhow!("Parakeet engine not initialized")),
-    }
-}
-
-/// Get the configured Parakeet model name from the database
-async fn get_configured_parakeet_model<R: Runtime>(app: &AppHandle<R>) -> Result<String> {
-    debug!("Getting configured Parakeet model from database...");
-
-    let app_state = app
-        .try_state::<AppState>()
-        .ok_or_else(|| {
-            error!("App state not available");
-            anyhow!("App state not available")
-        })?;
-
-    // Query the transcript settings from the database
-    let result: Option<(String, String)> = sqlx::query_as(
-        "SELECT provider, model FROM transcript_settings WHERE id = '1'"
-    )
-    .fetch_optional(app_state.db_manager.pool())
-    .await
-    .map_err(|e| {
-        error!("Failed to query transcript config: {}", e);
-        anyhow!("Failed to query transcript config: {}", e)
-    })?;
-
-    match result {
-        Some((provider, model)) => {
-            info!("Found transcript config: provider={}, model={}", provider, model);
-
-            if provider == "parakeet" {
-                Ok(model)
-            } else {
-                // Default to configured Parakeet model
-                warn!("Configured provider is not Parakeet, using default model");
-                Ok(DEFAULT_PARAKEET_MODEL.to_string())
-            }
-        },
-        None => {
-            // Default to configured Parakeet model if no config exists
-            warn!("No transcript config found, using default Parakeet model");
-            Ok(DEFAULT_PARAKEET_MODEL.to_string())
-        }
-    }
 }
 
 /// Write or update metadata.json for retranscription (preserves existing fields, adds retranscribed_at)
@@ -782,15 +776,16 @@ pub async fn start_retranscription_command<R: Runtime>(
     app: AppHandle<R>,
     meeting_id: String,
     meeting_folder_path: String,
-    language: Option<String>,
-    model: Option<String>,
-    provider: Option<String>,
+    selection: EngineSelection,
 ) -> Result<RetranscriptionStarted, String> {
 
     // Check if retranscription is already in progress (guard will be acquired in start_retranscription)
     if RETRANSCRIPTION_IN_PROGRESS.load(Ordering::SeqCst) {
         return Err("Retranscription already in progress".to_string());
     }
+
+    // Reject an invalid selection synchronously so the caller sees the reason.
+    selection.validate()?;
 
     // Clone values for the spawned task
     let meeting_id_clone = meeting_id.clone();
@@ -801,9 +796,7 @@ pub async fn start_retranscription_command<R: Runtime>(
             app,
             meeting_id_clone,
             meeting_folder_path,
-            language,
-            model,
-            provider,
+            selection,
         )
         .await;
 
@@ -1077,5 +1070,260 @@ mod tests {
         assert_eq!(metadata["summary_language"], "fr");
         assert_eq!(metadata["custom_field"], "preserve me");
         assert!(metadata.get("detected_summary_language").is_none());
+    }
+
+    // ---- engine-agnostic batch transcription ----
+
+    use crate::audio::transcription::provider::{TranscriptResult, TranscriptionProvider};
+    use crate::audio::vad::SpeechSegment;
+    use async_trait::async_trait;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// Fake engine. The segment id is encoded in every sample. Later segments
+    /// answer faster, so finishing order is the reverse of segment order.
+    struct FakeEngine {
+        fail_on: Option<(u64, String)>,
+        calls: AtomicUsize,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+        /// Fails only the first attempt of every segment.
+        flaky_first_attempt: Option<String>,
+        seen: std::sync::Mutex<Vec<u64>>,
+    }
+
+    impl FakeEngine {
+        fn new() -> Self {
+            Self {
+                fail_on: None,
+                calls: AtomicUsize::new(0),
+                in_flight: AtomicUsize::new(0),
+                max_in_flight: AtomicUsize::new(0),
+                flaky_first_attempt: None,
+                seen: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+        fn failing(id: u64, message: &str) -> Self {
+            Self { fail_on: Some((id, message.to_string())), ..Self::new() }
+        }
+    }
+
+    #[async_trait]
+    impl TranscriptionProvider for FakeEngine {
+        async fn transcribe(
+            &self,
+            audio: Vec<f32>,
+            _language: Option<String>,
+        ) -> std::result::Result<TranscriptResult, TranscriptionError> {
+            let id = audio[0] as u64;
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+            let attempt = {
+                let mut seen = self.seen.lock().unwrap();
+                seen.push(id);
+                seen.iter().filter(|s| **s == id).count()
+            };
+            tokio::time::sleep(Duration::from_millis((10 - id.min(9)) * 15)).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            if let Some((fail_id, message)) = &self.fail_on {
+                if *fail_id == id {
+                    return Err(TranscriptionError::EngineFailed(message.clone()));
+                }
+            }
+            if let Some(message) = &self.flaky_first_attempt {
+                if attempt == 1 {
+                    return Err(TranscriptionError::EngineFailed(message.clone()));
+                }
+            }
+            Ok(TranscriptResult {
+                text: format!("segment-{}", id),
+                confidence: Some(0.8),
+                is_partial: false,
+            })
+        }
+        async fn is_model_loaded(&self) -> bool { true }
+        async fn get_current_model(&self) -> Option<String> { Some("fake".into()) }
+        fn provider_name(&self) -> &'static str { "fake" }
+    }
+
+    fn engine_of(fake: &Arc<FakeEngine>) -> TranscriptionEngine {
+        TranscriptionEngine::Provider(fake.clone())
+    }
+
+    fn speech(count: u64) -> Vec<SpeechSegment> {
+        (0..count)
+            .map(|id| SpeechSegment {
+                samples: vec![id as f32; MIN_SEGMENT_SAMPLES + 10],
+                start_timestamp_ms: id as f64 * 1000.0,
+                end_timestamp_ms: id as f64 * 1000.0 + 900.0,
+                confidence: 1.0,
+            })
+            .collect()
+    }
+
+    async fn db_with_meeting() -> SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO meetings (id, title, created_at, updated_at) VALUES ('m1', 't', 'now', 'now')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (id, text, start) in [("old-1", "existing one", 0.0), ("old-2", "existing two", 5.0)] {
+            sqlx::query(
+                "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration)
+                 VALUES (?, 'm1', ?, 'ts', ?, ?, 1.0)",
+            )
+            .bind(id)
+            .bind(text)
+            .bind(start)
+            .bind(start + 1.0)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        pool
+    }
+
+    async fn rows(pool: &SqlitePool) -> Vec<(String, String)> {
+        sqlx::query_as("SELECT id, transcript FROM transcripts WHERE meeting_id = 'm1' ORDER BY audio_start_time")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn store(
+        pool: &SqlitePool,
+        fake: &Arc<FakeEngine>,
+        segments: &[SpeechSegment],
+        concurrency: usize,
+    ) -> Result<Vec<crate::api::TranscriptSegment>> {
+        transcribe_and_store(
+            pool, "m1", &engine_of(fake), segments, Some("ar".into()), concurrency,
+            || false, |_, _| {}, || {},
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn cloud_failure_keeps_existing_transcripts() {
+        let pool = db_with_meeting().await;
+        let before = rows(&pool).await;
+        assert_eq!(before.len(), 2);
+
+        // Segment 3 (index 2) fails with a non-retryable-in-effect error.
+        let fake = Arc::new(FakeEngine::failing(2, "deepgram:400"));
+        let err = store(&pool, &fake, &speech(5), CLOUD_CONCURRENCY).await.unwrap_err();
+
+        let failure = err.downcast_ref::<SegmentFailure>().expect("typed failure");
+        assert_eq!(failure.segment, 2);
+        assert_eq!(failure.kind, FailureKind::Other);
+        assert_eq!(rows(&pool).await, before, "existing rows must be untouched");
+        // One retry only: the failing segment was attempted exactly twice.
+        assert_eq!(fake.seen.lock().unwrap().iter().filter(|s| **s == 2).count(), 2);
+    }
+
+    #[tokio::test]
+    async fn auth_failure_aborts_without_retry_and_keeps_rows() {
+        let pool = db_with_meeting().await;
+        let before = rows(&pool).await;
+        let fake = Arc::new(FakeEngine::failing(0, "deepgram:401"));
+        let err = store(&pool, &fake, &speech(3), 1).await.unwrap_err();
+        assert_eq!(failure_kind_of(&err), FailureKind::Auth);
+        assert_eq!(fake.seen.lock().unwrap().iter().filter(|s| **s == 0).count(), 1);
+        assert_eq!(rows(&pool).await, before);
+        // The message is safe to show: names the kind, never the raw error.
+        assert!(!err.to_string().contains("deepgram"));
+    }
+
+    #[tokio::test]
+    async fn transient_failure_is_retried_once_then_succeeds() {
+        let pool = db_with_meeting().await;
+        let mut fake = FakeEngine::new();
+        fake.flaky_first_attempt = Some("deepgram:timeout".to_string());
+        let fake = Arc::new(fake);
+        let saved = store(&pool, &fake, &speech(2), 1).await.unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 4); // 2 segments x (fail + retry)
+    }
+
+    #[tokio::test]
+    async fn failure_kinds_map_for_the_ui() {
+        for (message, kind) in [
+            ("deepgram:403", FailureKind::Auth),
+            ("deepgram:429:1", FailureKind::RateLimit),
+            ("deepgram:500", FailureKind::Network),
+            ("deepgram:network", FailureKind::Network),
+            ("deepgram:invalid_response", FailureKind::Other),
+        ] {
+            let fake = Arc::new(FakeEngine::failing(0, message));
+            let err = transcribe_segments(&engine_of(&fake), &speech(1), None, 1, || false, |_, _| {})
+                .await
+                .unwrap_err();
+            assert_eq!(failure_kind_of(&err), kind, "{message}");
+        }
+        assert_eq!(failure_kind_of(&anyhow!("No speech detected")), FailureKind::Other);
+        assert_eq!(serde_json::to_string(&FailureKind::RateLimit).unwrap(), "\"rate_limit\"");
+    }
+
+    #[tokio::test]
+    async fn cloud_results_inserted_in_order_with_concurrency() {
+        let pool = db_with_meeting().await;
+        let fake = Arc::new(FakeEngine::new());
+        let saved = store(&pool, &fake, &speech(6), CLOUD_CONCURRENCY).await.unwrap();
+        assert_eq!(saved.len(), 6);
+
+        // Later segments finish first, yet rows follow the recording order.
+        let got = rows(&pool).await;
+        let texts: Vec<&str> = got.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["segment-0", "segment-1", "segment-2", "segment-3", "segment-4", "segment-5"]
+        );
+        assert!(!texts.iter().any(|t| t.starts_with("existing")), "old rows replaced");
+        // Insertion order matches too (not only the sort key).
+        let inserted: Vec<(String,)> = sqlx::query_as("SELECT transcript FROM transcripts WHERE meeting_id = 'm1' ORDER BY rowid")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(inserted.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), texts);
+        // Bounded, real concurrency.
+        assert_eq!(fake.max_in_flight.load(Ordering::SeqCst), CLOUD_CONCURRENCY);
+    }
+
+    #[tokio::test]
+    async fn local_concurrency_one_is_sequential() {
+        let fake = Arc::new(FakeEngine::new());
+        let out = transcribe_segments(&engine_of(&fake), &speech(4), None, 1, || false, |_, _| {})
+            .await
+            .unwrap();
+        assert_eq!(out.len(), 4);
+        assert_eq!(fake.max_in_flight.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn short_and_empty_segments_are_skipped_and_cancel_keeps_rows() {
+        let fake = Arc::new(FakeEngine::new());
+        let mut segs = speech(3);
+        segs[1].samples.truncate(MIN_SEGMENT_SAMPLES - 1);
+        let out = transcribe_segments(&engine_of(&fake), &segs, None, 2, || false, |_, _| {})
+            .await
+            .unwrap();
+        assert_eq!(out.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["segment-0", "segment-2"]);
+
+        let pool = db_with_meeting().await;
+        let before = rows(&pool).await;
+        let err = transcribe_and_store(
+            &pool, "m1", &engine_of(&fake), &speech(3), None, 1, || true, |_, _| {}, || {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        assert_eq!(rows(&pool).await, before);
     }
 }
