@@ -1,4 +1,4 @@
-import { join } from '@tauri-apps/api/path';
+import { invoke } from '@tauri-apps/api/core';
 
 export interface TimedSegment {
   audio_start_time?: number | null;
@@ -34,6 +34,11 @@ export function findActiveSegmentIndex(segments: TimedSegment[], timeSec: number
   return found;
 }
 
-export function recordingAudioPath(folderPath: string): Promise<string> {
-  return join(folderPath, 'audio.mp4');
+/**
+ * Path of the meeting's audio file, resolved by the native side the same way
+ * retranscription finds it (audio.mp4, audio.<ext> for imports, ...).
+ * `null` when the folder has no audio file at all.
+ */
+export function findRecordingAudioPath(folderPath: string): Promise<string | null> {
+  return invoke<string | null>('find_recording_audio_file_command', { meetingFolderPath: folderPath });
 }

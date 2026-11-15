@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { convertFileSrc } from '@tauri-apps/api/core';
-import { recordingAudioPath } from '@/lib/playback';
+import { findRecordingAudioPath } from '@/lib/playback';
 
 interface RecordingPlayerProps {
   folderPath: string;
@@ -14,13 +14,20 @@ export function RecordingPlayer({ folderPath, seekTo, onTimeUpdate }: RecordingP
   const audioRef = useRef<HTMLAudioElement>(null);
   const [src, setSrc] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  // True once the folder is known to hold no audio file: then there is nothing to play.
+  const [noAudio, setNoAudio] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
     setFailed(false);
+    setNoAudio(false);
     setSrc(null);
-    recordingAudioPath(folderPath)
-      .then((path) => { if (!cancelled) setSrc(convertFileSrc(path)); })
+    findRecordingAudioPath(folderPath)
+      .then((path) => {
+        if (cancelled) return;
+        if (path) setSrc(convertFileSrc(path));
+        else setNoAudio(true);
+      })
       .catch(() => { if (!cancelled) setFailed(true); });
     return () => { cancelled = true; };
   }, [folderPath]);
@@ -33,6 +40,8 @@ export function RecordingPlayer({ folderPath, seekTo, onTimeUpdate }: RecordingP
     // Re-run only for a new click (nonce), even when the same time is clicked twice.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [seekTo?.nonce, src]);
+
+  if (noAudio) return null;
 
   if (failed) {
     return (

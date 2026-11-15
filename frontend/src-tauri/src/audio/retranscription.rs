@@ -820,6 +820,15 @@ pub async fn start_retranscription_command<R: Runtime>(
     })
 }
 
+/// Audio file to play for a meeting folder, resolved exactly as retranscription finds it.
+/// `None` when the folder has no audio (e.g. a live meeting saved with auto-save off).
+#[tauri::command]
+pub async fn find_recording_audio_file_command(meeting_folder_path: String) -> Option<String> {
+    find_audio_file(Path::new(&meeting_folder_path))
+        .ok()
+        .map(|path| path.to_string_lossy().to_string())
+}
+
 #[tauri::command]
 pub async fn cancel_retranscription_command() -> Result<(), String> {
     if !is_retranscription_in_progress() {
@@ -957,6 +966,24 @@ mod tests {
         std::fs::write(dir.path().join("audio.wav"), b"fake").unwrap();
         let found = find_audio_file(dir.path()).unwrap();
         assert_eq!(found.file_name().unwrap(), "audio.wav");
+    }
+
+    #[tokio::test]
+    async fn test_playback_audio_file_resolves_like_retranscription() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_string_lossy().to_string();
+
+        // Live meeting saved without audio (auto_save off): nothing to play
+        assert_eq!(find_recording_audio_file_command(folder.clone()).await, None);
+
+        // Imported file copied as audio.<ext>
+        std::fs::write(dir.path().join("audio.m4a"), b"fake").unwrap();
+        let found = find_recording_audio_file_command(folder).await.unwrap();
+        assert!(found.ends_with("audio.m4a"), "{found}");
+
+        // Folder that no longer exists
+        let missing = dir.path().join("gone").to_string_lossy().to_string();
+        assert_eq!(find_recording_audio_file_command(missing).await, None);
     }
 
     #[test]
