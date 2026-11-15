@@ -30,7 +30,8 @@ const push = mock((_url: string) => {});
 const setStatus = mock((_s: string, _m?: string) => {});
 const flushBuffer = mock(() => {});
 const toastInfo = mock((_m: string, _o?: any) => {});
-const toastMock = { success: () => {}, error: () => {}, warning: () => {}, info: toastInfo };
+const toastError = mock((_m: string, _o?: any) => {});
+const toastMock = { success: () => {}, error: toastError, warning: () => {}, info: toastInfo };
 let transcriptModelConfig = { provider: 'localWhisper', model: 'base' };
 const handlers = new Map<string, (event: { payload: any }) => unknown>();
 const listen = mock(async (name: string, cb: (event: { payload: any }) => unknown) => {
@@ -109,6 +110,7 @@ async function stop(mode: string | null, opts: StopOpts = {}) {
   if (opts.autoTranscribe) store.set('auto_transcribe_after_record_only', 'true');
   invokeCalls.length = 0;
   for (const m of [getTranscriptionStatus, saveMeeting, push, setStatus, flushBuffer, invokeMock, toastInfo]) m.mockClear();
+  toastError.mockClear();
   const win = {
     localStorage: storage, sessionStorage: storage, addEventListener() {}, removeEventListener() {},
   };
@@ -178,6 +180,23 @@ describe('record-only stop flow', () => {
     });
     // The meeting page uses this marker to show the background job and report its errors.
     expect(store.get('auto_transcribe_meeting_id')).toBe('m1');
+  });
+
+  test('an automatic transcription error is reported even before the meeting page listens', async () => {
+    await stop('record_only', { autoTranscribe: true });
+    expect(invokeCalls.map(c => c[0])).toContain('start_retranscription_command');
+    await act(async () => { await emit('retranscription-error', { meeting_id: 'other', error: 'x' }); });
+    expect(toastError).not.toHaveBeenCalled();
+    await act(async () => { await emit('retranscription-error', { meeting_id: 'm1', error: 'Model not found' }); });
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(toastError.mock.calls[0])).toContain('Model not found');
+    expect(store.has('auto_transcribe_meeting_id')).toBe(false);
+  });
+
+  test('a cancelled automatic transcription is not reported as a failure', async () => {
+    await stop('record_only', { autoTranscribe: true });
+    await act(async () => { await emit('retranscription-error', { meeting_id: 'm1', error: 'Retranscription cancelled' }); });
+    expect(toastError).not.toHaveBeenCalled();
   });
 
   test('auto-transcribe is skipped with an explanation when the provider is not a local model', async () => {

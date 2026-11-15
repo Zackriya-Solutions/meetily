@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { toast } from 'sonner';
 import { clearAutoTranscribeMeeting, isAutoTranscribeMeeting } from '@/lib/background-transcription';
 
 interface RetranscriptionEvent {
@@ -11,8 +10,9 @@ interface RetranscriptionEvent {
 
 /**
  * Tracks a transcription job for this meeting that runs without the Retranscribe dialog
- * (the automatic one after a record-only stop): whether it is running, reloading the
- * transcripts when it completes, and reporting its errors, which have no other UI.
+ * (the automatic one after a record-only stop): whether it is running, and reloading the
+ * transcripts when it completes. Its errors are reported by `watchAutoTranscription`,
+ * registered where the job starts.
  */
 export function useBackgroundTranscription(meetingId: string, onComplete?: () => Promise<void> | void) {
   const [isTranscribing, setIsTranscribing] = useState(false);
@@ -31,8 +31,13 @@ export function useBackgroundTranscription(meetingId: string, onComplete?: () =>
       invoke<boolean>('is_retranscription_in_progress_command')
         .then((running) => {
           if (cancelled) return;
-          if (running) setIsTranscribing(true);
-          else clearAutoTranscribeMeeting(meetingId);
+          if (running) {
+            setIsTranscribing(true);
+          } else {
+            // Finished before this page listened: make sure its transcripts are shown.
+            clearAutoTranscribeMeeting(meetingId);
+            void onCompleteRef.current?.();
+          }
         })
         .catch((error) => console.warn('Could not check transcription progress:', error));
     }
@@ -51,15 +56,7 @@ export function useBackgroundTranscription(meetingId: string, onComplete?: () =>
       clearAutoTranscribeMeeting(meetingId);
       void onCompleteRef.current?.();
     });
-    subscribe('retranscription-error', (payload) => {
-      setIsTranscribing(false);
-      const background = isAutoTranscribeMeeting(meetingId);
-      clearAutoTranscribeMeeting(meetingId);
-      const message = payload.error ?? 'Unknown error';
-      // A dialog-driven job shows its own error, and a cancellation is not a failure.
-      if (!background || /cancel/i.test(message)) return;
-      toast.error('Automatic transcription failed', { description: message });
-    });
+    subscribe('retranscription-error', () => setIsTranscribing(false));
 
     return () => {
       cancelled = true;

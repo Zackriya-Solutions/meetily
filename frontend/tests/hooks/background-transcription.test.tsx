@@ -85,25 +85,22 @@ describe('background transcription on the meeting page', () => {
     expect(onComplete).toHaveBeenCalledTimes(1);
   });
 
-  test('a background job error shows a toast and clears the transcribing state', async () => {
+  test('an error clears the transcribing state; the page itself does not toast', async () => {
     store.set('auto_transcribe_meeting_id', 'm1');
     inProgress = true;
     const { state } = await mount();
+    expect(state.isTranscribing).toBe(true);
     await emit('retranscription-error', { meeting_id: 'm1', error: 'Model not found' });
     expect(state.isTranscribing).toBe(false);
-    expect(toastError).toHaveBeenCalledTimes(1);
-    expect(JSON.stringify(toastError.mock.calls[0])).toContain('Model not found');
-    expect(store.has('auto_transcribe_meeting_id')).toBe(false);
+    expect(toastError).not.toHaveBeenCalled();
   });
 
-  test('errors for other meetings, cancellations and dialog-driven jobs do not toast', async () => {
+  test('an auto job that finished before the page listened reloads the transcripts once', async () => {
     store.set('auto_transcribe_meeting_id', 'm1');
-    await mount();
-    await emit('retranscription-error', { meeting_id: 'other', error: 'boom' });
-    await emit('retranscription-error', { meeting_id: 'm1', error: 'Retranscription cancelled' });
-    expect(toastError).not.toHaveBeenCalled();
-    // No auto-transcribe marker: the Retranscribe dialog shows its own error.
-    await emit('retranscription-error', { meeting_id: 'm1', error: 'boom' });
-    expect(toastError).not.toHaveBeenCalled();
+    inProgress = false;
+    const { state, onComplete } = await mount();
+    expect(state.isTranscribing).toBe(false);
+    expect(onComplete).toHaveBeenCalledTimes(1);
+    expect(store.has('auto_transcribe_meeting_id')).toBe(false);
   });
 });

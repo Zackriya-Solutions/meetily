@@ -18,6 +18,7 @@ import {
   canAutoTranscribe,
   clearAutoTranscribeMeeting,
   markAutoTranscribeMeeting,
+  watchAutoTranscription,
 } from '@/lib/background-transcription';
 import {
   applyPinnedSummaryLanguageToMeeting,
@@ -427,19 +428,29 @@ export function useRecordingStop(
             } else {
               const isParakeet = transcriptModelConfig?.provider === 'parakeet';
               markAutoTranscribeMeeting(meetingId);
-              invoke('start_retranscription_command', {
+              const startArgs = {
                 meetingId,
                 meetingFolderPath: folderPath,
                 language: isParakeet || !selectedLanguage || selectedLanguage === 'auto' ? null : selectedLanguage,
                 model: transcriptModelConfig?.model || null,
                 provider: transcriptModelConfig?.provider || null,
-              }).catch((error) => {
-                console.error('Failed to start automatic transcription:', error);
-                clearAutoTranscribeMeeting(meetingId);
-                toast.error('Could not start transcription', {
-                  description: 'Open the meeting and use "Transcribe now" instead.',
+              };
+              // Listen for the job's failure before it starts, so no early error is missed.
+              let stopWatching: (() => void) | undefined;
+              watchAutoTranscription(meetingId)
+                .then(
+                  (stop) => { stopWatching = stop; },
+                  (error) => console.warn('Could not watch automatic transcription:', error),
+                )
+                .then(() => invoke('start_retranscription_command', startArgs))
+                .catch((error) => {
+                  stopWatching?.();
+                  console.error('Failed to start automatic transcription:', error);
+                  clearAutoTranscribeMeeting(meetingId);
+                  toast.error('Could not start transcription', {
+                    description: 'Open the meeting and use "Transcribe now" instead.',
+                  });
                 });
-              });
             }
           }
 
