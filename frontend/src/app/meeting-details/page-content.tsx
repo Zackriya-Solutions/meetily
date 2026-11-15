@@ -10,6 +10,7 @@ import { TranscriptPanel } from '@/components/MeetingDetails/TranscriptPanel';
 import { SummaryPanel } from '@/components/MeetingDetails/SummaryPanel';
 import { MeetingDetailsSplitView, type MeetingDetailsTab } from '@/components/MeetingDetails/MeetingDetailsSplitView';
 import { ModelConfig } from '@/components/ModelSettingsModal';
+import { TranscribeNowCard, shouldShowTranscribeNow } from '@/components/MeetingDetails/TranscribeNowCard';
 
 // Custom hooks
 import { useMeetingData } from '@/hooks/meeting-details/useMeetingData';
@@ -141,6 +142,30 @@ export default function PageContent({
     meeting,
   });
 
+  // After "Transcribe now" completes: reload transcripts and optionally start the summary.
+  const handleTranscribed = async ({ summarize }: { summarize: boolean }) => {
+    await onRefetchTranscripts?.();
+    if (summarize) {
+      setActiveTab('summary');
+      await summaryGeneration.handleGenerateSummary('');
+    }
+  };
+
+  // Background (automatic) transcription finishes without a dialog open: reload the transcripts.
+  const refetchRef = useRef(onRefetchTranscripts);
+  useEffect(() => { refetchRef.current = onRefetchTranscripts; }, [onRefetchTranscripts]);
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    import('@tauri-apps/api/event')
+      .then(({ listen }) => listen<{ meeting_id: string }>('retranscription-complete', (event) => {
+        if (event.payload.meeting_id === meeting.id) void refetchRef.current?.();
+      }))
+      .then((fn) => { if (cancelled) fn(); else unlisten = fn; })
+      .catch((error) => console.warn('Could not listen for transcription completion:', error));
+    return () => { cancelled = true; unlisten?.(); };
+  }, [meeting.id]);
+
   // Track page view
   useEffect(() => {
     Analytics.trackPageView('meeting_details');
@@ -200,6 +225,14 @@ export default function PageContent({
             setActiveTab(tab);
           }}
           transcript={
+            <>
+            {shouldShowTranscribeNow(meetingData.transcripts?.length ?? 0, meeting.folder_path) && (
+              <TranscribeNowCard
+                meetingId={meeting.id}
+                folderPath={meeting.folder_path}
+                onTranscribed={handleTranscribed}
+              />
+            )}
             <TranscriptPanel
               transcripts={meetingData.transcripts}
               customPrompt={customPrompt}
@@ -219,6 +252,7 @@ export default function PageContent({
               meetingFolderPath={meeting.folder_path}
               onRefetchTranscripts={onRefetchTranscripts}
             />
+            </>
           }
           summary={
             <SummaryPanel

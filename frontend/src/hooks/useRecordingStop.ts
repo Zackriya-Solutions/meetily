@@ -8,6 +8,12 @@ import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateCon
 import { storageService } from '@/services/storageService';
 import { transcriptService } from '@/services/transcriptService';
 import Analytics from '@/lib/analytics';
+import { invoke } from '@tauri-apps/api/core';
+import { useConfig } from '@/contexts/ConfigContext';
+import {
+  LAST_RECORDING_MODE_KEY,
+  readAutoTranscribeAfterRecordOnly,
+} from '@/lib/transcription-mode';
 import {
   applyPinnedSummaryLanguageToMeeting,
   detectAndCacheSummaryLanguage,
@@ -66,6 +72,8 @@ export function useRecordingStop(
     meetings,
     setIsMeetingActive,
   } = useSidebar();
+
+  const { selectedLanguage, transcriptModelConfig } = useConfig();
 
   const router = useRouter();
 
@@ -129,6 +137,16 @@ export function useRecordingStop(
     }
     stopInProgressRef.current = true;
 
+    // Consume the mode of the recording that just ended. Remove it so a stale value can never
+    // leak into a later recording (some start paths, e.g. the tray, do not write it).
+    let isRecordOnly = false;
+    try {
+      isRecordOnly = sessionStorage.getItem(LAST_RECORDING_MODE_KEY) === 'record_only';
+      sessionStorage.removeItem(LAST_RECORDING_MODE_KEY);
+    } catch {
+      // Missing/unavailable storage means a live recording.
+    }
+
     // Set status to STOPPING immediately
     setStatus(RecordingStatus.STOPPING);
     setIsRecording(false);
@@ -145,17 +163,21 @@ export function useRecordingStop(
       // This function only handles post-stop processing (transcription wait, API call, navigation)
       console.log('Recording already stopped by RecordingControls, processing transcription...');
 
-      // Wait for transcription to complete
-      setStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, 'Waiting for transcription...');
-      console.log('Waiting for transcription to complete...');
+      // Record-only meetings have no live transcription to wait for: save straight away.
+      if (isRecordOnly) {
+        setStatus(RecordingStatus.SAVING, 'Saving recording...');
+      } else {
+        setStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, 'Waiting for transcription...');
+        console.log('Waiting for transcription to complete...');
+      }
 
       const MAX_WAIT_TIME = 60000; // 60 seconds maximum wait (increased for longer processing)
       const POLL_INTERVAL = 500; // Check every 500ms
       let elapsedTime = 0;
-      let transcriptionComplete = false;
+      let transcriptionComplete = isRecordOnly;
 
       // Listen for transcription-complete event
-      const unlistenComplete = await listen('transcription-complete', () => {
+      const unlistenComplete = isRecordOnly ? () => {} : await listen('transcription-complete', () => {
         console.log('Received transcription-complete event');
         transcriptionComplete = true;
       });
@@ -201,44 +223,46 @@ export function useRecordingStop(
 
       if (!transcriptionComplete && elapsedTime >= MAX_WAIT_TIME) {
         console.warn('⏰ Transcription wait timeout reached after', elapsedTime, 'ms');
-      } else {
+      } else if (!isRecordOnly) {
         console.log('✅ Transcription completed after', elapsedTime, 'ms');
         // Wait longer for any late transcript segments (increased from 1s to 4s)
         console.log('⏳ Waiting for late transcript segments...');
         await new Promise(resolve => setTimeout(resolve, 4000));
       }
 
-      // Final buffer flush: process ALL remaining transcripts regardless of timing
-      const flushStartTime = Date.now();
-      console.log('🔄 Final buffer flush: forcing processing of any remaining transcripts...', {
-        flush_started_at: new Date(flushStartTime).toISOString(),
-        time_since_stop: flushStartTime - stopStartTime,
-        current_transcript_count: transcriptsRef.current.length
-      });
-      setStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, 'Flushing transcript buffer...');
-      flushBuffer();
-      const flushEndTime = Date.now();
-      console.log('✅ Final buffer flush completed', {
-        flush_duration: flushEndTime - flushStartTime,
-        total_time_since_stop: flushEndTime - stopStartTime,
-        final_transcript_count: transcriptsRef.current.length
-      });
+      if (!isRecordOnly) {
+        // Final buffer flush: process ALL remaining transcripts regardless of timing
+        const flushStartTime = Date.now();
+        console.log('🔄 Final buffer flush: forcing processing of any remaining transcripts...', {
+          flush_started_at: new Date(flushStartTime).toISOString(),
+          time_since_stop: flushStartTime - stopStartTime,
+          current_transcript_count: transcriptsRef.current.length
+        });
+        setStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, 'Flushing transcript buffer...');
+        flushBuffer();
+        const flushEndTime = Date.now();
+        console.log('✅ Final buffer flush completed', {
+          flush_duration: flushEndTime - flushStartTime,
+          total_time_since_stop: flushEndTime - stopStartTime,
+          final_transcript_count: transcriptsRef.current.length
+        });
 
-      // NOTE: Status remains PROCESSING_TRANSCRIPTS until we start saving
+        // NOTE: Status remains PROCESSING_TRANSCRIPTS until we start saving
 
-      // Wait a bit more to ensure all transcript state updates have been processed
-      console.log('Waiting for transcript state updates to complete...');
-      await new Promise(resolve => setTimeout(resolve, 500));
+        // Wait a bit more to ensure all transcript state updates have been processed
+        console.log('Waiting for transcript state updates to complete...');
+        await new Promise(resolve => setTimeout(resolve, 500));
+      }
 
       // Save to SQLite
       // NOTE: enabled to save COMPLETE transcripts after frontend receives all updates
       // This ensures user sees all transcripts streaming in before database save
       if (isCallApi && transcriptionComplete == true) {
 
-        setStatus(RecordingStatus.SAVING, 'Saving meeting to database...');
+        setStatus(RecordingStatus.SAVING, isRecordOnly ? 'Saving recording...' : 'Saving meeting to database...');
 
         // Get fresh transcript state (ALL transcripts including late ones)
-        const freshTranscripts = [...transcriptsRef.current];
+        const freshTranscripts = isRecordOnly ? [] : [...transcriptsRef.current];
 
         // Get folder_path and meeting_name from recording-stopped event
         const folderPath = sessionStorage.getItem('last_recording_folder_path');
@@ -275,7 +299,7 @@ export function useRecordingStop(
             });
           }
 
-          if (shouldDetectSummaryLanguage) {
+          if (shouldDetectSummaryLanguage && freshTranscripts.length > 0) {
             try {
               await detectAndCacheSummaryLanguage(
                 meetingId,
@@ -322,9 +346,28 @@ export function useRecordingStop(
           // Mark as completed
           setStatus(RecordingStatus.COMPLETED);
 
+          // Optionally start transcribing the saved recording in the background
+          if (isRecordOnly && folderPath && readAutoTranscribeAfterRecordOnly()) {
+            const isParakeet = transcriptModelConfig?.provider === 'parakeet';
+            invoke('start_retranscription_command', {
+              meetingId,
+              meetingFolderPath: folderPath,
+              language: isParakeet || !selectedLanguage || selectedLanguage === 'auto' ? null : selectedLanguage,
+              model: transcriptModelConfig?.model || null,
+              provider: transcriptModelConfig?.provider || null,
+            }).catch((error) => {
+              console.error('Failed to start automatic transcription:', error);
+              toast.error('Could not start transcription', {
+                description: 'Open the meeting and use "Transcribe now" instead.',
+              });
+            });
+          }
+
           // Show success toast with navigation option
           toast.success('Recording saved successfully!', {
-            description: `${freshTranscripts.length} transcript segments saved.`,
+            description: isRecordOnly
+              ? 'Open the meeting to transcribe it.'
+              : `${freshTranscripts.length} transcript segments saved.`,
             action: {
               label: 'View Meeting',
               onClick: () => {
@@ -337,13 +380,14 @@ export function useRecordingStop(
 
           // Auto-navigate after a short delay with source parameter
           setTimeout(() => {
-            router.push(`/meeting-details?id=${meetingId}&source=recording`);
+            // record_only uses a distinct source so no summary is auto-generated from an empty transcript
+            router.push(`/meeting-details?id=${meetingId}&source=${isRecordOnly ? 'record_only' : 'recording'}`);
             clearTranscripts()
             Analytics.trackPageView('meeting_details');
 
             // Reset to IDLE after navigation
             setStatus(RecordingStatus.IDLE);
-          }, 2000);
+          }, isRecordOnly ? 0 : 2000);
           // Track meeting completion analytics
           try {
             // Calculate meeting duration from transcript timestamps
@@ -435,6 +479,8 @@ export function useRecordingStop(
     meetings,
     setIsMeetingActive,
     router,
+    selectedLanguage,
+    transcriptModelConfig,
   ]);
 
   // Expose handleRecordingStop function to window for Rust callbacks

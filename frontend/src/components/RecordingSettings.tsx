@@ -8,6 +8,10 @@ import { cachedDeviceLabel } from '@/lib/audioDevices';
 import { toast } from 'sonner';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { useConfig } from '@/contexts/ConfigContext';
+import {
+  readAutoTranscribeAfterRecordOnly,
+  writeAutoTranscribeAfterRecordOnly,
+} from '@/lib/transcription-mode';
 
 export interface RecordingPreferences {
   device_selection_version: [number, number];
@@ -34,6 +38,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [showRecordingNotification, setShowRecordingNotification] = useState(true);
+  const [autoTranscribeRecordOnly, setAutoTranscribeRecordOnly] = useState(false);
   const { isRecording } = useRecordingState();
   const { setSelectedDevices } = useConfig();
 
@@ -59,6 +64,10 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
     };
 
     loadPreferences();
+  }, []);
+
+  useEffect(() => {
+    setAutoTranscribeRecordOnly(readAutoTranscribeAfterRecordOnly());
   }, []);
 
   // Load recording notification preference
@@ -244,6 +253,23 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
         <Switch
           checked={showRecordingNotification}
           onCheckedChange={handleNotificationToggle}
+        />
+      </div>
+
+      {/* Auto-transcribe record-only meetings */}
+      <div className="flex items-center justify-between p-4 border rounded-lg">
+        <div className="flex-1">
+          <div className="font-medium">Transcribe record-only meetings automatically</div>
+          <div className="text-sm text-gray-600">
+            After a record-only recording is saved, start transcribing it in the background
+          </div>
+        </div>
+        <Switch
+          checked={autoTranscribeRecordOnly}
+          onCheckedChange={(checked) => {
+            setAutoTranscribeRecordOnly(checked);
+            writeAutoTranscribeAfterRecordOnly(checked);
+          }}
         />
       </div>
 

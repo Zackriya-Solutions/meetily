@@ -10,6 +10,7 @@ const originalSidebar = { ...await import('../../src/components/Sidebar/SidebarP
 const originalConfig = { ...await import('../../src/contexts/ConfigContext') };
 const originalRecState = { ...await import('../../src/contexts/RecordingStateContext') };
 const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+const originalSessionStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
 afterAll(() => {
   mock.module('@tauri-apps/api/core', () => originalCore);
   mock.module('../../src/lib/analytics', () => originalAnalytics);
@@ -21,6 +22,8 @@ afterAll(() => {
   mock.module('../../src/contexts/RecordingStateContext', () => originalRecState);
   if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
   else delete (globalThis as { window?: unknown }).window;
+  if (originalSessionStorage) Object.defineProperty(globalThis, 'sessionStorage', originalSessionStorage);
+  else delete (globalThis as { sessionStorage?: unknown }).sessionStorage;
 });
 
 let modelReady = false;
@@ -67,7 +70,7 @@ async function startWith(mode: string) {
     configurable: true,
     value: { localStorage: storage, sessionStorage: storage, addEventListener() {}, removeEventListener() {} },
   });
-  (globalThis as any).sessionStorage = storage;
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: storage });
   let start: () => Promise<void> = async () => {};
   const Probe = () => {
     start = useRecordingStart(false, () => {}).handleRecordingStart;
