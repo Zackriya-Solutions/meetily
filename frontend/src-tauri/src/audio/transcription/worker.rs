@@ -254,6 +254,8 @@ impl<R: Runtime> FallbackEngineFactory for AppFallbackFactory<R> {
     async fn build(&self, selection: &EngineSelection) -> Result<TranscriptionEngine, String> {
         crate::ensure_onnx_runtime_available()
             .map_err(|error| format!("Speech recognition runtime unavailable: {error:#}"))?;
+        // Never load over a running retranscription's model: treated as "no fallback ready".
+        crate::audio::retranscription::check_live_engine_against_retranscription(selection)?;
         super::engine::init_engine_for(&self.0, selection).await
     }
 }
