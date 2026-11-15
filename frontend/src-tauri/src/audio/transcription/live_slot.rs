@@ -60,12 +60,21 @@ impl GapTracker {
     }
 }
 
+/// One entry of the session's live engine history (metadata.json
+/// `live_engine_changes`); `selection: None` means live transcription off.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LiveEngineChange {
+    pub audio_time: f64,
+    pub selection: Option<EngineSelection>,
+}
+
 /// Shared, cheaply clonable handle to the session's live engine.
 #[derive(Clone)]
 pub struct LiveEngineSlot {
     state: Arc<RwLock<LiveState>>,
     gaps: Arc<Mutex<GapTracker>>,
     local_model_loaded: Arc<AtomicBool>,
+    changes: Arc<Mutex<Vec<LiveEngineChange>>>,
 }
 
 impl LiveEngineSlot {
@@ -75,6 +84,7 @@ impl LiveEngineSlot {
             state: Arc::new(RwLock::new(LiveState::Off)),
             gaps: Arc::new(Mutex::new(GapTracker::default())),
             local_model_loaded: Arc::new(AtomicBool::new(false)),
+            changes: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -82,14 +92,22 @@ impl LiveEngineSlot {
     /// dequeues. Untranscribed ranges are not derived from `at_audio_time`
     /// but from the chunks the worker actually drops (see `record_dropped`),
     /// so a backlog queued before an Off switch is still covered. The
-    /// parameter is kept for logging and for callers that record switches.
+    /// parameter is recorded in the engine change history (`engine_changes`).
     pub async fn set(&self, next: LiveState, at_audio_time: f64) {
         let mut state = self.state.write().await;
-        if let LiveState::On { selection, .. } = &next {
-            if !selection.is_cloud() {
-                self.local_model_loaded.store(true, Ordering::SeqCst);
+        let selection = match &next {
+            LiveState::On { selection, .. } => {
+                if !selection.is_cloud() {
+                    self.local_model_loaded.store(true, Ordering::SeqCst);
+                }
+                Some(selection.clone())
             }
-        }
+            LiveState::Off => None,
+        };
+        self.changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(LiveEngineChange { audio_time: at_audio_time, selection });
         log::debug!(
             "live transcription slot set on={} at_audio_time={:.2}",
             next.is_on(),
@@ -123,6 +141,11 @@ impl LiveEngineSlot {
     /// Worker: a chunk was handed to an engine; closes any open range.
     pub(crate) fn record_transcribed(&self) {
         self.gaps.lock().unwrap_or_else(|e| e.into_inner()).transcribed();
+    }
+
+    /// Every `set` call so far, in order.
+    pub fn engine_changes(&self) -> Vec<LiveEngineChange> {
+        self.changes.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// True once any local (non-cloud) engine has been put in the slot.
@@ -274,6 +297,24 @@ mod tests {
         assert!(slot.ever_loaded_local_model());
         slot.set(LiveState::Off, 2.0).await;
         assert!(slot.ever_loaded_local_model());
+    }
+
+    #[tokio::test]
+    async fn set_records_engine_changes_in_order() {
+        let slot = LiveEngineSlot::new_off();
+        assert!(slot.engine_changes().is_empty());
+        slot.set(LiveState::Off, 0.0).await;
+        slot.set(on("parakeet"), 3.5).await;
+        slot.set(LiveState::Off, 9.0).await;
+        let changes = slot.engine_changes();
+        assert_eq!(
+            changes,
+            vec![
+                LiveEngineChange { audio_time: 0.0, selection: None },
+                LiveEngineChange { audio_time: 3.5, selection: Some(sel("parakeet")) },
+                LiveEngineChange { audio_time: 9.0, selection: None },
+            ]
+        );
     }
 
     #[tokio::test]

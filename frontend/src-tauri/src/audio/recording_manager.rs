@@ -13,6 +13,7 @@ use super::recording_state::{RecordingState, AudioChunk};
 use super::pipeline::AudioPipelineManager;
 use super::stream::AudioStreamManager;
 use super::recording_saver::RecordingSaver;
+use super::transcription::LiveEngineSlot;
 use super::device_monitor::{AudioDeviceMonitor, DeviceEvent};
 
 /// Stream manager type enumeration
@@ -191,6 +192,7 @@ pub struct RecordingManager {
     recording_saver: RecordingSaver,
     device_monitor: Option<AudioDeviceMonitor>,
     device_event_receiver: Option<mpsc::UnboundedReceiver<DeviceEvent>>,
+    live_slot: LiveEngineSlot,
 }
 
 // SAFETY: RecordingManager contains types that we've marked as Send
@@ -211,6 +213,7 @@ impl RecordingManager {
             recording_saver: RecordingSaver::new(),
             device_monitor: Some(device_monitor),
             device_event_receiver: Some(device_event_receiver),
+            live_slot: LiveEngineSlot::new_off(),
         }
     }
 
@@ -542,14 +545,19 @@ impl RecordingManager {
         self.recording_saver.set_meeting_name(name);
     }
 
-    /// Set the transcription mode written to metadata.json (call before `start_recording`)
-    pub fn set_transcription_mode(&mut self, mode: super::transcription_mode::TranscriptionMode) {
-        self.recording_saver.set_transcription_mode(mode);
+    /// This session's live transcription slot (starts Off).
+    pub fn live_slot(&self) -> &LiveEngineSlot {
+        &self.live_slot
     }
 
-    /// Transcription mode of this session
-    pub fn get_transcription_mode(&self) -> super::transcription_mode::TranscriptionMode {
-        self.recording_saver.get_transcription_mode()
+    /// Record the live transcription history and untranscribed ranges in metadata.json.
+    pub fn set_live_transcription_record(
+        &mut self,
+        changes: Vec<super::transcription::LiveEngineChange>,
+        untranscribed_ranges: Vec<(f64, f64)>,
+    ) {
+        self.recording_saver
+            .set_live_transcription_record(changes, untranscribed_ranges);
     }
 
     /// Add a structured transcript segment to be saved later

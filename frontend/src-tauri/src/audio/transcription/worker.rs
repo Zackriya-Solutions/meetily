@@ -4,7 +4,7 @@
 
 use super::engine::TranscriptionEngine;
 use super::engine_selection::TranscriptLanguage;
-use super::live_slot::{LiveEngineSlot, LiveState};
+use super::live_slot::LiveEngineSlot;
 use super::provider::TranscriptionError;
 use crate::audio::AudioChunk;
 use log::{debug, error, info, warn};
@@ -219,41 +219,6 @@ pub fn start_transcription_task<R: Runtime>(
     slot: LiveEngineSlot,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(run_transcription_pipeline(app, transcription_receiver, slot))
-}
-
-/// Interim start path until the start commands pass a per-session selection:
-/// builds a slot that is On with the engine from the global transcript config
-/// (same `get_or_init_transcription_engine` call the worker used to make),
-/// inside the spawned task so start latency and chunk buffering are unchanged.
-/// On init failure the same `transcription-error` is emitted and the slot
-/// stays Off (chunks are drained and dropped instead of closing the channel).
-pub fn start_legacy_transcription_task<R: Runtime>(
-    app: AppHandle<R>,
-    transcription_receiver: tokio::sync::mpsc::UnboundedReceiver<AudioChunk>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let slot = LiveEngineSlot::new_off();
-        match super::engine::get_or_init_transcription_engine(&app).await {
-            Ok(engine) => {
-                let selection = super::engine::selection_for_legacy_engine(
-                    &engine,
-                    crate::get_language_preference_internal().as_deref(),
-                )
-                .await;
-                slot.set(LiveState::On { selection, engine }, 0.0).await;
-            }
-            Err(e) => {
-                error!("Failed to initialize transcription engine");
-                let _ = app.emit("transcription-error", serde_json::json!({
-                    "error": e,
-                    "userMessage": "Recording failed: Unable to initialize speech recognition. Please check your model settings.",
-                    "actionable": true,
-                    "phase": "active"
-                }));
-            }
-        }
-        run_transcription_pipeline(app, transcription_receiver, slot).await;
-    })
 }
 
 pub(crate) async fn run_transcription_pipeline<S: EventSink>(

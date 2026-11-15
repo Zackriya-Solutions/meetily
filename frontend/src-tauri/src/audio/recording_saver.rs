@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use super::recording_state::AudioChunk;
 use super::audio_processing::create_meeting_folder;
 use super::incremental_saver::IncrementalAudioSaver;
+use super::transcription::LiveEngineChange;
 
 /// Structured transcript segment for JSON export
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,9 +39,13 @@ pub struct MeetingMetadata {
     pub transcript_file: String,
     pub sample_rate: u32,
     pub status: String,  // "recording", "completed", "error"
-    /// Defaults to `Live` so metadata.json files written before this field existed still load.
+    /// Live transcription history: initial state at 0.0, then each toggle or engine
+    /// switch (`selection: null` = off). Absent in older files.
     #[serde(default)]
-    pub transcription_mode: super::transcription_mode::TranscriptionMode,
+    pub live_engine_changes: Vec<LiveEngineChange>,
+    /// Recording-relative `[start, end]` ranges no live engine transcribed. Absent in older files.
+    #[serde(default)]
+    pub untranscribed_ranges: Vec<(f64, f64)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,7 +60,8 @@ pub struct RecordingSaver {
     meeting_folder: Option<PathBuf>,
     meeting_name: Option<String>,
     metadata: Option<MeetingMetadata>,
-    transcription_mode: super::transcription_mode::TranscriptionMode,
+    live_engine_changes: Vec<LiveEngineChange>,
+    untranscribed_ranges: Vec<(f64, f64)>,
     transcript_segments: Arc<Mutex<Vec<TranscriptSegment>>>,
     is_saving: Arc<Mutex<bool>>,
 }
@@ -67,7 +73,8 @@ impl RecordingSaver {
             meeting_folder: None,
             meeting_name: None,
             metadata: None,
-            transcription_mode: Default::default(),
+            live_engine_changes: Vec::new(),
+            untranscribed_ranges: Vec::new(),
             transcript_segments: Arc::new(Mutex::new(Vec::new())),
             is_saving: Arc::new(Mutex::new(false)),
         }
@@ -78,14 +85,20 @@ impl RecordingSaver {
         self.meeting_name = name;
     }
 
-    /// Set the transcription mode recorded in metadata.json (call before recording starts)
-    pub fn set_transcription_mode(&mut self, mode: super::transcription_mode::TranscriptionMode) {
-        self.transcription_mode = mode;
-    }
-
-    /// Transcription mode of this session
-    pub fn get_transcription_mode(&self) -> super::transcription_mode::TranscriptionMode {
-        self.transcription_mode
+    /// Set the live transcription history and untranscribed ranges written to
+    /// metadata.json (by the initial write if called before recording starts,
+    /// otherwise by the final write in `stop_and_save`).
+    pub fn set_live_transcription_record(
+        &mut self,
+        changes: Vec<LiveEngineChange>,
+        untranscribed_ranges: Vec<(f64, f64)>,
+    ) {
+        if let Some(ref mut metadata) = self.metadata {
+            metadata.live_engine_changes = changes.clone();
+            metadata.untranscribed_ranges = untranscribed_ranges.clone();
+        }
+        self.live_engine_changes = changes;
+        self.untranscribed_ranges = untranscribed_ranges;
     }
 
     /// Set device information in metadata
@@ -268,7 +281,8 @@ impl RecordingSaver {
             transcript_file: "transcripts.json".to_string(),
             sample_rate: 48000,
             status: "recording".to_string(),
-            transcription_mode: self.transcription_mode,
+            live_engine_changes: self.live_engine_changes.clone(),
+            untranscribed_ranges: self.untranscribed_ranges.clone(),
         };
 
         // Write initial metadata.json
@@ -494,26 +508,51 @@ impl Default for RecordingSaver {
 }
 
 #[cfg(test)]
-mod metadata_mode_tests {
+mod metadata_live_tests {
     use super::*;
-    use crate::audio::transcription_mode::TranscriptionMode;
+    use crate::audio::transcription::engine_selection::{EngineSelection, TranscriptLanguage};
+    use crate::audio::transcription::live_slot::LiveEngineChange;
 
     const BASE: &str = r#""version":"1.0","meeting_id":null,"meeting_name":"m","created_at":"2026-01-01T00:00:00Z","completed_at":null,"duration_seconds":null,"devices":{"microphone":null,"system_audio":null},"audio_file":"audio.mp4","transcript_file":"transcripts.json","sample_rate":48000,"status":"completed""#;
 
     #[test]
-    fn metadata_without_mode_defaults_to_live() {
+    fn metadata_parses_phase1_file() {
+        let m: MeetingMetadata =
+            serde_json::from_str(&format!("{{{},\"transcription_mode\":\"record_only\"}}", BASE)).unwrap();
+        assert!(m.live_engine_changes.is_empty());
+        assert!(m.untranscribed_ranges.is_empty());
         let m: MeetingMetadata = serde_json::from_str(&format!("{{{}}}", BASE)).unwrap();
-        assert_eq!(m.transcription_mode, TranscriptionMode::Live);
+        assert!(m.live_engine_changes.is_empty());
+        assert!(m.untranscribed_ranges.is_empty());
     }
 
     #[test]
-    fn metadata_record_only_round_trips() {
-        let m: MeetingMetadata =
-            serde_json::from_str(&format!("{{{},\"transcription_mode\":\"record_only\"}}", BASE)).unwrap();
-        assert_eq!(m.transcription_mode, TranscriptionMode::RecordOnly);
-        let json = serde_json::to_string(&m).unwrap();
-        assert!(json.contains("\"transcription_mode\":\"record_only\""));
-        let back: MeetingMetadata = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.transcription_mode, TranscriptionMode::RecordOnly);
+    fn metadata_round_trips_ranges_and_changes() {
+        let mut m: MeetingMetadata = serde_json::from_str(&format!("{{{}}}", BASE)).unwrap();
+        let whisper = EngineSelection {
+            provider: "localWhisper".to_string(),
+            model: "large-v3".to_string(),
+            language: TranscriptLanguage::ArEn,
+        };
+        m.live_engine_changes = vec![
+            LiveEngineChange { audio_time: 0.0, selection: None },
+            LiveEngineChange { audio_time: 12.5, selection: Some(whisper) },
+        ];
+        m.untranscribed_ranges = vec![(0.0, 12.0), (30.0, 41.5)];
+
+        let value = serde_json::to_value(&m).unwrap();
+        assert_eq!(
+            value["live_engine_changes"],
+            serde_json::json!([
+                {"audio_time": 0.0, "selection": null},
+                {"audio_time": 12.5, "selection": {"provider": "localWhisper", "model": "large-v3", "language": "ar-en"}}
+            ])
+        );
+        assert_eq!(value["untranscribed_ranges"], serde_json::json!([[0.0, 12.0], [30.0, 41.5]]));
+        assert!(value.get("transcription_mode").is_none());
+
+        let back: MeetingMetadata = serde_json::from_value(value).unwrap();
+        assert_eq!(back.live_engine_changes, m.live_engine_changes);
+        assert_eq!(back.untranscribed_ranges, m.untranscribed_ranges);
     }
 }

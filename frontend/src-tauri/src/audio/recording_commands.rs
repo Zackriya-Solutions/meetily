@@ -12,7 +12,6 @@ use std::sync::{
 };
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::task::JoinHandle;
-use super::transcription_mode::TranscriptionMode;
 
 use super::{
     recording_manager::RecordingStartError,
@@ -35,7 +34,11 @@ use super::devices::discovery::linux_device_query;
 // Import transcription modules
 use super::transcription::{
     self,
+    engine_selection::EngineSelection,
+    live_control::{check_live_switch, plan_stop},
     reset_speech_detected_flag,
+    LiveState,
+    TranscriptionEngine,
 };
 
 // Re-export TranscriptUpdate for backward compatibility
@@ -422,7 +425,156 @@ async fn prepare_audio_for_recording(
 // RECORDING COMMANDS
 // ============================================================================
 
+/// Recording always saves audio (live transcription is optional and can be
+/// toggled mid-meeting, so the recording is the meeting's primary output).
+const ALWAYS_SAVE_AUDIO: bool = true;
+
+/// Validate and initialise the live engine requested at start (`None` = live
+/// off: no model is validated or loaded). Runs under the engine lifecycle lock,
+/// before any recording resource exists, so a failure fails start cleanly and
+/// the slot can start On without dropping early chunks.
+async fn init_live_engine_for_start<R: Runtime>(
+    app: &AppHandle<R>,
+    live_engine: Option<EngineSelection>,
+) -> Result<Option<(EngineSelection, TranscriptionEngine)>, String> {
+    let Some(selection) = live_engine else {
+        info!("Live transcription off at start; no transcription model loaded");
+        return Ok(None);
+    };
+
+    let emit_startup_error = |message: &str| {
+        // actionable: false shows a toast instead of a modal
+        let _ = app.emit("transcription-error", serde_json::json!({
+            "error": message,
+            "userMessage": format!("Recording cannot start: {}", message),
+            "actionable": false,
+            "phase": "startup"
+        }));
+    };
+
+    if let Err(error) = check_live_switch(None, Some(&selection)) {
+        error!("Live engine selection rejected: {}", error);
+        emit_startup_error(&error);
+        return Err(error);
+    }
+
+    if let Err(error) = crate::ensure_onnx_runtime_available() {
+        return Err(map_recording_start_error(
+            app,
+            RecordingStartError::TranscriptionRuntime(error),
+        ));
+    }
+
+    info!(
+        "🔍 Loading live engine before starting recording: provider={}, model={}",
+        selection.provider, selection.model
+    );
+    match transcription::init_engine_for(app, &selection).await {
+        Ok(engine) => {
+            info!("✅ Live engine ready");
+            Ok(Some((selection, engine)))
+        }
+        Err(error) => {
+            error!("Live engine initialization failed: {}", error);
+            emit_startup_error(&error);
+            Err(error)
+        }
+    }
+}
+
+/// Put the session's initial live state in its slot at audio time 0.0 and
+/// record it for the initial metadata.json (call before `start_recording`).
+async fn prime_live_slot(
+    manager: &mut RecordingManager,
+    initial: Option<(EngineSelection, TranscriptionEngine)>,
+) {
+    let slot = manager.live_slot().clone();
+    let state = match initial {
+        Some((selection, engine)) => LiveState::On { selection, engine },
+        None => LiveState::Off,
+    };
+    slot.set(state, 0.0).await;
+    manager.set_live_transcription_record(slot.engine_changes(), Vec::new());
+}
+
+/// Shared tail of both start commands: publish the manager, start the device
+/// event processor, flip the recording live, start the transcription worker on
+/// the session's live slot (it always runs; chunks dequeued while live is off
+/// are dropped and recorded as untranscribed ranges) and register the
+/// transcript listener (always, since live can be switched on mid-meeting).
+fn activate_recording_session<R: Runtime>(
+    app: &AppHandle<R>,
+    mut manager: RecordingManager,
+    transcription_receiver: tokio::sync::mpsc::UnboundedReceiver<super::AudioChunk>,
+    use_default_devices: (bool, bool),
+    engine_lifecycle_guard: tokio::sync::OwnedMutexGuard<()>,
+) {
+    // Take the device event receiver BEFORE storing manager globally.
+    // A background task will process device events (hot-swap) without frontend polling.
+    let device_event_receiver = manager.take_device_event_receiver();
+    let session = manager.get_state().clone();
+    let live_slot = manager.live_slot().clone();
+
+    // Store the manager globally to keep it alive
+    {
+        let mut global_manager = RECORDING_MANAGER.lock().unwrap();
+        *global_manager = Some(manager);
+    }
+
+    // Spawn background device event processor (mic-disconnect fallback).
+    if let Some(receiver) = device_event_receiver {
+        spawn_device_event_processor(app.clone(), receiver, session, use_default_devices);
+    }
+
+    // Flip recording live + reset per-session flags (speech-detected latch,
+    // mic-recovery budget).
+    finalize_recording_start();
+    drop(engine_lifecycle_guard);
+
+    // Start the transcription worker and store its handle
+    let task_handle =
+        transcription::start_transcription_task(app.clone(), transcription_receiver, live_slot);
+    {
+        let mut global_task = TRANSCRIPTION_TASK.lock().unwrap();
+        *global_task = Some(task_handle);
+    }
+
+    // CRITICAL: Listen for transcript-update events and save to recording manager
+    // This enables transcript history persistence for page reload sync
+    // Store listener ID for cleanup during stop_recording to ensure microphone is released
+    {
+        use tauri::Listener;
+        let listener_id = app.listen("transcript-update", move |event: tauri::Event| {
+            // Parse the transcript update from the event payload
+            if let Ok(update) = serde_json::from_str::<TranscriptUpdate>(event.payload()) {
+                // Create structured transcript segment
+                let segment = crate::audio::recording_saver::TranscriptSegment {
+                    id: format!("seg_{}", update.sequence_id),
+                    text: update.text.clone(),
+                    audio_start_time: update.audio_start_time,
+                    audio_end_time: update.audio_end_time,
+                    duration: update.duration,
+                    display_time: update.timestamp.clone(), // Use wall-clock timestamp for display
+                    confidence: update.confidence,
+                    sequence_id: update.sequence_id,
+                };
+
+                // Save to recording manager
+                if let Ok(manager_guard) = RECORDING_MANAGER.lock() {
+                    if let Some(manager) = manager_guard.as_ref() {
+                        manager.add_transcript_segment(segment);
+                    }
+                }
+            }
+        });
+        let mut global_listener = TRANSCRIPT_LISTENER_ID.lock().unwrap();
+        *global_listener = Some(listener_id);
+        info!("✅ Transcript-update event listener registered for history persistence");
+    }
+}
+
 /// Start recording with default devices
+/// (live transcription off)
 pub async fn start_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     start_recording_with_meeting_name(app, None, None).await
 }
@@ -431,9 +583,8 @@ pub async fn start_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), String
 pub async fn start_recording_with_meeting_name<R: Runtime>(
     app: AppHandle<R>,
     meeting_name: Option<String>,
-    transcription_mode: Option<String>,
+    live_engine: Option<EngineSelection>,
 ) -> Result<(), String> {
-    let mode = TranscriptionMode::parse(transcription_mode.as_deref())?;
     info!(
         "Starting recording with default devices; meeting_name_configured={}",
         meeting_name.is_some()
@@ -452,40 +603,17 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
         return Err("Recording already in progress".to_string());
     }
 
-    if mode.runs_live_transcription() {
-        if let Err(error) = crate::ensure_onnx_runtime_available() {
-            return Err(map_recording_start_error(
-                &app,
-                RecordingStartError::TranscriptionRuntime(error),
-            ));
-        }
-
-        // Validate that transcription models are available before starting recording
-        info!("🔍 Validating transcription model availability before starting recording...");
-        if let Err(validation_error) = transcription::validate_transcription_model_ready(&app).await {
-            error!("Model validation failed: {}", validation_error);
-
-            // Emit error event for frontend - actionable: false to show toast instead of modal
-            // (download progress is already shown in top-right toast)
-            let _ = app.emit("transcription-error", serde_json::json!({
-                "error": validation_error,
-                "userMessage": format!("Recording cannot start: {}", validation_error),
-                "actionable": false,
-                "phase": "startup"
-            }));
-
-            return Err(validation_error);
-        }
-        info!("✅ Transcription model validation passed");
-    }
+    // Validate and load the live engine (only when live transcription starts on)
+    let initial_live = init_live_engine_for_start(&app, live_engine).await?;
 
     // Notify frontend that startup has begun (surfaces STARTING state)
     app.emit("recording-starting", serde_json::json!({
         "message": "Recording initialization started"
     })).map_err(|e| e.to_string())?;
 
-    // Load recording preferences to get auto_save AND device preferences
-    let (auto_save, preferred_mic_name, preferred_system_name) =
+    // Load recording preferences to get device preferences. The recording is always
+    // saved, whatever the auto_save preference says.
+    let (preferred_mic_name, preferred_system_name) =
         match super::recording_preferences::load_recording_preferences(&app).await {
             Ok(prefs) => {
                 info!("📋 Loaded recording preferences: auto_save={}, preferred_mic={:?}, preferred_system={:?}",
@@ -495,7 +623,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
                     prefs.preferred_system_device.clone(),
                     cfg!(target_os = "linux"),
                 )?;
-                (mode.effective_auto_save(prefs.auto_save), mic, system)
+                (mic, system)
             }
             Err(e) => {
                 return Err(format!("Failed to load recording preferences: {}", e));
@@ -532,7 +660,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
         )
     });
     manager.set_meeting_name(Some(effective_meeting_name));
-    manager.set_transcription_mode(mode);
+    prime_live_slot(&mut manager, initial_live).await;
 
     #[cfg(target_os = "linux")]
     {
@@ -550,7 +678,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
 
     // Start recording with resolved devices (replaces start_recording_with_defaults_and_auto_save call)
     let transcription_receiver = manager
-        .start_recording(microphone_device, system_device, auto_save)
+        .start_recording(microphone_device, system_device, ALWAYS_SAVE_AUDIO)
         .await
         .map_err(|error| map_recording_start_error(&app, error))?;
 
@@ -571,72 +699,13 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
             let _ = app.emit("mic-device-switched", serde_json::json!({"device_name": active.name, "device_label": super::devices::device_label(&active.name)}));
         }
     }
-    // Take the device event receiver BEFORE storing manager globally.
-    // A background task will process device events (hot-swap) without frontend polling.
-    let device_event_receiver = manager.take_device_event_receiver();
-    let session = manager.get_state().clone();
-
-    // Store the manager globally to keep it alive
-    {
-        let mut global_manager = RECORDING_MANAGER.lock().unwrap();
-        *global_manager = Some(manager);
-    }
-
-    // Spawn background device event processor (mic-disconnect fallback).
-    if let Some(receiver) = device_event_receiver {
-        spawn_device_event_processor(app.clone(), receiver, session, (preferred_mic_name.is_none(), preferred_system_name.is_none()));
-    }
-
-    // Flip recording live + reset per-session flags (speech-detected latch,
-    // mic-recovery budget). Shared with the other start path — see helper.
-    finalize_recording_start();
-    drop(engine_lifecycle_guard);
-
-    // Start optimized parallel transcription task and store handle
-    // Record-only drains the VAD channel instead and registers no transcript listener.
-    let task_handle = if mode.runs_live_transcription() {
-        transcription::start_legacy_transcription_task(app.clone(), transcription_receiver)
-    } else {
-        info!("Record-only mode: draining VAD channel, live transcription disabled");
-        super::transcription_mode::drain_channel(transcription_receiver)
-    };
-    {
-        let mut global_task = TRANSCRIPTION_TASK.lock().unwrap();
-        *global_task = Some(task_handle);
-    }
-
-    // CRITICAL: Listen for transcript-update events and save to recording manager
-    // This enables transcript history persistence for page reload sync
-    // Store listener ID for cleanup during stop_recording to ensure microphone is released
-    if mode.runs_live_transcription() {
-        use tauri::Listener;
-        let listener_id = app.listen("transcript-update", move |event: tauri::Event| {
-            // Parse the transcript update from the event payload
-            if let Ok(update) = serde_json::from_str::<TranscriptUpdate>(event.payload()) {
-                // Create structured transcript segment
-                let segment = crate::audio::recording_saver::TranscriptSegment {
-                    id: format!("seg_{}", update.sequence_id),
-                    text: update.text.clone(),
-                    audio_start_time: update.audio_start_time,
-                    audio_end_time: update.audio_end_time,
-                    duration: update.duration,
-                    display_time: update.timestamp.clone(), // Use wall-clock timestamp for display
-                    confidence: update.confidence,
-                    sequence_id: update.sequence_id,
-                };
-
-                // Save to recording manager
-                if let Ok(manager_guard) = RECORDING_MANAGER.lock() {
-                    if let Some(manager) = manager_guard.as_ref() {
-                        manager.add_transcript_segment(segment);
-                    }
-                }
-            }
-        });
-        let mut global_listener = TRANSCRIPT_LISTENER_ID.lock().unwrap();
-        *global_listener = Some(listener_id);
-        info!("✅ Transcript-update event listener registered for history persistence");
-    }
+    activate_recording_session(
+        &app,
+        manager,
+        transcription_receiver,
+        (preferred_mic_name.is_none(), preferred_system_name.is_none()),
+        engine_lifecycle_guard,
+    );
 
     // Emit success event
     app.emit("recording-started", serde_json::json!({
@@ -668,9 +737,8 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     mic_device_name: Option<String>,
     system_device_name: Option<String>,
     meeting_name: Option<String>,
-    transcription_mode: Option<String>,
+    live_engine: Option<EngineSelection>,
 ) -> Result<(), String> {
-    let mode = TranscriptionMode::parse(transcription_mode.as_deref())?;
     info!(
         "Starting recording with specific devices; microphone_configured={}, system_audio_configured={}, meeting_name_configured={}",
         mic_device_name.is_some(),
@@ -691,32 +759,8 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         return Err("Recording already in progress".to_string());
     }
 
-    if mode.runs_live_transcription() {
-        if let Err(error) = crate::ensure_onnx_runtime_available() {
-            return Err(map_recording_start_error(
-                &app,
-                RecordingStartError::TranscriptionRuntime(error),
-            ));
-        }
-
-        // Validate that transcription models are available before starting recording
-        info!("🔍 Validating transcription model availability before starting recording...");
-        if let Err(validation_error) = transcription::validate_transcription_model_ready(&app).await {
-            error!("Model validation failed: {}", validation_error);
-
-            // Emit error event for frontend - actionable: false to show toast instead of modal
-            // (download progress is already shown in top-right toast)
-            let _ = app.emit("transcription-error", serde_json::json!({
-                "error": validation_error,
-                "userMessage": format!("Recording cannot start: {}", validation_error),
-                "actionable": false,
-                "phase": "startup"
-            }));
-
-            return Err(validation_error);
-        }
-        info!("✅ Transcription model validation passed");
-    }
+    // Validate and load the live engine (only when live transcription starts on)
+    let initial_live = init_live_engine_for_start(&app, live_engine).await?;
 
     // Notify frontend that startup has begun (surfaces STARTING state)
     app.emit("recording-starting", serde_json::json!({
@@ -726,7 +770,6 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     let prefs = super::recording_preferences::load_recording_preferences(&app).await
         .map_err(|e| format!("Failed to load recording preferences: {}", e))?;
     let (mic_device_name, system_device_name) = super::recording_preferences::resolve_start_devices(&prefs, mic_device_name, system_device_name).await?;
-    let auto_save = mode.effective_auto_save(prefs.auto_save);
 
     #[cfg(target_os = "linux")]
     let (mic_device, system_device) = resolve_linux_devices_for_start(&app, mic_device_name.as_deref(), system_device_name.as_deref()).await?;
@@ -757,7 +800,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         )
     });
     manager.set_meeting_name(Some(effective_meeting_name));
-    manager.set_transcription_mode(mode);
+    prime_live_slot(&mut manager, initial_live).await;
 
     #[cfg(target_os = "linux")]
     {
@@ -773,9 +816,9 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         let _ = app_for_error.emit("linux-audio-notice", serde_json::json!({"error": true, "message": error.user_message()}));
     });
 
-    // Start recording with specified devices and auto_save setting
+    // Start recording with specified devices (audio is always saved)
     let transcription_receiver = manager
-        .start_recording(mic_device, system_device, auto_save)
+        .start_recording(mic_device, system_device, ALWAYS_SAVE_AUDIO)
         .await
         .map_err(|error| map_recording_start_error(&app, error))?;
 
@@ -796,72 +839,13 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
             let _ = app.emit("mic-device-switched", serde_json::json!({"device_name": active.name, "device_label": super::devices::device_label(&active.name)}));
         }
     }
-    // Take the device event receiver BEFORE storing manager globally.
-    // A background task will process device events (hot-swap) without frontend polling.
-    let device_event_receiver = manager.take_device_event_receiver();
-    let session = manager.get_state().clone();
-
-    // Store the manager globally to keep it alive
-    {
-        let mut global_manager = RECORDING_MANAGER.lock().unwrap();
-        *global_manager = Some(manager);
-    }
-
-    // Spawn background device event processor (mic-disconnect fallback).
-    if let Some(receiver) = device_event_receiver {
-        spawn_device_event_processor(app.clone(), receiver, session, (mic_device_name.is_none(), system_device_name.is_none()));
-    }
-
-    // Flip recording live + reset per-session flags (speech-detected latch,
-    // mic-recovery budget). Shared with the other start path — see helper.
-    finalize_recording_start();
-    drop(engine_lifecycle_guard);
-
-    // Start optimized parallel transcription task and store handle
-    // Record-only drains the VAD channel instead and registers no transcript listener.
-    let task_handle = if mode.runs_live_transcription() {
-        transcription::start_legacy_transcription_task(app.clone(), transcription_receiver)
-    } else {
-        info!("Record-only mode: draining VAD channel, live transcription disabled");
-        super::transcription_mode::drain_channel(transcription_receiver)
-    };
-    {
-        let mut global_task = TRANSCRIPTION_TASK.lock().unwrap();
-        *global_task = Some(task_handle);
-    }
-
-    // CRITICAL: Listen for transcript-update events and save to recording manager
-    // This enables transcript history persistence for page reload sync
-    // Store listener ID for cleanup during stop_recording to ensure microphone is released
-    if mode.runs_live_transcription() {
-        use tauri::Listener;
-        let listener_id = app.listen("transcript-update", move |event: tauri::Event| {
-            // Parse the transcript update from the event payload
-            if let Ok(update) = serde_json::from_str::<TranscriptUpdate>(event.payload()) {
-                // Create structured transcript segment
-                let segment = crate::audio::recording_saver::TranscriptSegment {
-                    id: format!("seg_{}", update.sequence_id),
-                    text: update.text.clone(),
-                    audio_start_time: update.audio_start_time,
-                    audio_end_time: update.audio_end_time,
-                    duration: update.duration,
-                    display_time: update.timestamp.clone(), // Use wall-clock timestamp for display
-                    confidence: update.confidence,
-                    sequence_id: update.sequence_id,
-                };
-
-                // Save to recording manager
-                if let Ok(manager_guard) = RECORDING_MANAGER.lock() {
-                    if let Some(manager) = manager_guard.as_ref() {
-                        manager.add_transcript_segment(segment);
-                    }
-                }
-            }
-        });
-        let mut global_listener = TRANSCRIPT_LISTENER_ID.lock().unwrap();
-        *global_listener = Some(listener_id);
-        info!("✅ Transcript-update event listener registered for history persistence");
-    }
+    activate_recording_session(
+        &app,
+        manager,
+        transcription_receiver,
+        (mic_device_name.is_none(), system_device_name.is_none()),
+        engine_lifecycle_guard,
+    );
 
     // Emit success event
     app.emit("recording-started", serde_json::json!({
@@ -920,13 +904,7 @@ async fn stop_recording_for_session<R: Runtime>(
         }
     };
 
-    // Record-only sessions never loaded a transcription model: skip transcript progress and
-    // the model unload so a retranscription job using the shared engine is not disturbed.
-    let session_mode = manager_for_cleanup
-        .as_ref()
-        .map(|m| m.get_transcription_mode())
-        .unwrap_or_default();
-    let tears_down_model = session_mode.tears_down_model_on_stop();
+    let live_slot = manager_for_cleanup.as_ref().map(|m| m.live_slot().clone());
 
     // Emit shutdown progress to frontend
     let _ = app.emit(
@@ -976,8 +954,30 @@ async fn stop_recording_for_session<R: Runtime>(
         }
     }
 
+    // Fence (after audio capture stopped, so a slow model load in a racing toggle
+    // never delays it): wait for an in-flight `set_live_transcription`, which holds
+    // the engine lifecycle lock until its slot swap. Later toggles find no manager
+    // and fail, so the slot no longer changes from here on.
+    drop(super::common::acquire_engine_lifecycle_lock().await);
+
+    // Transcript progress only if live is on at stop; model unload only for the
+    // local engines this session loaded (a session that never loaded a model leaves
+    // the shared engines alone, e.g. for a retranscription job).
+    let stop_plan = match &live_slot {
+        Some(slot) => plan_stop(
+            slot.current().await.is_some(),
+            slot.ever_loaded_local_model(),
+            &slot.engine_changes(),
+        ),
+        None => plan_stop(false, false, &[]),
+    };
+    info!(
+        "Stop plan: show_transcript_progress={}, unload_providers={:?}",
+        stop_plan.show_transcript_progress, stop_plan.unload_providers
+    );
+
     // Step 2: Signal transcription workers to finish processing ALL queued chunks
-    if tears_down_model {
+    if stop_plan.show_transcript_progress {
         let _ = app.emit(
             "recording-shutdown-progress",
             serde_json::json!({
@@ -997,9 +997,10 @@ async fn stop_recording_for_session<R: Runtime>(
     if let Some(task_handle) = transcription_task {
         info!("⏳ Waiting for ALL transcription chunks to be processed (no timeout - preserving every chunk)");
 
-        // Enhanced progress monitoring during shutdown (record-only drains a channel: no progress)
+        // Enhanced progress monitoring during shutdown (only while live is on: an off
+        // worker just drops chunks)
         let progress_app = app.clone();
-        let progress_task = tears_down_model.then(|| tokio::spawn(async move {
+        let progress_task = stop_plan.show_transcript_progress.then(|| tokio::spawn(async move {
             let last_update = std::time::Instant::now();
 
             loop {
@@ -1046,9 +1047,17 @@ async fn stop_recording_for_session<R: Runtime>(
         info!("ℹ️ No transcription task found to wait for");
     }
 
-    // Step 3: Now safely unload Whisper model after ALL chunks are processed
-    // (skipped for record-only, which never loaded a model)
-    if tears_down_model {
+    // The worker has drained: ranges are final. Ranges come from the chunks the
+    // worker actually dropped, so they need no clamp to the recording end.
+    let mut manager_for_cleanup = manager_for_cleanup;
+    if let (Some(slot), Some(manager)) = (&live_slot, manager_for_cleanup.as_mut()) {
+        let ranges = slot.untranscribed_ranges(f64::INFINITY);
+        info!("Live transcription summary: {} untranscribed range(s)", ranges.len());
+        manager.set_live_transcription_record(slot.engine_changes(), ranges);
+    }
+
+    // Step 3: Now safely unload the local models after ALL chunks are processed
+    if !stop_plan.unload_providers.is_empty() {
         let _ = app.emit(
             "recording-shutdown-progress",
             serde_json::json!({
@@ -1060,84 +1069,63 @@ async fn stop_recording_for_session<R: Runtime>(
 
         info!("🧠 All transcript chunks processed. Now safely unloading transcription model...");
 
-        // Determine which provider was used and unload the appropriate model (with timeout)
-        let config = match tokio::time::timeout(
-            tokio::time::Duration::from_secs(30), // 30 seconds max for DB operation
-            crate::api::api::api_get_transcript_config(
-                app.clone(),
-                app.clone().state(),
-                None,
-            )
-        )
-        .await
-        {
-            Ok(Ok(Some(config))) => Some(config.provider),
-            Ok(Ok(None)) => None,
-            Ok(Err(e)) => {
-                warn!("⚠️ Failed to get transcript config: {:?}", e);
-                None
-            }
-            Err(_) => {
-                warn!("⏱️ Transcript config timeout (30s), continuing shutdown");
-                None
-            }
-        };
+        for provider in &stop_plan.unload_providers {
+            match provider.as_str() {
+                transcription::engine_selection::PROVIDER_PARAKEET => {
+                    info!("🦜 Unloading Parakeet model...");
+                    let engine_clone = {
+                        let engine_guard = crate::parakeet_engine::commands::PARAKEET_ENGINE
+                            .lock()
+                            .unwrap();
+                        engine_guard.as_ref().cloned()
+                    };
 
-        match config.as_deref() {
-            Some("parakeet") => {
-                info!("🦜 Unloading Parakeet model...");
-                let engine_clone = {
-                    let engine_guard = crate::parakeet_engine::commands::PARAKEET_ENGINE
-                        .lock()
-                        .unwrap();
-                    engine_guard.as_ref().cloned()
-                };
+                    if let Some(engine) = engine_clone {
+                        let current_model = engine
+                            .get_current_model()
+                            .await
+                            .unwrap_or_else(|| "unknown".to_string());
+                        info!("Current Parakeet model before unload: '{}'", current_model);
 
-                if let Some(engine) = engine_clone {
-                    let current_model = engine
-                        .get_current_model()
-                        .await
-                        .unwrap_or_else(|| "unknown".to_string());
-                    info!("Current Parakeet model before unload: '{}'", current_model);
-
-                    if engine.unload_model().await {
-                        info!("✅ Parakeet model '{}' unloaded successfully", current_model);
+                        if engine.unload_model().await {
+                            info!("✅ Parakeet model '{}' unloaded successfully", current_model);
+                        } else {
+                            warn!("⚠️ Failed to unload Parakeet model '{}'", current_model);
+                        }
                     } else {
-                        warn!("⚠️ Failed to unload Parakeet model '{}'", current_model);
+                        warn!("⚠️ No Parakeet engine found to unload model");
                     }
-                } else {
-                    warn!("⚠️ No Parakeet engine found to unload model");
                 }
-            }
-            _ => {
-                // Default to Whisper
-                info!("🎤 Unloading Whisper model...");
-                let engine_clone = {
-                    let engine_guard = crate::whisper_engine::commands::WHISPER_ENGINE
-                        .lock()
-                        .unwrap();
-                    engine_guard.as_ref().cloned()
-                };
+                transcription::engine_selection::PROVIDER_LOCAL_WHISPER => {
+                    info!("🎤 Unloading Whisper model...");
+                    let engine_clone = {
+                        let engine_guard = crate::whisper_engine::commands::WHISPER_ENGINE
+                            .lock()
+                            .unwrap();
+                        engine_guard.as_ref().cloned()
+                    };
 
-                if let Some(engine) = engine_clone {
-                    let current_model = engine
-                        .get_current_model()
-                        .await
-                        .unwrap_or_else(|| "unknown".to_string());
-                    info!("Current Whisper model before unload: '{}'", current_model);
+                    if let Some(engine) = engine_clone {
+                        let current_model = engine
+                            .get_current_model()
+                            .await
+                            .unwrap_or_else(|| "unknown".to_string());
+                        info!("Current Whisper model before unload: '{}'", current_model);
 
-                    if engine.unload_model().await {
-                        info!("✅ Whisper model '{}' unloaded successfully", current_model);
+                        if engine.unload_model().await {
+                            info!("✅ Whisper model '{}' unloaded successfully", current_model);
+                        } else {
+                            warn!("⚠️ Failed to unload Whisper model '{}'", current_model);
+                        }
                     } else {
-                        warn!("⚠️ Failed to unload Whisper model '{}'", current_model);
+                        warn!("⚠️ No Whisper engine found to unload model");
                     }
-                } else {
-                    warn!("⚠️ No Whisper engine found to unload model");
                 }
+                other => warn!("⚠️ No unload path for live provider '{}'", other),
             }
         }
     } else {
-        info!("Record-only session: leaving the transcription model untouched");
+        info!("No local transcription model loaded by this session: leaving the engines untouched");
     }
 
     // Step 3.5: Track meeting ended analytics with privacy-safe metadata
@@ -1349,6 +1337,86 @@ pub async fn get_transcription_status() -> TranscriptionStatus {
         is_processing: IS_RECORDING.load(Ordering::SeqCst),
         last_activity_ms: 0,
     }
+}
+
+// ============================================================================
+// LIVE TRANSCRIPTION TOGGLE
+// ============================================================================
+
+/// Slot and session of the live recording, cloned out of the manager lock.
+fn current_live_session() -> Result<(transcription::LiveEngineSlot, Arc<super::RecordingState>), String> {
+    if !recording_live() {
+        return Err("No recording in progress".to_string());
+    }
+    let guard = RECORDING_MANAGER.lock().unwrap();
+    let manager = guard.as_ref().ok_or("No recording in progress")?;
+    Ok((manager.live_slot().clone(), manager.get_state().clone()))
+}
+
+/// Turn live transcription on (with `selection`), switch its engine, or turn it
+/// off (`None`) during a recording. The engine is initialised before the swap;
+/// on any error the slot is unchanged. Emits `live-transcription-changed`.
+///
+/// Holds the engine lifecycle lock throughout, which serialises toggles with
+/// each other, with recording start, and with stop's fence.
+pub async fn set_live_transcription<R: Runtime>(
+    app: AppHandle<R>,
+    selection: Option<EngineSelection>,
+) -> Result<(), String> {
+    let _engine_lifecycle_guard = super::common::acquire_engine_lifecycle_lock().await;
+    let (slot, session) = current_live_session()?;
+
+    let current = slot.current().await.map(|(selection, _)| selection);
+    if current == selection {
+        // Already in the requested state: nothing to load or record.
+        let _ = app.emit(
+            "live-transcription-changed",
+            serde_json::json!({ "selection": selection }),
+        );
+        return Ok(());
+    }
+    check_live_switch(current.as_ref(), selection.as_ref())?;
+
+    let next = match &selection {
+        Some(next) => {
+            crate::ensure_onnx_runtime_available().map_err(|error| {
+                error!("Failed to initialize speech recognition runtime: {error:#}");
+                TRANSCRIPTION_RUNTIME_USER_MESSAGE.to_string()
+            })?;
+            let engine = transcription::init_engine_for(&app, next).await?;
+            LiveState::On { selection: next.clone(), engine }
+        }
+        None => LiveState::Off,
+    };
+
+    // Stop may have taken the session while the engine was loading.
+    if !session_live(&session) {
+        return Err("Recording is no longer active".to_string());
+    }
+    let at_audio_time = session.get_active_recording_duration().unwrap_or(0.0);
+    slot.set(next, at_audio_time).await;
+    info!(
+        "Live transcription {} at {:.1}s",
+        if selection.is_some() { "on" } else { "off" },
+        at_audio_time
+    );
+
+    let _ = app.emit(
+        "live-transcription-changed",
+        serde_json::json!({ "selection": selection }),
+    );
+    Ok(())
+}
+
+/// Live engine of the current recording, or `None` when live transcription is
+/// off or no recording is active.
+pub async fn get_live_transcription_state() -> Option<EngineSelection> {
+    let slot = RECORDING_MANAGER
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|manager| manager.live_slot().clone())?;
+    slot.current().await.map(|(selection, _)| selection)
 }
 
 /// Pause the current recording

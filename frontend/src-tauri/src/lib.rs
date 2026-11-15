@@ -480,13 +480,29 @@ async fn start_recording_with_devices<R: Runtime>(
     start_recording_with_devices_and_meeting(app, mic_device_name, system_device_name, None, None).await
 }
 
+/// Turn live transcription on/off or switch its engine during a recording
+/// (`selection: null` = off).
+#[tauri::command]
+async fn set_live_transcription<R: Runtime>(
+    app: AppHandle<R>,
+    selection: Option<audio::transcription::engine_selection::EngineSelection>,
+) -> Result<(), String> {
+    audio::recording_commands::set_live_transcription(app, selection).await
+}
+
+/// Live engine of the current recording, or null when off / not recording.
+#[tauri::command]
+async fn get_live_transcription_state() -> Option<audio::transcription::engine_selection::EngineSelection> {
+    audio::recording_commands::get_live_transcription_state().await
+}
+
 #[tauri::command]
 async fn start_recording_with_devices_and_meeting<R: Runtime>(
     app: AppHandle<R>,
     mic_device_name: Option<String>,
     system_device_name: Option<String>,
     meeting_name: Option<String>,
-    transcription_mode: Option<String>,
+    live_engine: Option<audio::transcription::engine_selection::EngineSelection>,
 ) -> Result<(), String> {
     log_info!(
         "Recording start requested; microphone_configured={}, system_audio_configured={}, meeting_name_configured={}",
@@ -496,7 +512,7 @@ async fn start_recording_with_devices_and_meeting<R: Runtime>(
     );
     let meeting_name_for_notification = meeting_name.clone();
     let recording_result = if mic_device_name.is_none() && system_device_name.is_none() {
-        audio::recording_commands::start_recording_with_meeting_name(app.clone(), meeting_name, transcription_mode)
+        audio::recording_commands::start_recording_with_meeting_name(app.clone(), meeting_name, live_engine)
             .await
     } else {
         audio::recording_commands::start_recording_with_devices_and_meeting(
@@ -504,7 +520,7 @@ async fn start_recording_with_devices_and_meeting<R: Runtime>(
             mic_device_name,
             system_device_name,
             meeting_name,
-            transcription_mode,
+            live_engine,
         )
         .await
     };
@@ -808,6 +824,8 @@ pub fn run() {
             trigger_microphone_permission,
             start_recording_with_devices,
             start_recording_with_devices_and_meeting,
+            set_live_transcription,
+            get_live_transcription_state,
             start_audio_level_monitoring,
             stop_audio_level_monitoring,
             is_audio_level_monitoring,

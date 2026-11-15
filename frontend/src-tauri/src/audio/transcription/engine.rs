@@ -3,7 +3,7 @@
 // TranscriptionEngine enum and model initialization/validation logic.
 
 use super::engine_selection::{
-    EngineSelection, TranscriptLanguage, PROVIDER_LOCAL_WHISPER, PROVIDER_PARAKEET,
+    EngineSelection, PROVIDER_LOCAL_WHISPER, PROVIDER_PARAKEET,
 };
 use super::provider::TranscriptionProvider;
 use log::{info, warn};
@@ -619,41 +619,10 @@ pub async fn init_engine_for<R: Runtime>(
     Ok(engine)
 }
 
-/// Selection describing an engine produced by `get_or_init_transcription_engine`
-/// (the global transcript config path). Language follows the legacy rule:
-/// preference "ar" -> Arabic, anything else -> English; Parakeet is English only.
-pub async fn selection_for_legacy_engine(
-    engine: &TranscriptionEngine,
-    language_preference: Option<&str>,
-) -> EngineSelection {
-    let language = if language_preference == Some("ar") {
-        TranscriptLanguage::Ar
-    } else {
-        TranscriptLanguage::En
-    };
-    let model = engine.get_current_model().await.unwrap_or_default();
-    match engine {
-        TranscriptionEngine::Whisper(_) => EngineSelection {
-            provider: PROVIDER_LOCAL_WHISPER.to_string(),
-            model,
-            language,
-        },
-        TranscriptionEngine::Parakeet(_) => EngineSelection {
-            provider: PROVIDER_PARAKEET.to_string(),
-            model,
-            language: TranscriptLanguage::En,
-        },
-        TranscriptionEngine::Provider(provider) => EngineSelection {
-            provider: provider.provider_name().to_string(),
-            model,
-            language,
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::transcription::engine_selection::TranscriptLanguage;
     use crate::audio::transcription::live_slot::test_support::FakeProvider;
     use crate::whisper_engine::ModelStatus;
     use std::sync::Mutex;
