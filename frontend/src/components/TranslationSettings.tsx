@@ -59,22 +59,17 @@ export function TranslationSettings() {
         console.error('Failed to load translation settings:', error);
         return;
       }
-      let key = '';
       try {
-        key = ((await invoke('api_get_api_key', { provider: 'claude' })) as string | null) ?? '';
-      } catch (error) {
-        console.error('Failed to read Anthropic key:', error);
-      }
-      if (cancelled) return;
-      setHasKey(key.trim().length > 0);
-      try {
-        // Models of the user's account; without a key or on failure the built-in list stays.
-        if (key.trim()) {
-          const list = (await invoke('get_anthropic_models', { apiKey: key })) as Array<{ id: string }>;
-          if (!cancelled && list.length > 0) setClaudeModels(list.map((m) => m.id));
-        }
+        // The native side reads the stored key itself (it never reaches the webview) and
+        // lists the account's models; without a key or on failure the built-in list stays.
+        const result = (await invoke('list_anthropic_models')) as { hasKey: boolean; models: Array<{ id: string }> };
+        if (cancelled) return;
+        setHasKey(result?.hasKey === true);
+        if (result?.models?.length) setClaudeModels(result.models.map((m) => m.id));
       } catch (error) {
         console.error('Failed to load Claude models:', error);
+        // A key is likely stored (only the listing failed): do not claim it is missing.
+        if (!cancelled) setHasKey(true);
       }
       void loadOllamaModels();
     })();

@@ -25,6 +25,12 @@ const invokeMock = mock(async (cmd: string, args?: any) => {
   if (cmd === 'save_engine_settings') { const { cloudConsent: _c, ...rest } = args.settings; Object.assign(engineSettings, rest); return undefined; }
   if (cmd === 'set_cloud_consent') { engineSettings.cloudConsent = { ...engineSettings.cloudConsent, [args.provider]: args.granted }; return undefined; }
   if (cmd === 'api_get_api_key') return apiKey;
+  // Native: reads the stored key itself; only presence and the list come back.
+  if (cmd === 'list_anthropic_models') {
+    if (!apiKey) return { hasKey: false, models: [] };
+    if (anthropicFails) throw 'offline';
+    return { hasKey: true, models: [{ id: 'claude-opus-5-5' }, { id: 'claude-sonnet-5-5' }] };
+  }
   if (cmd === 'api_get_model_config') return { ollamaEndpoint: 'http://box:11434' };
   if (cmd === 'get_anthropic_models') {
     if (anthropicFails) throw 'offline';
@@ -103,6 +109,15 @@ describe('Translation settings section', () => {
     expect(saved.translationStartsEnabled).toBe(true);
   });
 
+  test('the Anthropic key never reaches the webview: models come from the native command', async () => {
+    await render();
+    expect(sent('api_get_api_key')).toHaveLength(0);
+    expect(sent('get_anthropic_models')).toHaveLength(0);
+    expect(sent('list_anthropic_models')).toHaveLength(1);
+    expect(optionValues('Translation model')).toEqual(['claude-opus-5-5', 'claude-sonnet-5-5']);
+    expect(text()).not.toContain('Add your Anthropic API key');
+  });
+
   test('model list falls back to the built-in Claude models when the fetch fails', async () => {
     anthropicFails = true;
     await render();
@@ -114,6 +129,7 @@ describe('Translation settings section', () => {
     await render();
     expect(text()).toContain('Add your Anthropic API key');
     expect(sent('get_anthropic_models')).toHaveLength(0);
+    expect(sent('api_get_api_key')).toHaveLength(0);
     expect(optionValues('Translation model')).toEqual(['claude-opus-5-5', 'claude-haiku-5-5']);
   });
 

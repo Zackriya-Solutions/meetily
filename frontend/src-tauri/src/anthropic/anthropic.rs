@@ -169,3 +169,31 @@ pub fn clear_cache() {
         log::info!("Anthropic models cache cleared");
     }
 }
+
+/// Models listed for the stored Anthropic key, and whether one is stored.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredKeyModels {
+    pub has_key: bool,
+    pub models: Vec<AnthropicModel>,
+}
+
+/// List Anthropic models with the key stored in settings ("claude"), read
+/// here so the key never reaches the webview. No key: `has_key: false` and no
+/// request is made.
+#[command]
+pub async fn list_anthropic_models(
+    state: tauri::State<'_, crate::state::AppState>,
+) -> Result<StoredKeyModels, String> {
+    let key = crate::database::repositories::setting::SettingsRepository::get_api_key(
+        state.db_manager.pool(),
+        "claude",
+    )
+    .await
+    .map_err(|e| e.to_string())?
+    .filter(|k| !k.trim().is_empty());
+    match key {
+        None => Ok(StoredKeyModels { has_key: false, models: Vec::new() }),
+        Some(key) => Ok(StoredKeyModels { has_key: true, models: get_anthropic_models(Some(key)).await? }),
+    }
+}
