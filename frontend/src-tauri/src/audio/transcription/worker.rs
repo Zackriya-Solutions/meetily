@@ -4,7 +4,8 @@
 
 use super::engine::TranscriptionEngine;
 use super::engine_selection::{EngineSelection, TranscriptLanguage};
-use super::live_slot::LiveEngineSlot;
+use super::cloud::{classify, CloudErrorKind};
+use super::live_slot::{LiveEngineSlot, LiveState};
 use super::provider::TranscriptionError;
 use crate::audio::AudioChunk;
 use async_trait::async_trait;
@@ -251,7 +252,6 @@ pub(crate) async fn run_transcription_pipeline<S: EventSink>(
     slot: LiveEngineSlot,
     fallback: Arc<dyn FallbackEngineFactory>,
 ) {
-    let _ = &fallback;
     info!("Starting transcription worker task");
 
     // Single worker keeps chunk order and sequence_id assignment monotonic.
@@ -268,10 +268,13 @@ pub(crate) async fn run_transcription_pipeline<S: EventSink>(
         let work_receiver_clone = work_receiver.clone();
         let chunks_completed_clone = chunks_completed.clone();
         let chunks_queued_clone = chunks_queued.clone();
+        let fallback_clone = fallback.clone();
 
         worker_handles.push(tokio::spawn(async move {
             let mut stats = WorkerLogStats::default();
             let mut last_summary = Instant::now();
+            // One "no local engine ready" notice per failing streak.
+            let mut fallback_unavailable_warned = false;
 
             while let Some(chunk) = {
                 let mut receiver = work_receiver_clone.lock().await;
@@ -290,6 +293,8 @@ pub(crate) async fn run_transcription_pipeline<S: EventSink>(
 
                 // Snapshot the live engine at dequeue time; the lock is not
                 // held while transcribing, so a swap never waits on a chunk.
+                // Every chunk ends as a transcript update (or a silent/short
+                // result) or inside an untranscribed range.
                 match slot_clone.current().await {
                     None => {
                         // Aggregated in the worker summary (no per-chunk log).
@@ -297,96 +302,100 @@ pub(crate) async fn run_transcription_pipeline<S: EventSink>(
                         slot_clone.record_dropped(chunk_timestamp, chunk_timestamp + chunk_duration);
                     }
                     Some((selection, engine)) => {
-                        slot_clone.record_transcribed();
-                        if !engine.is_model_loaded().await {
-                            stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
-                        } else {
-                            let language = selection.whisper_language_hint();
-                            match transcribe_chunk_with_provider(&engine, chunk, language, &sink_clone).await {
-                                Ok((transcript, confidence_opt, is_partial)) => {
-                                    if let Some(confidence) = confidence_opt {
-                                        stats.confidence_total += confidence as f64;
-                                        stats.confidence_count += 1;
+                        let outcome = transcribe_live_chunk(
+                            &sink_clone,
+                            &slot_clone,
+                            fallback_clone.as_ref(),
+                            &mut fallback_unavailable_warned,
+                            selection,
+                            engine,
+                            chunk,
+                        )
+                        .await;
+                        match outcome {
+                            ChunkOutcome::Done {
+                                selection,
+                                result: (transcript, confidence_opt, is_partial),
+                            } => {
+                                slot_clone.record_transcribed();
+                                fallback_unavailable_warned = false;
+                                if let Some(confidence) = confidence_opt {
+                                    stats.confidence_total += confidence as f64;
+                                    stats.confidence_count += 1;
+                                }
+
+                                if should_emit_transcript(&transcript) {
+                                    if SPEECH_DETECTED_EMITTED
+                                        .compare_exchange(
+                                            false,
+                                            true,
+                                            Ordering::SeqCst,
+                                            Ordering::SeqCst,
+                                        )
+                                        .is_ok()
+                                        && !sink_clone.emit_json(
+                                            "speech-detected",
+                                            serde_json::json!({
+                                                "message": "Speech activity detected"
+                                            }),
+                                        )
+                                    {
+                                        stats.record_failure(WorkerFailureCategory::SpeechDetectedEmit);
                                     }
 
-                                    if should_emit_transcript(&transcript) {
-                                        if SPEECH_DETECTED_EMITTED
-                                            .compare_exchange(
-                                                false,
-                                                true,
-                                                Ordering::SeqCst,
-                                                Ordering::SeqCst,
-                                            )
-                                            .is_ok()
-                                            && !sink_clone.emit_json(
-                                                "speech-detected",
-                                                serde_json::json!({
-                                                    "message": "Speech activity detected"
-                                                }),
-                                            )
-                                        {
-                                            stats.record_failure(WorkerFailureCategory::SpeechDetectedEmit);
-                                        }
+                                    let sequence_id =
+                                        SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst);
+                                    let update = TranscriptUpdate {
+                                        text: transcript,
+                                        timestamp: format_current_timestamp(),
+                                        source: "Audio".to_string(),
+                                        sequence_id,
+                                        chunk_start_time: chunk_timestamp,
+                                        is_partial,
+                                        confidence: confidence_opt.unwrap_or(0.85),
+                                        audio_start_time: chunk_timestamp,
+                                        audio_end_time: chunk_timestamp + chunk_duration,
+                                        duration: chunk_duration,
+                                        provider: Some(selection.provider.clone()),
+                                        model: Some(selection.model.clone()),
+                                        language: Some(language_wire(selection.language)),
+                                    };
 
-                                        let sequence_id =
-                                            SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst);
-                                        let update = TranscriptUpdate {
-                                            text: transcript,
-                                            timestamp: format_current_timestamp(),
-                                            source: "Audio".to_string(),
-                                            sequence_id,
-                                            chunk_start_time: chunk_timestamp,
-                                            is_partial,
-                                            confidence: confidence_opt.unwrap_or(0.85),
-                                            audio_start_time: chunk_timestamp,
-                                            audio_end_time: chunk_timestamp + chunk_duration,
-                                            duration: chunk_duration,
-                                            provider: Some(selection.provider.clone()),
-                                            model: Some(selection.model.clone()),
-                                            language: Some(language_wire(selection.language)),
-                                        };
-
-                                        let emitted = serde_json::to_value(&update)
-                                            .map(|payload| sink_clone.emit_json("transcript-update", payload))
-                                            .unwrap_or(false);
-                                        if emitted {
-                                            stats.emitted += 1;
-                                            #[cfg(debug_assertions)]
-                                            if should_log_transcript_snippet(stats.emitted) {
-                                                debug!(
-                                                    "accepted transcript result #{}: {}",
-                                                    stats.emitted,
-                                                    crate::utils::log_snippet(&update.text, 200)
-                                                );
-                                            }
-                                        } else {
-                                            stats.record_failure(WorkerFailureCategory::TranscriptUpdateEmit);
+                                    let emitted = serde_json::to_value(&update)
+                                        .map(|payload| sink_clone.emit_json("transcript-update", payload))
+                                        .unwrap_or(false);
+                                    if emitted {
+                                        stats.emitted += 1;
+                                        #[cfg(debug_assertions)]
+                                        if should_log_transcript_snippet(stats.emitted) {
+                                            debug!(
+                                                "accepted transcript result #{}: {}",
+                                                stats.emitted,
+                                                crate::utils::log_snippet(&update.text, 200)
+                                            );
                                         }
                                     } else {
-                                        stats.empty += 1;
+                                        stats.record_failure(WorkerFailureCategory::TranscriptUpdateEmit);
                                     }
+                                } else {
+                                    stats.empty += 1;
                                 }
-                                Err(TranscriptionError::AudioTooShort { .. }) => {
-                                    stats.too_short += 1;
-                                }
-                                Err(TranscriptionError::ModelNotLoaded) => {
-                                    stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
-                                }
-                                Err(error @ TranscriptionError::EngineFailed(_)) => {
-                                    stats.record_failure(WorkerFailureCategory::EngineFailed);
-                                    warn!("Transcription engine failed: {}", error);
-                                    let _ = sink_clone.emit_json(
-                                        "transcription-warning",
-                                        serde_json::Value::String(error.to_string()),
-                                    );
-                                }
-                                Err(error @ TranscriptionError::UnsupportedLanguage(_)) => {
-                                    stats.record_failure(WorkerFailureCategory::UnsupportedLanguage);
-                                    let _ = sink_clone.emit_json(
-                                        "transcription-warning",
-                                        serde_json::Value::String(error.to_string()),
-                                    );
-                                }
+                            }
+                            ChunkOutcome::TooShort => {
+                                slot_clone.record_transcribed();
+                                stats.too_short += 1;
+                            }
+                            ChunkOutcome::Gap(category) => {
+                                stats.record_failure(category);
+                                let chunk_end = chunk_timestamp + chunk_duration;
+                                slot_clone.record_dropped(chunk_timestamp, chunk_end);
+                                let _ = sink_clone.emit_json(
+                                    "transcript-gap",
+                                    serde_json::json!({
+                                        "audio_start_time": chunk_timestamp,
+                                        "audio_end_time": chunk_end
+                                    }),
+                                );
                             }
                         }
                     }
@@ -484,67 +493,246 @@ fn emit_transcription_error<S: EventSink>(sink: &S, error: &TranscriptionError) 
     );
 }
 
-/// Transcribe audio chunk using the appropriate provider (Whisper, Parakeet, or trait-based)
-/// `language` is the session selection's hint (not the global preference).
-/// Returns: (text, confidence Option, is_partial)
-async fn transcribe_chunk_with_provider<S: EventSink>(
-    engine: &TranscriptionEngine,
-    chunk: AudioChunk,
-    language: Option<String>,
+/// Wait before the single retry of a failed cloud call, or `None` for no
+/// retry: transient -> 1 s; rate limited -> Retry-After (1 s if absent),
+/// capped at 5 s; auth and other errors are not retried.
+fn cloud_retry_wait(kind: CloudErrorKind) -> Option<Duration> {
+    const TRANSIENT_WAIT: Duration = Duration::from_secs(1);
+    const RATE_LIMIT_DEFAULT_WAIT: Duration = Duration::from_secs(1);
+    const RATE_LIMIT_MAX_WAIT: Duration = Duration::from_secs(5);
+    match kind {
+        CloudErrorKind::Transient => Some(TRANSIENT_WAIT),
+        CloudErrorKind::RateLimited { retry_after_ms } => Some(
+            retry_after_ms
+                .map(Duration::from_millis)
+                .unwrap_or(RATE_LIMIT_DEFAULT_WAIT)
+                .min(RATE_LIMIT_MAX_WAIT),
+        ),
+        CloudErrorKind::Auth | CloudErrorKind::Other => None,
+    }
+}
+
+/// User-facing engine name.
+fn engine_display_name(provider: &str) -> &str {
+    match provider {
+        "deepgram" => "Deepgram",
+        "openai" => "OpenAI",
+        "speechmatics" => "Speechmatics",
+        "localWhisper" => "Whisper",
+        "parakeet" => "Parakeet",
+        other => other,
+    }
+}
+
+/// Human-readable reason for a cloud failure. Never contains the raw error
+/// string (status codes) or the API key.
+fn cloud_failure_reason(kind: CloudErrorKind, provider: &str) -> String {
+    let name = engine_display_name(provider);
+    match kind {
+        CloudErrorKind::Auth => format!("{} rejected the API key.", name),
+        CloudErrorKind::RateLimited { .. } => format!("{} is rate limiting requests.", name),
+        CloudErrorKind::Transient => format!("Lost connection to {}.", name),
+        CloudErrorKind::Other => format!("{} could not transcribe the audio.", name),
+    }
+}
+
+fn fallback_message(kind: CloudErrorKind, from: &EngineSelection, to: &EngineSelection) -> String {
+    format!(
+        "{} Switched to {}.",
+        cloud_failure_reason(kind, &from.provider),
+        engine_display_name(&to.provider)
+    )
+}
+
+fn fallback_unavailable_message(kind: CloudErrorKind, from: &EngineSelection) -> String {
+    format!(
+        "{} No local engine is ready, so part of the live transcript is missing.",
+        cloud_failure_reason(kind, &from.provider)
+    )
+}
+
+fn failure_category(error: &TranscriptionError) -> WorkerFailureCategory {
+    match error {
+        TranscriptionError::ModelNotLoaded => WorkerFailureCategory::ModelNotLoaded,
+        TranscriptionError::UnsupportedLanguage(_) => WorkerFailureCategory::UnsupportedLanguage,
+        _ => WorkerFailureCategory::EngineFailed,
+    }
+}
+
+/// (text, confidence, is_partial)
+type Transcribed = (String, Option<f32>, bool);
+
+/// How one live chunk ended.
+enum ChunkOutcome {
+    /// An engine returned a result (possibly empty text); `selection` is the
+    /// engine that produced it (the fallback after a failover).
+    Done { selection: EngineSelection, result: Transcribed },
+    /// Nothing to transcribe (no samples / below the engine minimum).
+    TooShort,
+    /// No engine transcribed it; the caller records an untranscribed range.
+    Gap(WorkerFailureCategory),
+}
+
+/// Transcribe one live chunk with the snapshotted engine. For cloud engines:
+/// one retry per `cloud_retry_wait`, then the local fallback
+/// (`selection.local_fallback()`), which also replaces the slot's engine if
+/// the slot still holds `selection`. Local engines are not retried.
+///
+/// Waits happen here, in the worker task: the receive loop keeps draining the
+/// audio channel into the work queue meanwhile. No lock is held across any
+/// await (the slot is only locked for the final compare-and-swap).
+async fn transcribe_live_chunk<S: EventSink>(
     sink: &S,
-) -> std::result::Result<(String, Option<f32>, bool), TranscriptionError> {
-    let speech_samples = if chunk.sample_rate != 16000 {
+    slot: &LiveEngineSlot,
+    fallback: &dyn FallbackEngineFactory,
+    fallback_unavailable_warned: &mut bool,
+    selection: EngineSelection,
+    engine: TranscriptionEngine,
+    chunk: AudioChunk,
+) -> ChunkOutcome {
+    let chunk_start = chunk.timestamp;
+    let samples = if chunk.sample_rate != 16000 {
         crate::audio::audio_processing::resample_audio(&chunk.data, chunk.sample_rate, 16000)
     } else {
         chunk.data
     };
-
-    if speech_samples.is_empty() {
-        return Err(TranscriptionError::AudioTooShort {
-            samples: 0,
-            minimum: 1600,
-        });
+    if samples.is_empty() {
+        return ChunkOutcome::TooShort;
     }
 
+    let mut error =
+        match run_engine(&engine, samples.clone(), selection.whisper_language_hint()).await {
+            Ok(result) => return ChunkOutcome::Done { selection, result },
+            Err(TranscriptionError::AudioTooShort { .. }) => return ChunkOutcome::TooShort,
+            Err(error) => error,
+        };
+
+    if !selection.is_cloud() {
+        warn!("Live transcription with {} failed: {}", selection.provider, error);
+        emit_transcription_error(sink, &error);
+        return ChunkOutcome::Gap(failure_category(&error));
+    }
+
+    if let Some(wait) = cloud_retry_wait(classify(&error)) {
+        // Cloud error strings carry only "<provider>:<status>", never the key.
+        info!(
+            "Cloud engine {} failed ({}); retrying once in {} ms",
+            selection.provider,
+            error,
+            wait.as_millis()
+        );
+        tokio::time::sleep(wait).await;
+        error = match run_engine(&engine, samples.clone(), selection.whisper_language_hint()).await {
+            Ok(result) => return ChunkOutcome::Done { selection, result },
+            Err(TranscriptionError::AudioTooShort { .. }) => return ChunkOutcome::TooShort,
+            Err(error) => error,
+        };
+    }
+
+    let kind = classify(&error);
+    let fallback_selection = selection.local_fallback();
+    warn!(
+        "Cloud engine {} still failing ({}); falling back to {} {}",
+        selection.provider, error, fallback_selection.provider, fallback_selection.model
+    );
+    let fallback_engine = match fallback.build(&fallback_selection).await {
+        Ok(engine) => engine,
+        Err(init_error) => {
+            warn!(
+                "Local fallback {} {} unavailable: {}",
+                fallback_selection.provider, fallback_selection.model, init_error
+            );
+            if !*fallback_unavailable_warned {
+                *fallback_unavailable_warned = true;
+                let _ = sink.emit_json(
+                    "transcription-warning",
+                    serde_json::json!({
+                        "kind": "fallback_unavailable",
+                        "from": selection,
+                        "message": fallback_unavailable_message(kind, &selection),
+                    }),
+                );
+            }
+            return ChunkOutcome::Gap(failure_category(&error));
+        }
+    };
+
+    let swapped = slot
+        .replace_if_current(
+            &selection,
+            LiveState::On {
+                selection: fallback_selection.clone(),
+                engine: fallback_engine.clone(),
+            },
+            chunk_start,
+        )
+        .await;
+    if swapped {
+        info!(
+            "Live transcription switched from {} to fallback {} at {:.1}s",
+            selection.provider, fallback_selection.provider, chunk_start
+        );
+        let _ = sink.emit_json(
+            "live-transcription-changed",
+            serde_json::json!({ "selection": fallback_selection }),
+        );
+        let _ = sink.emit_json(
+            "transcription-warning",
+            serde_json::json!({
+                "kind": "fallback",
+                "from": selection,
+                "to": fallback_selection,
+                "message": fallback_message(kind, &selection, &fallback_selection),
+            }),
+        );
+    } else {
+        // The user switched (or turned live off) while the fallback was
+        // built: keep their choice; this chunk still uses the fallback.
+        info!("Live engine changed during fallback init; slot left as the user set it");
+    }
+
+    match run_engine(
+        &fallback_engine,
+        samples,
+        fallback_selection.whisper_language_hint(),
+    )
+    .await
+    {
+        Ok(result) => ChunkOutcome::Done { selection: fallback_selection, result },
+        Err(TranscriptionError::AudioTooShort { .. }) => ChunkOutcome::TooShort,
+        Err(error) => {
+            warn!("Fallback {} failed: {}", fallback_selection.provider, error);
+            emit_transcription_error(sink, &error);
+            ChunkOutcome::Gap(failure_category(&error))
+        }
+    }
+}
+
+/// One transcription attempt with `engine` on 16 kHz `samples`.
+/// `language` is the session selection's hint (not the global preference).
+async fn run_engine(
+    engine: &TranscriptionEngine,
+    samples: Vec<f32>,
+    language: Option<String>,
+) -> std::result::Result<Transcribed, TranscriptionError> {
+    if !engine.is_model_loaded().await {
+        return Err(TranscriptionError::ModelNotLoaded);
+    }
     match engine {
-        TranscriptionEngine::Whisper(whisper_engine) => {
-            match whisper_engine
-                .transcribe_audio_with_confidence(speech_samples, language)
-                .await
-            {
-                Ok((text, confidence, is_partial)) => {
-                    Ok((text.trim().to_string(), Some(confidence), is_partial))
-                }
-                Err(error) => {
-                    let transcription_error = TranscriptionError::EngineFailed(error.to_string());
-                    emit_transcription_error(sink, &transcription_error);
-                    Err(transcription_error)
-                }
-            }
-        }
-        TranscriptionEngine::Parakeet(parakeet_engine) => {
-            match parakeet_engine.transcribe_audio(speech_samples).await {
-                Ok(text) => Ok((text.trim().to_string(), None, false)),
-                Err(error) => {
-                    let transcription_error = TranscriptionError::EngineFailed(error.to_string());
-                    emit_transcription_error(sink, &transcription_error);
-                    Err(transcription_error)
-                }
-            }
-        }
-        TranscriptionEngine::Provider(provider) => {
-            match provider.transcribe(speech_samples, language).await {
-                Ok(result) => Ok((
-                    result.text.trim().to_string(),
-                    result.confidence,
-                    result.is_partial,
-                )),
-                Err(error) => {
-                    emit_transcription_error(sink, &error);
-                    Err(error)
-                }
-            }
-        }
+        TranscriptionEngine::Whisper(whisper_engine) => whisper_engine
+            .transcribe_audio_with_confidence(samples, language)
+            .await
+            .map(|(text, confidence, is_partial)| (text.trim().to_string(), Some(confidence), is_partial))
+            .map_err(|error| TranscriptionError::EngineFailed(error.to_string())),
+        TranscriptionEngine::Parakeet(parakeet_engine) => parakeet_engine
+            .transcribe_audio(samples)
+            .await
+            .map(|text| (text.trim().to_string(), None, false))
+            .map_err(|error| TranscriptionError::EngineFailed(error.to_string())),
+        TranscriptionEngine::Provider(provider) => provider
+            .transcribe(samples, language)
+            .await
+            .map(|result| (result.text.trim().to_string(), result.confidence, result.is_partial)),
     }
 }
 

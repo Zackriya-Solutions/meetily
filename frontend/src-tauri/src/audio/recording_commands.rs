@@ -957,7 +957,8 @@ async fn stop_recording_for_session<R: Runtime>(
     // Fence (after audio capture stopped, so a slow model load in a racing toggle
     // never delays it): wait for an in-flight `set_live_transcription`, which holds
     // the engine lifecycle lock until its slot swap. Later toggles find no manager
-    // and fail, so the slot no longer changes from here on.
+    // and fail, so the user can no longer change the slot from here on (the worker
+    // may still swap in a local fallback while draining; handled after the drain).
     drop(super::common::acquire_engine_lifecycle_lock().await);
 
     // Transcript progress only if live is on at stop; model unload only for the
@@ -1054,6 +1055,15 @@ async fn stop_recording_for_session<R: Runtime>(
         let ranges = slot.untranscribed_ranges(f64::INFINITY);
         info!("Live transcription summary: {} untranscribed range(s)", ranges.len());
         manager.set_live_transcription_record(slot.engine_changes(), ranges);
+    }
+
+    // The worker may have swapped in a local fallback engine while draining
+    // (cloud failure), after the plan above was made: recompute which local
+    // engines to unload from the final engine history.
+    let mut stop_plan = stop_plan;
+    if let Some(slot) = &live_slot {
+        stop_plan.unload_providers =
+            plan_stop(false, slot.ever_loaded_local_model(), &slot.engine_changes()).unload_providers;
     }
 
     // Step 3: Now safely unload the local models after ALL chunks are processed

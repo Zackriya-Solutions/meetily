@@ -95,6 +95,11 @@ impl LiveEngineSlot {
     /// parameter is recorded in the engine change history (`engine_changes`).
     pub async fn set(&self, next: LiveState, at_audio_time: f64) {
         let mut state = self.state.write().await;
+        self.apply(&mut state, next, at_audio_time);
+    }
+
+    /// Store `next` and record it; the caller holds the write lock.
+    fn apply(&self, state: &mut LiveState, next: LiveState, at_audio_time: f64) {
         let selection = match &next {
             LiveState::On { selection, .. } => {
                 if !selection.is_cloud() {
@@ -125,8 +130,12 @@ impl LiveEngineSlot {
         next: LiveState,
         at_audio_time: f64,
     ) -> bool {
-        let _ = (expected, next, at_audio_time);
-        false
+        let mut state = self.state.write().await;
+        let matches = matches!(&*state, LiveState::On { selection, .. } if selection == expected);
+        if matches {
+            self.apply(&mut state, next, at_audio_time);
+        }
+        matches
     }
 
     /// Snapshot of the current engine, or `None` when live transcription is off.
@@ -146,12 +155,13 @@ impl LiveEngineSlot {
             .ranges(end_audio_time)
     }
 
-    /// Worker: a chunk spanning [start, end) was dropped (live off).
+    /// Worker: a chunk spanning [start, end) was not transcribed (live off,
+    /// or every engine failed on it).
     pub(crate) fn record_dropped(&self, start: f64, end: f64) {
         self.gaps.lock().unwrap_or_else(|e| e.into_inner()).dropped(start, end);
     }
 
-    /// Worker: a chunk was handed to an engine; closes any open range.
+    /// Worker: an engine returned a result for a chunk; closes any open range.
     pub(crate) fn record_transcribed(&self) {
         self.gaps.lock().unwrap_or_else(|e| e.into_inner()).transcribed();
     }
