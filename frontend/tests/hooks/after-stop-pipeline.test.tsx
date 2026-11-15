@@ -123,6 +123,42 @@ describe('runAfterStopPipeline', () => {
   });
 });
 
+describe('failed automatic transcription and the summary marker', () => {
+  test('with an existing (gap/recovered) transcript, a failed job keeps the summary marker', async () => {
+    ranges = [[10, 20]];
+    await runAfterStopPipeline({ meetingId: 'm1', folderPath: '/rec/f', transcriptCount: 12 });
+    await settle();
+    await act(async () => { await handlers.get('retranscription-error')?.({ payload: { meeting_id: 'm1', error: 'Model not found' } }); });
+    expect(bg.isAutoSummaryMeeting('m1')).toBe(true);
+    expect(bg.isAutoTranscribeMeeting('m1')).toBe(false);
+  });
+
+  test('without a transcript, a failed job drops the summary marker', async () => {
+    await runAfterStopPipeline({ meetingId: 'm1', folderPath: '/rec/f', transcriptCount: 0 });
+    await settle();
+    await act(async () => { await handlers.get('retranscription-error')?.({ payload: { meeting_id: 'm1', error: 'Model not found' } }); });
+    expect(bg.isAutoSummaryMeeting('m1')).toBe(false);
+  });
+
+  test('a failed start with an existing transcript keeps the summary marker', async () => {
+    ranges = [[10, 20]];
+    invoke.mockImplementationOnce(async (cmd: string, args?: any) => { calls.push([cmd, args]); return settings; });
+    invoke.mockImplementationOnce(async (cmd: string, args?: any) => { calls.push([cmd, args]); return { untranscribed_ranges: ranges, live_engine_changes: [] }; });
+    invoke.mockImplementationOnce(async () => { throw 'no model'; });
+    await runAfterStopPipeline({ meetingId: 'm1', folderPath: '/rec/f', transcriptCount: 12 });
+    await settle();
+    expect(bg.isAutoSummaryMeeting('m1')).toBe(true);
+  });
+
+  test('watchAutoTranscription releases its first listener when the second cannot be registered', async () => {
+    let unlistened = 0;
+    listen.mockImplementationOnce(async (name: string, cb: any) => { handlers.set(name, cb); return () => { unlistened++; handlers.delete(name); }; });
+    listen.mockImplementationOnce(async () => { throw new Error('listen failed'); });
+    await expect(bg.watchAutoTranscription('m1')).rejects.toThrow('listen failed');
+    expect(unlistened).toBe(1);
+  });
+});
+
 describe('summary after transcription', () => {
   async function mountPage(props: { transcribing?: boolean; transcripts?: number; status?: string; meetingId?: string }) {
     const generate = mock(async () => {});

@@ -94,8 +94,10 @@ export async function runAfterStopPipeline(input: {
   markAutoTranscribeMeeting(meetingId);
   const startArgs = { meetingId, meetingFolderPath: folderPath, selection: settings.postMeetingEngine as EngineSelection };
   // Listen for the job's failure before it starts, so no early error is missed.
+  // A transcript already exists (gaps / recovered): a failed job still leaves it to summarize.
+  const keepSummaryOnFailure = transcriptCount > 0;
   let stopWatching: (() => void) | undefined;
-  watchAutoTranscription(meetingId)
+  watchAutoTranscription(meetingId, { keepSummaryOnFailure })
     .then(
       (stop) => { stopWatching = stop; },
       (error) => console.warn('Could not watch automatic transcription:', error),
@@ -105,7 +107,7 @@ export async function runAfterStopPipeline(input: {
       stopWatching?.();
       console.error('Failed to start automatic transcription:', error);
       clearAutoTranscribeMeeting(meetingId);
-      takeAutoSummaryMeeting(meetingId);
+      if (!keepSummaryOnFailure) takeAutoSummaryMeeting(meetingId);
       toast.error('Could not start transcription', {
         description: typeof error === 'string' ? error : 'Open the meeting and use "Transcribe now" instead.',
       });

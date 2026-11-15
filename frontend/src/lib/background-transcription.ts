@@ -84,25 +84,37 @@ export function clearAutoTranscribeMeeting(meetingId: string): void {
  * starts, before navigating, so an early failure (e.g. a missing model) is never missed
  * while the meeting page is still mounting. Stops listening once the job ends; the returned
  * function stops it early (e.g. when the job could not be started).
+ *
+ * `keepSummaryOnFailure`: the meeting already has a transcript (live with gaps, or a
+ * recovered meeting), so a failed job still leaves something to summarize.
  */
-export async function watchAutoTranscription(meetingId: string): Promise<() => void> {
+export async function watchAutoTranscription(
+  meetingId: string,
+  options: { keepSummaryOnFailure?: boolean } = {},
+): Promise<() => void> {
   const unlisteners: Array<() => void> = [];
   const stop = () => { unlisteners.splice(0).forEach((fn) => fn()); };
   const onError = await listen<{ meeting_id: string; error?: string }>('retranscription-error', ({ payload }) => {
     if (payload?.meeting_id !== meetingId) return;
     stop();
     clearAutoTranscribeMeeting(meetingId);
-    takeAutoSummaryMeeting(meetingId); // No transcript came out of it: nothing to summarize.
+    // No new transcript came out of it: summarize only a transcript the meeting already has.
+    if (!options.keepSummaryOnFailure) takeAutoSummaryMeeting(meetingId);
     const message = payload.error ?? 'Unknown error';
     if (/cancel/i.test(message)) return; // A cancellation is not a failure.
     toast.error('Automatic transcription failed', { description: message });
   });
   unlisteners.push(onError);
-  const onComplete = await listen<{ meeting_id: string }>('retranscription-complete', ({ payload }) => {
-    if (payload?.meeting_id !== meetingId) return;
-    stop();
-    clearAutoTranscribeMeeting(meetingId);
-  });
-  unlisteners.push(onComplete);
+  try {
+    const onComplete = await listen<{ meeting_id: string }>('retranscription-complete', ({ payload }) => {
+      if (payload?.meeting_id !== meetingId) return;
+      stop();
+      clearAutoTranscribeMeeting(meetingId);
+    });
+    unlisteners.push(onComplete);
+  } catch (error) {
+    stop(); // Do not leak the error listener.
+    throw error;
+  }
   return stop;
 }
