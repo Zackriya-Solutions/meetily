@@ -32,7 +32,6 @@ pub const ERR_NO_CONSENT: &str = "Allow sending transcript text to Anthropic for
 pub const ERR_NO_API_KEY: &str = "Add your Anthropic API key in Settings";
 pub const ERR_TRANSLATION_OFF: &str = "Turn translation on first";
 pub const ERR_UNKNOWN_LINE: &str = "That line was not sent for translation";
-pub const ERR_OLLAMA_UNAVAILABLE: &str = "Ollama translation isn't available yet";
 
 /// One entry of the session's translation history (metadata.json
 /// `translation_changes`).
@@ -46,6 +45,8 @@ pub struct TranslationChange {
 #[derive(Clone, PartialEq)]
 pub enum TranslatorConfig {
     Claude { api_key: String, model: String },
+    /// Local Ollama: no consent and no key. `endpoint` None = default local server.
+    Ollama { endpoint: Option<String>, model: String },
 }
 
 // Manual Debug so the API key can never leak through `{:?}`.
@@ -54,6 +55,9 @@ impl std::fmt::Debug for TranslatorConfig {
         match self {
             TranslatorConfig::Claude { model, .. } => {
                 f.debug_struct("Claude").field("model", model).finish_non_exhaustive()
+            }
+            TranslatorConfig::Ollama { endpoint, model } => {
+                f.debug_struct("Ollama").field("endpoint", endpoint).field("model", model).finish()
             }
         }
     }
@@ -65,10 +69,15 @@ pub fn check_translation_ready(
     settings: &TranslationSettings,
     claude_consent: bool,
     anthropic_api_key: Option<&str>,
+    ollama_endpoint: Option<&str>,
 ) -> Result<TranslatorConfig, String> {
     settings.validate()?;
     match settings.translation_provider.as_str() {
-        TRANSLATION_PROVIDER_OLLAMA => Err(ERR_OLLAMA_UNAVAILABLE.to_string()),
+        // Local: transcript text never leaves the machine, so no consent or key.
+        TRANSLATION_PROVIDER_OLLAMA => Ok(TranslatorConfig::Ollama {
+            endpoint: ollama_endpoint.map(str::trim).filter(|e| !e.is_empty()).map(str::to_string),
+            model: settings.translation_model.clone(),
+        }),
         TRANSLATION_PROVIDER_CLAUDE => {
             if !claude_consent {
                 return Err(ERR_NO_CONSENT.to_string());
@@ -444,16 +453,24 @@ mod tests {
     #[test]
     fn readiness_checks_provider_then_consent_then_key() {
         let claude = settings("claude");
+        // Ollama is local: no consent, no key, endpoint optional.
         assert_eq!(
-            check_translation_ready(&settings("ollama"), true, Some("k")),
-            Err(ERR_OLLAMA_UNAVAILABLE.to_string())
+            check_translation_ready(&settings("ollama"), false, None, None),
+            Ok(TranslatorConfig::Ollama { endpoint: None, model: settings("ollama").translation_model.clone() })
         );
-        assert_eq!(check_translation_ready(&claude, false, Some("k")), Err(ERR_NO_CONSENT.to_string()));
-        assert_eq!(check_translation_ready(&claude, true, None), Err(ERR_NO_API_KEY.to_string()));
-        assert_eq!(check_translation_ready(&claude, true, Some("  ")), Err(ERR_NO_API_KEY.to_string()));
-        assert!(check_translation_ready(&settings("bogus"), true, Some("k")).is_err());
         assert_eq!(
-            check_translation_ready(&claude, true, Some(" sk-test ")),
+            check_translation_ready(&settings("ollama"), false, None, Some(" http://host:11434 ")),
+            Ok(TranslatorConfig::Ollama {
+                endpoint: Some("http://host:11434".into()),
+                model: settings("ollama").translation_model.clone()
+            })
+        );
+        assert_eq!(check_translation_ready(&claude, false, Some("k"), None), Err(ERR_NO_CONSENT.to_string()));
+        assert_eq!(check_translation_ready(&claude, true, None, None), Err(ERR_NO_API_KEY.to_string()));
+        assert_eq!(check_translation_ready(&claude, true, Some("  "), None), Err(ERR_NO_API_KEY.to_string()));
+        assert!(check_translation_ready(&settings("bogus"), true, Some("k"), None).is_err());
+        assert_eq!(
+            check_translation_ready(&claude, true, Some(" sk-test "), None),
             Ok(TranslatorConfig::Claude { api_key: "sk-test".into(), model: claude.translation_model.clone() })
         );
         let dbg = format!("{:?}", TranslatorConfig::Claude { api_key: "sk-secret".into(), model: "m".into() });

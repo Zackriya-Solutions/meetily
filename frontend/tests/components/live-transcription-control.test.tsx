@@ -2,9 +2,15 @@ import React from 'react';
 import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 
-const originals = await Promise.all(['@tauri-apps/api/core', '@tauri-apps/api/event', 'sonner'].map(async path =>
+const originals = await Promise.all(['@tauri-apps/api/core', '@tauri-apps/api/event', 'sonner', '../../src/components/ui/dialog'].map(async path =>
   [path, { ...await import(path) }] as const));
 afterAll(() => { for (const [path, exports] of originals) mock.module(path, () => exports); });
+
+const Pass = ({ children }: any) => <div>{children}</div>;
+mock.module('../../src/components/ui/dialog', () => ({
+  Dialog: ({ open, children }: any) => (open ? <div data-consent-dialog>{children}</div> : null),
+  DialogContent: Pass, DialogDescription: Pass, DialogFooter: Pass, DialogHeader: Pass, DialogTitle: Pass,
+}));
 
 const settings: any = {
   liveEngine: { provider: 'localWhisper', model: 'base', language: 'en' },
@@ -57,6 +63,8 @@ beforeEach(() => {
   liveState = null; setLiveError = null; setTranslationError = null; translationState = false;
   translationSettings.translationStartsEnabled = false;
   settings.liveStartsEnabled = true;
+  settings.cloudConsent = { 'claude-translation': true };
+  translationSettings.translationProvider = 'claude';
   settings.liveEngine = { provider: 'localWhisper', model: 'base', language: 'en' };
   engine.forgetLiveSelection();
 });
@@ -200,5 +208,62 @@ describe('during recording', () => {
     await render(true);
     await act(async () => { handlers.get('live-transcription-changed')!({ payload: { selection: null } }); });
     expect(translateSwitch().props.disabled).toBe(true);
+  });
+});
+
+describe('translation consent', () => {
+  const buttonsOf = () => renderer!.root.findAllByType('button');
+  const click = async (label: string) => {
+    const b = buttonsOf().find(x => x.props.children === label)!;
+    await act(async () => { await b.props.onClick(); });
+  };
+  const dialogOpen = () => text().includes('Transcript text will be sent to Anthropic for translation.');
+
+  test('consent dialog blocks enabling translation until accepted', async () => {
+    settings.cloudConsent = {};
+    liveState = { provider: 'localWhisper', model: 'base', language: 'en' };
+    await render(true);
+    await act(async () => { await translateSwitch().props.onCheckedChange(true); });
+    expect(dialogOpen()).toBe(true);
+    expect(sent('set_live_translation')).toHaveLength(0);
+    expect(translateSwitch().props.checked).toBe(false);
+    expect(toastError).not.toHaveBeenCalled();
+
+    await click('Allow');
+    expect(sent('save_engine_settings').at(-1)![1].settings.cloudConsent).toEqual({ 'claude-translation': true });
+    expect(sent('set_live_translation')[0][1]).toEqual({ enabled: true });
+    expect(dialogOpen()).toBe(false);
+  });
+
+  test('cancelling leaves translation off and saves nothing', async () => {
+    settings.cloudConsent = {};
+    await render(false);
+    await act(async () => { await translateSwitch().props.onCheckedChange(true); });
+    expect(dialogOpen()).toBe(true);
+    await click('Cancel');
+    expect(dialogOpen()).toBe(false);
+    expect(translateSwitch().props.checked).toBe(false);
+    expect(sent('save_engine_settings')).toHaveLength(0);
+    expect(sent('save_translation_settings')).toHaveLength(0);
+  });
+
+  test('Ollama translation never asks', async () => {
+    settings.cloudConsent = {};
+    translationSettings.translationProvider = 'ollama';
+    liveState = { provider: 'localWhisper', model: 'base', language: 'en' };
+    await render(true);
+    await act(async () => { await translateSwitch().props.onCheckedChange(true); });
+    expect(dialogOpen()).toBe(false);
+    expect(sent('set_live_translation')[0][1]).toEqual({ enabled: true });
+  });
+
+  test('turning translation off never asks', async () => {
+    settings.cloudConsent = {};
+    translationState = true;
+    liveState = { provider: 'localWhisper', model: 'base', language: 'en' };
+    await render(true);
+    await act(async () => { await translateSwitch().props.onCheckedChange(false); });
+    expect(dialogOpen()).toBe(false);
+    expect(sent('set_live_translation')[0][1]).toEqual({ enabled: false });
   });
 });

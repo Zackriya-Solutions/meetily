@@ -187,3 +187,25 @@ export async function resolveTranslationForStart(liveEngine: EngineSelection | n
     return false;
   }
 }
+
+// Mirrors translation/session.rs CLAUDE_TRANSLATION_CONSENT_KEY.
+export const CLAUDE_TRANSLATION_CONSENT_KEY = 'claude-translation';
+export const CLAUDE_TRANSLATION_CONSENT_TITLE = 'Send transcript text to Anthropic?';
+export const CLAUDE_TRANSLATION_CONSENT_TEXT = 'Transcript text will be sent to Anthropic for translation.';
+
+/** Has the user allowed sending transcript text to Anthropic for translation? Unreadable counts as no. */
+export async function hasClaudeTranslationConsent(): Promise<boolean> {
+  try {
+    return (await getEngineSettings()).cloudConsent?.[CLAUDE_TRANSLATION_CONSENT_KEY] === true;
+  } catch (error) {
+    console.error('Failed to read translation consent:', error);
+    return false;
+  }
+}
+
+export async function grantClaudeTranslationConsent(): Promise<void> {
+  const current = await getEngineSettings();
+  await updateEngineSettings({
+    cloudConsent: { ...(current.cloudConsent ?? {}), [CLAUDE_TRANSLATION_CONSENT_KEY]: true },
+  });
+}

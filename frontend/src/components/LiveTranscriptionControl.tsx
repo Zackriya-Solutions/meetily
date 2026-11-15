@@ -4,8 +4,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
 import { Switch } from '@/components/ui/switch';
+import { ConsentDialog } from '@/components/ConsentDialog';
 import { useTranscriptionModels } from '@/hooks/useTranscriptionModels';
 import {
+  CLAUDE_TRANSLATION_CONSENT_TEXT,
+  CLAUDE_TRANSLATION_CONSENT_TITLE,
   DEFAULT_WHISPER_MODEL,
   LANGUAGE_LABELS,
   PROVIDER_LOCAL_WHISPER,
@@ -14,6 +17,8 @@ import {
   getEngineSettings,
   getLiveTranscriptionState,
   getTranslationSettings,
+  grantClaudeTranslationConsent,
+  hasClaudeTranslationConsent,
   rememberLiveSelection,
   sameSelection,
   setLiveTranscription,
@@ -66,6 +71,7 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
   const [pending, setPending] = useState(false);
   const [translateOn, setTranslateOn] = useState(false);
   const [translatePending, setTranslatePending] = useState(false);
+  const [consentOpen, setConsentOpen] = useState(false);
   const { availableModels, fetchModels } = useTranscriptionModels(undefined);
   const isRecordingRef = useRef(isRecording);
   isRecordingRef.current = isRecording;
@@ -175,6 +181,37 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
   // the switch edits the default used at start.
   const handleTranslate = async (checked: boolean) => {
     if (!enabled || translatePending || disabled) return;
+    if (checked && !(await consentForTranslation())) {
+      setConsentOpen(true);
+      return;
+    }
+    await applyTranslate(checked);
+  };
+
+  // Claude sends transcript text to Anthropic: ask first. Ollama is local and never asks.
+  const consentForTranslation = async () => {
+    try {
+      const settings = await getTranslationSettings();
+      if (settings?.translationProvider !== 'claude') return true;
+    } catch (error) {
+      console.error('Failed to load translation settings:', error);
+      return true; // the native side still enforces consent
+    }
+    return hasClaudeTranslationConsent();
+  };
+
+  const acceptConsent = async () => {
+    try {
+      await grantClaudeTranslationConsent();
+    } catch (error) {
+      toast.error('Could not save your choice', { description: errorText(error) });
+      return;
+    }
+    setConsentOpen(false);
+    await applyTranslate(true);
+  };
+
+  const applyTranslate = async (checked: boolean) => {
     if (!isRecordingRef.current) {
       setTranslateOn(checked);
       try {
@@ -277,6 +314,13 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
         />
         <span>Translate</span>
       </label>
+      <ConsentDialog
+        open={consentOpen}
+        title={CLAUDE_TRANSLATION_CONSENT_TITLE}
+        description={CLAUDE_TRANSLATION_CONSENT_TEXT}
+        onAccept={() => void acceptConsent()}
+        onCancel={() => setConsentOpen(false)}
+      />
     </div>
   );
 }

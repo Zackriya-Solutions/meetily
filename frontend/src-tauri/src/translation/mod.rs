@@ -13,7 +13,7 @@ pub mod worker;
 
 pub use detect::needs_translation;
 pub use settings::{load_translation_settings, save_translation_settings, TranslationSettings};
-pub use client::ClaudeTranslator;
+pub use client::{ClaudeTranslator, OllamaTranslator};
 pub use session::{LiveTranslation, TranslationChange};
 pub use worker::{
     spawn_translation_worker, LineToTranslate, TranslateError, TranslationSink, TranslationStatus,

@@ -45,7 +45,7 @@ use crate::translation::session::{
     check_translation_ready, TranslatorConfig, CLAUDE_TRANSLATION_CONSENT_KEY, ERR_LIVE_OFF,
     LIVE_TRANSLATION_CHANGED_EVENT, STOP_DRAIN_TIMEOUT,
 };
-use crate::translation::{ClaudeTranslator, LiveTranslation, Translator};
+use crate::translation::{ClaudeTranslator, LiveTranslation, OllamaTranslator, Translator};
 
 // Re-export TranscriptUpdate for backward compatibility
 pub use super::transcription::TranscriptUpdate;
@@ -523,8 +523,17 @@ pub(crate) async fn build_live_translator<R: Runtime>(app: &AppHandle<R>) -> Res
     let api_key = crate::database::repositories::setting::SettingsRepository::get_api_key(pool, "claude")
         .await
         .map_err(|e| format!("Failed to read API key: {}", e))?;
-    match check_translation_ready(&settings, consent, api_key.as_deref())? {
+    // Same endpoint the summary uses for Ollama.
+    let ollama_endpoint = crate::database::repositories::setting::SettingsRepository::get_model_config(pool)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| s.ollama_endpoint);
+    match check_translation_ready(&settings, consent, api_key.as_deref(), ollama_endpoint.as_deref())? {
         TranslatorConfig::Claude { api_key, model } => Ok(Arc::new(ClaudeTranslator::new(api_key, model))),
+        TranslatorConfig::Ollama { endpoint, model } => {
+            Ok(Arc::new(OllamaTranslator::new(endpoint.as_deref(), model)))
+        }
     }
 }
 
