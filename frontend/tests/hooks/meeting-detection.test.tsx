@@ -79,7 +79,17 @@ describe('meeting detection listener', () => {
     expect(opts.duration).toBeLessThanOrEqual(5000);
     expect(opts.action.label).toBe('Cancel');
     await opts.action.onClick();
-    expect(invokeCalls.filter(c => c[0] === 'cancel_auto_recording')).toHaveLength(1);
+    expect(invokeCalls.filter(c => c[0] === 'cancel_auto_recording')).toEqual([
+      ['cancel_auto_recording', { target: 'recording' }],
+    ]);
+  });
+
+  test('a manual stop dismisses the Cancel toast', async () => {
+    await fire('auto-recording-started', { name: 'Weekly sync' });
+    toastFn.dismiss.mockClear();
+    await fire('recording-stopped', { folder_path: '/rec' });
+    expect(toastFn.dismiss).toHaveBeenCalledWith('auto-recording-started');
+    expect(deleteMeeting).not.toHaveBeenCalled();
   });
 
   test('ask mode Record calls confirm_auto_recording', async () => {
@@ -91,7 +101,10 @@ describe('meeting detection listener', () => {
     await opts.action.onClick();
     expect(invokeCalls).toContainEqual(['confirm_auto_recording', { code: 'abc-defg-hij' }]);
     await opts.cancel.onClick();
-    expect(invokeCalls.filter(c => c[0] === 'cancel_auto_recording')).toHaveLength(1);
+    // "Not now" only declines the prompt; it can never cancel a running recording.
+    expect(invokeCalls.filter(c => c[0] === 'cancel_auto_recording')).toEqual([
+      ['cancel_auto_recording', { target: 'prompt' }],
+    ]);
   });
 
   test('automatic detection shows no ask prompt', async () => {

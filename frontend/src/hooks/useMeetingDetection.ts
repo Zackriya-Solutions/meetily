@@ -42,7 +42,7 @@ export function useMeetingDetection(): void {
 
     const cancelAuto = async () => {
       try {
-        await invoke('cancel_auto_recording');
+        await invoke('cancel_auto_recording', { target: 'recording' });
         toast.info('Recording cancelled and deleted');
       } catch (error) {
         toast.error('Could not cancel the recording', { description: errorText(error) });
@@ -69,7 +69,8 @@ export function useMeetingDetection(): void {
           label: 'Not now',
           onClick: async () => {
             try {
-              await invoke('cancel_auto_recording');
+              // Declines the prompt only; never touches a running recording.
+              await invoke('cancel_auto_recording', { target: 'prompt' });
             } catch (error) {
               console.warn('Not now failed:', error);
             }
@@ -95,6 +96,8 @@ export function useMeetingDetection(): void {
     // The cancelled recording's folder is deleted by Rust: nothing may be saved, transcribed or
     // opened for it, and the crash-recovery copy must not offer it back.
     const onStopped = () => {
+      // Stopped by the user (or the meeting ending): Cancel no longer applies.
+      toast.dismiss(START_TOAST_ID);
       if (cancelledAt === null) return;
       const fresh = Date.now() - cancelledAt < CANCEL_FLAG_TTL_MS;
       cancelledAt = null;

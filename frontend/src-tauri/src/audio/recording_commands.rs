@@ -1017,6 +1017,28 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     Ok(())
 }
 
+/// The current recording's session state and meeting folder, read under one
+/// manager lock (so both belong to the same recording).
+pub fn current_session() -> Option<(Arc<super::RecordingState>, Option<std::path::PathBuf>)> {
+    let guard = RECORDING_MANAGER.lock().unwrap();
+    guard
+        .as_ref()
+        .map(|m| (m.get_state().clone(), m.get_meeting_folder()))
+}
+
+/// `session` is still the live recording and no stop has begun.
+pub fn is_session_live(session: &Arc<super::RecordingState>) -> bool {
+    session_live(session)
+}
+
+/// Stop the recording only if it is still `session` (never a later one).
+pub async fn stop_recording_session<R: Runtime>(
+    app: AppHandle<R>,
+    session: &Arc<super::RecordingState>,
+) -> Result<StopOutcome, String> {
+    stop_recording_for_session(app, RecordingArgs { save_path: String::new() }, Some(session)).await
+}
+
 /// Stop recording with optimized graceful shutdown ensuring NO transcript chunks are lost
 pub async fn stop_recording<R: Runtime>(
     app: AppHandle<R>,

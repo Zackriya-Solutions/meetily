@@ -29,10 +29,18 @@ pub async fn confirm_auto_recording(
     service.confirm(code).await
 }
 
-/// Cancel on the auto-start toast (stops + deletes the recording) or "Not now".
+/// `target: "prompt"`: "Not now" on an ask-first prompt (never touches a
+/// recording). Otherwise (`"recording"`, the default): Cancel on the
+/// auto-start toast, which stops and deletes the detector's recording.
 #[tauri::command]
-pub async fn cancel_auto_recording(service: tauri::State<'_, Arc<Service>>) -> Result<(), String> {
-    service.cancel().await
+pub async fn cancel_auto_recording(
+    service: tauri::State<'_, Arc<Service>>,
+    target: Option<String>,
+) -> Result<(), String> {
+    match target.as_deref() {
+        Some("prompt") => service.decline_prompt().await,
+        _ => service.cancel_recording().await,
+    }
 }
 
 #[tauri::command]

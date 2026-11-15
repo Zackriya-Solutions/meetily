@@ -50,12 +50,26 @@ pub trait Sources: Send + Sync {
     async fn permission(&self) -> bool;
 }
 
+/// Opaque handle of the recording session the detector started (the real
+/// recorder stores the session's `Arc<RecordingState>`).
+pub type SessionHandle = Arc<dyn std::any::Any + Send + Sync>;
+
+/// A recording the detector started.
+pub struct Started {
+    pub folder: Option<PathBuf>,
+    pub session: SessionHandle,
+}
+
 #[async_trait]
 pub trait Recorder: Send + Sync {
-    /// Starts a recording with default devices; returns its folder when known.
-    async fn start(&self, name: &str) -> Result<Option<PathBuf>, String>;
-    /// Stops the current recording without any frontend involvement.
-    async fn stop(&self) -> Result<(), String>;
+    /// Starts a recording with default devices.
+    async fn start(&self, name: &str) -> Result<Started, String>;
+    /// Stops `session` without any frontend involvement, only if it is still the
+    /// current recording. Ok(true) when this call stopped it.
+    async fn stop(&self, session: &SessionHandle) -> Result<bool, String>;
+    /// `session` is still the live recording and nobody has begun stopping it.
+    async fn owns(&self, session: &SessionHandle) -> bool;
+    /// Any recording is running (manual or the detector's).
     async fn is_recording(&self) -> bool;
 }
 
@@ -86,6 +100,7 @@ struct Inner {
     paused_for_permission: bool,
     /// The recording the detector started (or the user confirmed) is running.
     detector_recording: bool,
+    session: Option<SessionHandle>,
     folder: Option<PathBuf>,
     current: Option<Meeting>,
     pending: Option<Pending>,
@@ -117,6 +132,7 @@ impl Service {
                 detector: None,
                 paused_for_permission: false,
                 detector_recording: false,
+                session: None,
                 folder: None,
                 current: None,
                 pending: None,
@@ -147,8 +163,12 @@ impl Service {
         inner.last_now = now;
 
         if !settings.meet_detect_enabled {
-            // Feature off: no polling, and the detector forgets everything.
-            inner.detector = None;
+            // Feature off: no polling, and the detector forgets everything,
+            // except the state of a recording it started (re-enabling must not
+            // start that meeting again).
+            if !inner.detector_recording {
+                inner.detector = None;
+            }
             inner.paused_for_permission = false;
             inner.pending = None;
             return;
@@ -159,38 +179,53 @@ impl Service {
                 inner.paused_for_permission = true;
                 self.events.emit(EVENT_PAUSED, json!({ "reason": "permission" }));
             }
-            inner.detector = None;
+            if !inner.detector_recording {
+                inner.detector = None;
+            }
             inner.pending = None;
             return;
         }
         inner.paused_for_permission = false;
 
-        let mode = settings.mode();
-        let rebuild = !matches!(&inner.detector, Some((m, a, _)) if *m == mode && *a == settings.meet_auto_stop);
-        if rebuild {
-            inner.detector = Some((mode, settings.meet_auto_stop, Detector::new(mode, settings.meet_auto_stop)));
+        let running = self.recorder.is_recording().await;
+        if inner.detector_recording {
+            let ours = match inner.session.clone() {
+                Some(session) => self.recorder.owns(&session).await,
+                None => false,
+            };
+            if !ours {
+                // Stopped (by the frontend flow, the user, or the fallback), being
+                // stopped, or replaced by another recording: no longer ours.
+                inner.forget_recording();
+                inner.stop_deadline = None;
+            }
         }
 
-        let running = self.recorder.is_recording().await;
-        if inner.detector_recording && !running {
-            // Stopped (by the frontend flow, the user, or the fallback).
-            inner.detector_recording = false;
-            inner.folder = None;
-            inner.current = None;
-            inner.stop_deadline = None;
+        // New settings apply in place (the detector keeps its meeting and
+        // suppression state) and only once the detector's recording is over, so
+        // a mode change never re-prompts for, or cancels, a running recording.
+        let mode = settings.mode();
+        let auto_stop = settings.meet_auto_stop;
+        let recording = inner.detector_recording;
+        match inner.detector.as_mut() {
+            None => inner.detector = Some((mode, auto_stop, Detector::new(mode, auto_stop))),
+            Some((m, a, d)) if (*m != mode || *a != auto_stop) && !recording => {
+                d.reconfigure(mode, auto_stop);
+                *m = mode;
+                *a = auto_stop;
+            }
+            Some(_) => {}
         }
 
         // Fallback: the frontend did not stop the recording after `meeting-ended`.
         if let Some(deadline) = inner.stop_deadline {
             if now >= deadline {
                 inner.stop_deadline = None;
-                if inner.detector_recording && running {
-                    if self.recorder.stop().await.is_ok() {
-                        inner.detector_recording = false;
-                        inner.folder = None;
-                        inner.current = None;
-                    } else {
-                        log::warn!("Meeting detection fallback stop failed");
+                if let (true, Some(session)) = (inner.detector_recording, inner.session.clone()) {
+                    // Only the session the detector started; never a later recording.
+                    match self.recorder.stop(&session).await {
+                        Ok(_) => inner.forget_recording(),
+                        Err(e) => log::warn!("Meeting detection fallback stop failed: {e}"),
                     }
                 }
             }
@@ -236,9 +271,10 @@ impl Service {
 
     async fn start_locked(&self, inner: &mut Inner, meeting: Meeting) {
         match self.recorder.start(&meeting.name).await {
-            Ok(folder) => {
+            Ok(started) => {
                 inner.detector_recording = true;
-                inner.folder = folder;
+                inner.session = Some(started.session);
+                inner.folder = started.folder;
                 inner.stop_deadline = None;
                 self.events.emit(EVENT_STARTED, json!({ "name": meeting.name }));
                 inner.current = Some(meeting);
@@ -274,41 +310,70 @@ impl Service {
         }
     }
 
-    /// Cancel on the auto-start toast or "Not now" on an ask prompt. If the
-    /// detector's recording is running it is stopped and its folder deleted
-    /// (no meeting is saved). Either way the meeting is not detected again
-    /// until it ends. Never touches a manually started recording.
-    pub async fn cancel(&self) -> Result<(), String> {
+    /// Cancel on the auto-start toast: stops the recording the detector started
+    /// and deletes its folder (no meeting is saved), and the meeting is not
+    /// detected again until it ends. Refused when that recording is no longer
+    /// ours to cancel (the user is already stopping/saving it, or it ended);
+    /// `auto-recording-cancelled` is emitted only after that check, and the
+    /// folder is deleted only when this call actually stopped the recording.
+    pub async fn cancel_recording(&self) -> Result<(), String> {
         let mut inner = self.inner.lock().await;
-        let meeting = inner
-            .current
-            .take()
-            .or_else(|| inner.pending.take().map(|p| p.meeting));
-        let Some(meeting) = meeting else {
+        let (true, Some(session), Some(_)) =
+            (inner.detector_recording, inner.session.clone(), inner.current.as_ref())
+        else {
             return Err("No automatic recording to cancel".to_string());
         };
+        if !self.recorder.owns(&session).await {
+            return Err("The recording is already being stopped".to_string());
+        }
+        let meeting = inner.current.take();
+        let folder = inner.folder.take();
+        inner.session = None;
+        inner.detector_recording = false;
         inner.pending = None;
         inner.stop_deadline = None;
 
         // Tell the frontend first so it ignores the `recording-stopped` that follows.
         self.events.emit(EVENT_CANCELLED, json!({}));
 
-        if inner.detector_recording {
-            let folder = inner.folder.take();
-            inner.detector_recording = false;
-            if let Err(e) = self.recorder.stop().await {
-                log::warn!("Stopping the cancelled auto recording failed: {e}");
-            }
-            if let Some(folder) = folder {
-                if let Err(e) = std::fs::remove_dir_all(&folder) {
-                    log::warn!("Could not delete the cancelled recording folder: {e}");
+        match self.recorder.stop(&session).await {
+            Ok(true) => {
+                if let Some(folder) = folder {
+                    if let Err(e) = std::fs::remove_dir_all(&folder) {
+                        log::warn!("Could not delete the cancelled recording folder: {e}");
+                    }
                 }
             }
+            Ok(false) => log::warn!("The cancelled auto recording was stopped elsewhere; its folder is kept"),
+            Err(e) => log::warn!("Stopping the cancelled auto recording failed: {e}"),
         }
-        if let Some((_, _, d)) = inner.detector.as_mut() {
+        if let (Some((_, _, d)), Some(meeting)) = (inner.detector.as_mut(), meeting) {
             d.on_cancelled(meeting.code);
         }
         Ok(())
+    }
+
+    /// "Not now" on an ask-first prompt: acts on the pending prompt only (never
+    /// on a running recording); the meeting is not offered again until it ends.
+    pub async fn decline_prompt(&self) -> Result<(), String> {
+        let mut inner = self.inner.lock().await;
+        let Some(p) = inner.pending.take() else {
+            return Err("No meeting is waiting for confirmation".to_string());
+        };
+        if let Some((_, _, d)) = inner.detector.as_mut() {
+            d.on_cancelled(p.meeting.code);
+        }
+        Ok(())
+    }
+}
+
+impl Inner {
+    /// The detector's recording is over (stopped by anyone): forget it.
+    fn forget_recording(&mut self) {
+        self.detector_recording = false;
+        self.session = None;
+        self.folder = None;
+        self.current = None;
     }
 }
 
@@ -341,7 +406,7 @@ pub struct RealRecorder {
 
 #[async_trait]
 impl Recorder for RealRecorder {
-    async fn start(&self, name: &str) -> Result<Option<PathBuf>, String> {
+    async fn start(&self, name: &str) -> Result<Started, String> {
         use tauri::Manager;
         let state = self
             .app
@@ -367,20 +432,26 @@ impl Recorder for RealRecorder {
             translation,
         )
         .await?;
-        Ok(crate::audio::recording_commands::get_meeting_folder_path()
-            .await
-            .ok()
-            .flatten()
-            .map(PathBuf::from))
+        // Session and folder read under one manager lock: both are this recording's.
+        let (state, folder) = crate::audio::recording_commands::current_session()
+            .ok_or_else(|| "The recording stopped right after it started".to_string())?;
+        Ok(Started { folder, session: state })
     }
 
-    async fn stop(&self) -> Result<(), String> {
-        crate::audio::recording_commands::stop_recording(
-            self.app.clone(),
-            crate::audio::recording_commands::RecordingArgs { save_path: String::new() },
-        )
-        .await
-        .map(|_| ())
+    async fn stop(&self, session: &SessionHandle) -> Result<bool, String> {
+        let Ok(state) = session.clone().downcast::<crate::audio::RecordingState>() else {
+            return Ok(false);
+        };
+        crate::audio::recording_commands::stop_recording_session(self.app.clone(), &state)
+            .await
+            .map(|outcome| outcome == crate::audio::recording_commands::StopOutcome::Stopped)
+    }
+
+    async fn owns(&self, session: &SessionHandle) -> bool {
+        session
+            .clone()
+            .downcast::<crate::audio::RecordingState>()
+            .is_ok_and(|state| crate::audio::recording_commands::is_session_live(&state))
     }
 
     async fn is_recording(&self) -> bool {
@@ -494,8 +565,15 @@ mod tests {
         }
     }
 
+    /// `running`: any recording. `current`: id of the recording `start` made
+    /// (None for a manual one). `stopping`: someone else began stopping it.
     struct FakeRecorder {
         running: AtomicBool,
+        current: StdMutex<Option<u64>>,
+        next_id: AtomicUsize,
+        stopping: AtomicBool,
+        /// `stop` reports "not stopped" (e.g. already stopping) without stopping.
+        stop_refuses: AtomicBool,
         starts: StdMutex<Vec<String>>,
         stops: AtomicUsize,
         folder: Option<PathBuf>,
@@ -506,28 +584,59 @@ mod tests {
         fn new(folder: Option<PathBuf>) -> Arc<Self> {
             Arc::new(Self {
                 running: AtomicBool::new(false),
+                current: StdMutex::new(None),
+                next_id: AtomicUsize::new(1),
+                stopping: AtomicBool::new(false),
+                stop_refuses: AtomicBool::new(false),
                 starts: StdMutex::new(vec![]),
                 stops: AtomicUsize::new(0),
                 folder,
                 fail_start: AtomicBool::new(false),
             })
         }
+
+        fn id_of(session: &SessionHandle) -> u64 {
+            *session.clone().downcast::<u64>().unwrap()
+        }
+
+        /// The user stopped the detector's recording and started a manual one
+        /// between two polls.
+        fn replace_with_manual(&self) {
+            *self.current.lock().unwrap() = None;
+            self.running.store(true, Ordering::SeqCst);
+        }
     }
 
     #[async_trait]
     impl Recorder for FakeRecorder {
-        async fn start(&self, name: &str) -> Result<Option<PathBuf>, String> {
+        async fn start(&self, name: &str) -> Result<Started, String> {
             if self.fail_start.load(Ordering::SeqCst) {
                 return Err("boom".into());
             }
             self.starts.lock().unwrap().push(name.to_string());
             self.running.store(true, Ordering::SeqCst);
-            Ok(self.folder.clone())
+            let id = self.next_id.fetch_add(1, Ordering::SeqCst) as u64;
+            *self.current.lock().unwrap() = Some(id);
+            Ok(Started { folder: self.folder.clone(), session: Arc::new(id) })
         }
-        async fn stop(&self) -> Result<(), String> {
+        async fn stop(&self, session: &SessionHandle) -> Result<bool, String> {
             self.stops.fetch_add(1, Ordering::SeqCst);
-            self.running.store(false, Ordering::SeqCst);
-            Ok(())
+            if self.stop_refuses.load(Ordering::SeqCst) {
+                return Ok(false);
+            }
+            let mut current = self.current.lock().unwrap();
+            if *current == Some(Self::id_of(session)) {
+                *current = None;
+                self.running.store(false, Ordering::SeqCst);
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+        async fn owns(&self, session: &SessionHandle) -> bool {
+            self.running.load(Ordering::SeqCst)
+                && !self.stopping.load(Ordering::SeqCst)
+                && *self.current.lock().unwrap() == Some(Self::id_of(session))
         }
         async fn is_recording(&self) -> bool {
             self.running.load(Ordering::SeqCst)
@@ -700,7 +809,7 @@ mod tests {
         run_ticks(&r, 0, 12).await;
         assert!(r.recorder.running.load(Ordering::SeqCst));
 
-        r.svc.cancel().await.unwrap();
+        r.svc.cancel_recording().await.unwrap();
         assert!(!r.recorder.running.load(Ordering::SeqCst));
         assert!(!dir.exists(), "recording folder must be deleted");
         let names = r.events.names();
@@ -713,7 +822,7 @@ mod tests {
         assert_eq!(r.recorder.starts.lock().unwrap().len(), 1);
 
         // Nothing left to cancel.
-        assert!(r.svc.cancel().await.is_err());
+        assert!(r.svc.cancel_recording().await.is_err());
     }
 
     #[tokio::test]
@@ -724,8 +833,109 @@ mod tests {
         r.recorder.running.store(true, Ordering::SeqCst);
         r.sources.set_meeting(true);
         run_ticks(&r, 0, 30).await;
-        assert!(r.svc.cancel().await.is_err());
+        assert!(r.svc.cancel_recording().await.is_err());
+        assert!(r.svc.decline_prompt().await.is_err());
         assert!(r.recorder.running.load(Ordering::SeqCst));
+        assert!(dir.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn temp_folder(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("meetily-detect-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("audio.mp4"), b"x").unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn manual_restart_between_polls_is_never_stopped_by_the_detector() {
+        let r = rig(None);
+        r.sources.set_meeting(true);
+        run_ticks(&r, 0, 12).await;
+        assert_eq!(r.recorder.starts.lock().unwrap().len(), 1);
+        // Within one 3 s poll the user stops the auto recording and starts their own.
+        r.recorder.replace_with_manual();
+        run_ticks(&r, 15, 30).await;
+        r.sources.set_meeting(false);
+        run_ticks(&r, 33, 120).await;
+        assert_eq!(r.recorder.stops.load(Ordering::SeqCst), 0, "the manual recording is never stopped");
+        assert!(!r.events.names().contains(&"meeting-ended".to_string()));
+        assert!(r.recorder.running.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn cancel_while_the_user_is_already_stopping_keeps_the_recording() {
+        let dir = temp_folder("stopping");
+        let r = rig(Some(dir.clone()));
+        r.sources.set_meeting(true);
+        run_ticks(&r, 0, 12).await;
+        // The user pressed Stop: the frontend is saving this meeting.
+        r.recorder.stopping.store(true, Ordering::SeqCst);
+        assert!(r.svc.cancel_recording().await.is_err());
+        assert!(!r.events.names().contains(&"auto-recording-cancelled".to_string()),
+            "the frontend must not discard a meeting the user is saving");
+        assert_eq!(r.recorder.stops.load(Ordering::SeqCst), 0);
+        assert!(dir.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancel_keeps_the_folder_when_the_stop_did_not_happen() {
+        let dir = temp_folder("refused");
+        let r = rig(Some(dir.clone()));
+        r.sources.set_meeting(true);
+        run_ticks(&r, 0, 12).await;
+        r.recorder.stop_refuses.store(true, Ordering::SeqCst);
+        let _ = r.svc.cancel_recording().await;
+        assert!(dir.exists(), "folder deleted only after StopOutcome::Stopped");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn settings_change_during_auto_recording_neither_reprompts_nor_cancels_it() {
+        let dir = temp_folder("rebuild");
+        let r = rig(Some(dir.clone()));
+        r.sources.set_meeting(true);
+        run_ticks(&r, 0, 12).await;
+        // Mode switched to "ask" while the auto recording runs.
+        r.settings.0.lock().unwrap().meet_detect_mode = "ask".into();
+        run_ticks(&r, 15, 60).await;
+        let detected = r.events.names().into_iter().filter(|n| n == "meeting-detected").count();
+        assert_eq!(detected, 1, "no ask prompt for the meeting already being recorded");
+        // "Not now" acts on a pending prompt only: there is none.
+        assert!(r.svc.decline_prompt().await.is_err());
+        assert!(r.recorder.running.load(Ordering::SeqCst));
+        assert!(dir.exists());
+        // The recording still ends with the meeting.
+        r.sources.set_meeting(false);
+        run_ticks(&r, 63, 120).await;
+        assert!(r.events.names().contains(&"meeting-ended".to_string()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn disabling_detection_mid_recording_does_not_restart_it_later() {
+        let r = rig(None);
+        r.sources.set_meeting(true);
+        run_ticks(&r, 0, 12).await;
+        r.settings.0.lock().unwrap().meet_detect_enabled = false;
+        run_ticks(&r, 15, 30).await;
+        r.settings.0.lock().unwrap().meet_detect_enabled = true;
+        run_ticks(&r, 33, 60).await;
+        assert_eq!(r.recorder.starts.lock().unwrap().len(), 1, "no second start for the same meeting");
+        let detected = r.events.names().into_iter().filter(|n| n == "meeting-detected").count();
+        assert_eq!(detected, 1);
+    }
+
+    #[tokio::test]
+    async fn not_now_never_touches_a_running_auto_recording() {
+        let dir = temp_folder("notnow");
+        let r = rig(Some(dir.clone()));
+        r.sources.set_meeting(true);
+        run_ticks(&r, 0, 12).await;
+        assert!(r.svc.decline_prompt().await.is_err());
+        assert!(r.recorder.running.load(Ordering::SeqCst));
+        assert_eq!(r.recorder.stops.load(Ordering::SeqCst), 0);
         assert!(dir.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -751,7 +961,7 @@ mod tests {
         r2.settings.0.lock().unwrap().meet_detect_mode = "ask".into();
         r2.sources.set_meeting(true);
         run_ticks(&r2, 0, 15).await;
-        r2.svc.cancel().await.unwrap();
+        r2.svc.decline_prompt().await.unwrap();
         run_ticks(&r2, 18, 120).await;
         let asks = r2.events.names().into_iter().filter(|n| n == "meeting-detected").count();
         assert_eq!(asks, 1);

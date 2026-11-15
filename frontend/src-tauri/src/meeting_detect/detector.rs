@@ -116,6 +116,12 @@ impl Detector {
         Self { mode, auto_stop, mute_releases_mic: MUTE_RELEASES_MIC, state: State::Idle, suppressed: None }
     }
 
+    /// Apply new settings without losing the meeting / suppression state.
+    pub fn reconfigure(&mut self, mode: Mode, auto_stop: bool) {
+        self.mode = mode;
+        self.auto_stop = auto_stop;
+    }
+
     /// Override [`MUTE_RELEASES_MIC`] (tests cover both policies).
     pub fn with_mute_releases_mic(mut self, mute_releases_mic: bool) -> Self {
         self.mute_releases_mic = mute_releases_mic;
