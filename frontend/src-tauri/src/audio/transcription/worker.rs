@@ -303,8 +303,10 @@ pub(crate) async fn run_transcription_pipeline<S: EventSink>(
                     None => {
                         // Aggregated in the worker summary (no per-chunk log).
                         stats.dropped_live_off += 1;
+                        slot_clone.record_dropped(chunk_timestamp, chunk_timestamp + chunk_duration);
                     }
                     Some((selection, engine)) => {
+                        slot_clone.record_transcribed();
                         if !engine.is_model_loaded().await {
                             stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
                         } else {
@@ -793,6 +795,68 @@ fn format_recording_time(seconds: f64) -> String {
                 .collect();
             for pair in ids.windows(2) {
                 assert!(pair[0] < pair[1], "chunk order broken or duplicated: {:?}", ids);
+            }
+            let ranges = slot.untranscribed_ranges(40.0);
+            for id in 0..40u64 {
+                let start = id as f64;
+                assert!(
+                    ids.contains(&id) || covered(&ranges, start, start + 1.0),
+                    "chunk {} neither transcribed nor in ranges {:?}",
+                    id,
+                    ranges
+                );
+            }
+        }
+
+        fn covered(ranges: &[(f64, f64)], start: f64, end: f64) -> bool {
+            ranges.iter().any(|&(a, b)| a <= start && end <= b)
+        }
+
+        #[tokio::test]
+        async fn backlog_dropped_after_off_falls_inside_ranges() {
+            let (started_tx, mut started_rx) = unbounded_channel();
+            let slow_a = FakeProvider {
+                name: "fake-a",
+                delay: Duration::from_millis(200),
+                started: Some(started_tx),
+            };
+            let slot = LiveEngineSlot::new_off();
+            slot.set(on_with("fake-a", slow_a), 0.0).await;
+            let mut h = Harness::start(slot.clone());
+            // Backlog enqueued while On.
+            for id in 0..6 {
+                h.chunks.send(chunk(id)).unwrap();
+            }
+            let (first, _) = tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+                .await
+                .expect("engine A never started")
+                .unwrap();
+            assert_eq!(first, 0);
+            // Off is set at 0.5 s, before chunks 1..=5 are dequeued.
+            slot.set(LiveState::Off, 0.5).await;
+            h.wait_for("transcription-progress", 6).await;
+            // Still Off: one more drop merges into the same range.
+            h.send_and_wait(6).await;
+            slot.set(on_with("fake-b", FakeProvider::new("fake-b")), 7.0).await;
+            h.send_and_wait(7).await;
+            slot.set(LiveState::Off, 8.0).await;
+            h.send_and_wait(8).await;
+
+            let updates = h.finish().await;
+            let texts: Vec<_> = updates.iter().map(|u| u.text.as_str()).collect();
+            assert_eq!(texts, vec!["chunk-0", "chunk-7"]);
+            let ranges = slot.untranscribed_ranges(9.0);
+            assert_eq!(ranges, vec![(1.0, 7.0), (8.0, 9.0)]);
+            // Review Focus 1: every chunk is an update or inside a range.
+            for id in 0..9u64 {
+                let transcribed = texts.contains(&format!("chunk-{}", id).as_str());
+                let start = id as f64;
+                assert!(
+                    transcribed || covered(&ranges, start, start + 1.0),
+                    "chunk {} neither transcribed nor in ranges {:?}",
+                    id,
+                    ranges
+                );
             }
         }
 

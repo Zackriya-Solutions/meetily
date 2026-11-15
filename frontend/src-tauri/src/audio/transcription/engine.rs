@@ -457,9 +457,85 @@ async fn load_whisper_model(
     Ok(())
 }
 
+/// Initialised local engines keyed by (provider, model). Language is not part
+/// of the key: the same loaded model serves every language hint.
+#[derive(Default)]
+pub(crate) struct LocalEngineCache {
+    entries: std::collections::HashMap<(String, String), TranscriptionEngine>,
+}
+
+impl LocalEngineCache {
+    pub(crate) fn key(selection: &EngineSelection) -> (String, String) {
+        (selection.provider.clone(), selection.model.clone())
+    }
+
+    pub(crate) fn insert(&mut self, selection: &EngineSelection, engine: TranscriptionEngine) {
+        self.entries.insert(Self::key(selection), engine);
+    }
+
+    fn get(&self, selection: &EngineSelection) -> Option<TranscriptionEngine> {
+        self.entries.get(&Self::key(selection)).cloned()
+    }
+
+    fn evict(&mut self, selection: &EngineSelection) {
+        self.entries.remove(&Self::key(selection));
+    }
+}
+
+static LOCAL_ENGINE_CACHE: std::sync::LazyLock<std::sync::Mutex<LocalEngineCache>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LocalEngineCache::default()));
+
+/// Cached engine for `selection` if it still has exactly that model loaded.
+/// Stale entries (the shared engine was reloaded with another model) are
+/// evicted. The std mutex is never held across an await.
+pub(crate) async fn lookup_cached_engine(
+    cache: &std::sync::Mutex<LocalEngineCache>,
+    selection: &EngineSelection,
+) -> Option<TranscriptionEngine> {
+    let candidate = cache.lock().unwrap_or_else(|e| e.into_inner()).get(selection)?;
+    let loaded = candidate.is_model_loaded().await
+        && candidate.get_current_model().await.as_deref() == Some(selection.model.as_str());
+    if loaded {
+        Some(candidate)
+    } else {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).evict(selection);
+        None
+    }
+}
+
+/// Strict readiness check for an explicitly selected Whisper model: no
+/// fallback to another model; the error names the requested model.
+pub(crate) fn check_whisper_model_ready(
+    model: &str,
+    status: Option<&crate::whisper_engine::ModelStatus>,
+) -> Result<(), String> {
+    use crate::whisper_engine::ModelStatus;
+    match status {
+        Some(ModelStatus::Available) => Ok(()),
+        None | Some(ModelStatus::Missing) => Err(format!(
+            "Whisper model '{}' is not downloaded. Please download it first from the settings.",
+            model
+        )),
+        Some(ModelStatus::Downloading { progress }) => Err(format!(
+            "Whisper model '{}' is currently downloading ({}%). Please wait for it to complete.",
+            model, progress
+        )),
+        Some(ModelStatus::Error(err)) => Err(format!(
+            "Whisper model '{}' has an error: {}. Please try downloading it again.",
+            model, err
+        )),
+        Some(ModelStatus::Corrupted { .. }) => Err(format!(
+            "Whisper model '{}' is corrupted. Please delete it and download again from the settings.",
+            model
+        )),
+    }
+}
+
 /// Initialise (or reuse) the engine for an explicit per-session selection.
 /// Unlike `get_or_init_transcription_engine`, this ignores the global
-/// transcript config. Cloud providers are not supported yet.
+/// transcript config. Local engines are cached by (provider, model), so
+/// re-enabling or re-selecting the same engine does not reload the model.
+/// Cloud providers are not supported yet.
 pub async fn init_engine_for<R: Runtime>(
     _app: &AppHandle<R>,
     selection: &EngineSelection,
@@ -471,8 +547,11 @@ pub async fn init_engine_for<R: Runtime>(
             selection.provider
         ));
     }
+    if let Some(engine) = lookup_cached_engine(&LOCAL_ENGINE_CACHE, selection).await {
+        return Ok(engine);
+    }
 
-    match selection.provider.as_str() {
+    let engine = match selection.provider.as_str() {
         PROVIDER_PARAKEET => {
             crate::parakeet_engine::commands::parakeet_init().await?;
             let engine = {
@@ -484,19 +563,18 @@ pub async fn init_engine_for<R: Runtime>(
             .ok_or("Parakeet engine not initialized")?;
 
             let current = engine.get_current_model().await;
-            if engine.is_model_loaded().await && current.as_deref() == Some(selection.model.as_str()) {
-                return Ok(TranscriptionEngine::Parakeet(engine));
+            if !(engine.is_model_loaded().await && current.as_deref() == Some(selection.model.as_str())) {
+                engine
+                    .discover_models()
+                    .await
+                    .map_err(|e| format!("Failed to discover Parakeet models: {}", e))?;
+                // load_model errors when the model is not available; no fallback.
+                engine.load_model(&selection.model).await.map_err(|e| {
+                    format!("Failed to load Parakeet model '{}': {}", selection.model, e)
+                })?;
+                info!("Parakeet model '{}' ready for live transcription", selection.model);
             }
-            engine
-                .discover_models()
-                .await
-                .map_err(|e| format!("Failed to discover Parakeet models: {}", e))?;
-            engine
-                .load_model(&selection.model)
-                .await
-                .map_err(|e| format!("Failed to load Parakeet model '{}': {}", selection.model, e))?;
-            info!("Parakeet model '{}' ready for live transcription", selection.model);
-            Ok(TranscriptionEngine::Parakeet(engine))
+            TranscriptionEngine::Parakeet(engine)
         }
         PROVIDER_LOCAL_WHISPER => {
             crate::whisper_engine::commands::whisper_init()
@@ -510,17 +588,35 @@ pub async fn init_engine_for<R: Runtime>(
             }
             .ok_or("Failed to get initialized engine")?;
 
-            if engine.is_model_loaded().await {
-                if engine.get_current_model().await.as_deref() == Some(selection.model.as_str()) {
-                    return Ok(TranscriptionEngine::Whisper(engine));
+            let current = engine.get_current_model().await;
+            if !(engine.is_model_loaded().await && current.as_deref() == Some(selection.model.as_str())) {
+                let models = engine
+                    .discover_models()
+                    .await
+                    .map_err(|e| format!("Failed to discover models: {}", e))?;
+                let status = models
+                    .iter()
+                    .find(|m| m.name == selection.model)
+                    .map(|m| &m.status);
+                check_whisper_model_ready(&selection.model, status)?;
+                if engine.is_model_loaded().await {
+                    engine.unload_model().await;
                 }
-                engine.unload_model().await;
+                engine.load_model(&selection.model).await.map_err(|e| {
+                    format!("Failed to load Whisper model '{}': {}", selection.model, e)
+                })?;
+                info!("Whisper model '{}' ready for live transcription", selection.model);
             }
-            load_whisper_model(&engine, &selection.model).await?;
-            Ok(TranscriptionEngine::Whisper(engine))
+            TranscriptionEngine::Whisper(engine)
         }
-        other => Err(format!("Unsupported live transcription provider: {}", other)),
-    }
+        other => return Err(format!("Unsupported live transcription provider: {}", other)),
+    };
+
+    LOCAL_ENGINE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(selection, engine.clone());
+    Ok(engine)
 }
 
 /// Selection describing an engine produced by `get_or_init_transcription_engine`
@@ -552,5 +648,71 @@ pub async fn selection_for_legacy_engine(
             model,
             language,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::transcription::live_slot::test_support::FakeProvider;
+    use crate::whisper_engine::ModelStatus;
+    use std::sync::Mutex;
+
+    fn local(provider: &str, model: &str, language: TranscriptLanguage) -> EngineSelection {
+        EngineSelection { provider: provider.to_string(), model: model.to_string(), language }
+    }
+
+    fn fake_engine(loaded_model: &'static str) -> TranscriptionEngine {
+        TranscriptionEngine::Provider(Arc::new(FakeProvider::new(loaded_model)))
+    }
+
+    #[test]
+    fn cache_key_is_provider_and_model_only() {
+        let a = local(PROVIDER_LOCAL_WHISPER, "small", TranscriptLanguage::Ar);
+        let b = local(PROVIDER_LOCAL_WHISPER, "small", TranscriptLanguage::En);
+        let c = local(PROVIDER_LOCAL_WHISPER, "large-v3", TranscriptLanguage::Ar);
+        let d = local(PROVIDER_PARAKEET, "small", TranscriptLanguage::En);
+        assert_eq!(LocalEngineCache::key(&a), LocalEngineCache::key(&b));
+        assert_ne!(LocalEngineCache::key(&a), LocalEngineCache::key(&c));
+        assert_ne!(LocalEngineCache::key(&a), LocalEngineCache::key(&d));
+    }
+
+    #[tokio::test]
+    async fn cache_reuses_same_selection_and_misses_other_models() {
+        let cache = Mutex::new(LocalEngineCache::default());
+        let sel = local(PROVIDER_LOCAL_WHISPER, "fake-small", TranscriptLanguage::Ar);
+        assert!(lookup_cached_engine(&cache, &sel).await.is_none());
+        cache.lock().unwrap().insert(&sel, fake_engine("fake-small"));
+
+        // Re-enabling, or re-selecting with another language, reuses the engine.
+        let again = local(PROVIDER_LOCAL_WHISPER, "fake-small", TranscriptLanguage::ArEn);
+        assert!(lookup_cached_engine(&cache, &again).await.is_some());
+        let other = local(PROVIDER_LOCAL_WHISPER, "fake-large", TranscriptLanguage::Ar);
+        assert!(lookup_cached_engine(&cache, &other).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn cache_evicts_entry_whose_engine_now_holds_another_model() {
+        let cache = Mutex::new(LocalEngineCache::default());
+        let sel = local(PROVIDER_LOCAL_WHISPER, "fake-small", TranscriptLanguage::En);
+        // The shared engine was since reloaded with a different model elsewhere.
+        cache.lock().unwrap().insert(&sel, fake_engine("fake-large"));
+        assert!(lookup_cached_engine(&cache, &sel).await.is_none());
+        assert!(cache.lock().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn whisper_model_must_be_downloaded_no_silent_fallback() {
+        assert!(check_whisper_model_ready("small", Some(&ModelStatus::Available)).is_ok());
+        for status in [
+            None,
+            Some(ModelStatus::Missing),
+            Some(ModelStatus::Downloading { progress: 40 }),
+            Some(ModelStatus::Error("bad".into())),
+            Some(ModelStatus::Corrupted { file_size: 1, expected_min_size: 2 }),
+        ] {
+            let err = check_whisper_model_ready("large-v3", status.as_ref()).unwrap_err();
+            assert!(err.contains("large-v3"), "error must name the model: {}", err);
+        }
     }
 }

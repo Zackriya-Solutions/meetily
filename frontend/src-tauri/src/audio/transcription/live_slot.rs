@@ -25,33 +25,35 @@ impl LiveState {
     }
 }
 
-/// Recording-relative ranges during which live transcription was off.
+/// Recording-relative ranges covered by chunks the worker dropped. Consecutive
+/// drops merge into one range (including silence between them); the next
+/// chunk handed to an engine closes the range.
 #[derive(Debug, Default)]
 struct GapTracker {
     closed: Vec<(f64, f64)>,
-    open_since: Option<f64>,
+    open: Option<(f64, f64)>,
 }
 
 impl GapTracker {
-    fn open(&mut self, at: f64) {
-        if self.open_since.is_none() {
-            self.open_since = Some(at);
-        }
+    fn dropped(&mut self, start: f64, end: f64) {
+        self.open = Some(match self.open {
+            Some((s, e)) => (s.min(start), e.max(end)),
+            None => (start, end),
+        });
     }
 
-    fn close(&mut self, at: f64) {
-        if let Some(start) = self.open_since.take() {
-            if at > start {
-                self.closed.push((start, at));
-            }
+    fn transcribed(&mut self) {
+        if let Some(range) = self.open.take() {
+            self.closed.push(range);
         }
     }
 
     fn ranges(&self, end: f64) -> Vec<(f64, f64)> {
         let mut ranges = self.closed.clone();
-        if let Some(start) = self.open_since {
-            if end > start {
-                ranges.push((start, end));
+        if let Some((s, e)) = self.open {
+            let e = e.min(end);
+            if e > s {
+                ranges.push((s, e));
             }
         }
         ranges
@@ -67,19 +69,20 @@ pub struct LiveEngineSlot {
 }
 
 impl LiveEngineSlot {
-    /// A slot that starts off at audio time 0.0.
+    /// A slot that starts off.
     pub fn new_off() -> Self {
-        let mut gaps = GapTracker::default();
-        gaps.open(0.0);
         Self {
             state: Arc::new(RwLock::new(LiveState::Off)),
-            gaps: Arc::new(Mutex::new(gaps)),
+            gaps: Arc::new(Mutex::new(GapTracker::default())),
             local_model_loaded: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    /// Replace the live state. Off ranges are recorded at `at_audio_time`
-    /// (seconds from recording start). Switching engines records no gap.
+    /// Replace the live state; takes effect for the next chunk the worker
+    /// dequeues. Untranscribed ranges are not derived from `at_audio_time`
+    /// but from the chunks the worker actually drops (see `record_dropped`),
+    /// so a backlog queued before an Off switch is still covered. The
+    /// parameter is kept for logging and for callers that record switches.
     pub async fn set(&self, next: LiveState, at_audio_time: f64) {
         let mut state = self.state.write().await;
         if let LiveState::On { selection, .. } = &next {
@@ -87,14 +90,11 @@ impl LiveEngineSlot {
                 self.local_model_loaded.store(true, Ordering::SeqCst);
             }
         }
-        {
-            let mut gaps = self.gaps.lock().unwrap_or_else(|e| e.into_inner());
-            match (state.is_on(), next.is_on()) {
-                (true, false) => gaps.open(at_audio_time),
-                (false, true) => gaps.close(at_audio_time),
-                _ => {}
-            }
-        }
+        log::debug!(
+            "live transcription slot set on={} at_audio_time={:.2}",
+            next.is_on(),
+            at_audio_time
+        );
         *state = next;
     }
 
@@ -106,12 +106,23 @@ impl LiveEngineSlot {
         }
     }
 
-    /// Off ranges so far; an open range is closed at `end_audio_time`.
+    /// Ranges covered by dropped chunks; an open range is clamped to
+    /// `end_audio_time`. Query after the worker has drained for a final answer.
     pub fn untranscribed_ranges(&self, end_audio_time: f64) -> Vec<(f64, f64)> {
         self.gaps
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .ranges(end_audio_time)
+    }
+
+    /// Worker: a chunk spanning [start, end) was dropped (live off).
+    pub(crate) fn record_dropped(&self, start: f64, end: f64) {
+        self.gaps.lock().unwrap_or_else(|e| e.into_inner()).dropped(start, end);
+    }
+
+    /// Worker: a chunk was handed to an engine; closes any open range.
+    pub(crate) fn record_transcribed(&self) {
+        self.gaps.lock().unwrap_or_else(|e| e.into_inner()).transcribed();
     }
 
     /// True once any local (non-cloud) engine has been put in the slot.
@@ -181,7 +192,7 @@ pub(crate) mod test_support {
 
     pub fn chunk(id: u64) -> AudioChunk {
         AudioChunk {
-            data: vec![id as f32; 1600],
+            data: vec![id as f32; 16000], // 1.0 s at 16 kHz: chunk id spans [id, id + 1)
             sample_rate: 16000,
             timestamp: id as f64,
             chunk_id: id,
@@ -214,44 +225,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn new_off_slot_has_no_engine_and_open_gap_from_zero() {
+    async fn new_off_slot_has_no_engine_and_no_ranges() {
         let slot = LiveEngineSlot::new_off();
         assert!(slot.current().await.is_none());
-        assert_eq!(slot.untranscribed_ranges(5.0), vec![(0.0, 5.0)]);
+        assert!(slot.untranscribed_ranges(5.0).is_empty());
         assert!(!slot.ever_loaded_local_model());
     }
 
     #[tokio::test]
-    async fn on_at_start_records_no_gap() {
+    async fn set_alone_records_no_range() {
+        // Ranges come from chunks actually dropped, not from toggle times.
         let slot = LiveEngineSlot::new_off();
         slot.set(on("parakeet"), 0.0).await;
+        slot.set(LiveState::Off, 4.0).await;
+        slot.set(on("parakeet"), 7.5).await;
         let (selection, _engine) = slot.current().await.expect("on");
         assert_eq!(selection.provider, "parakeet");
         assert!(slot.untranscribed_ranges(10.0).is_empty());
     }
 
-    #[tokio::test]
-    async fn off_then_on_records_closed_range_and_open_tail() {
+    #[test]
+    fn consecutive_drops_merge_and_transcribed_chunk_closes_range() {
         let slot = LiveEngineSlot::new_off();
-        slot.set(on("parakeet"), 0.0).await;
-        slot.set(LiveState::Off, 4.0).await;
-        slot.set(on("parakeet"), 7.5).await;
-        slot.set(LiveState::Off, 12.0).await;
-        assert!(slot.current().await.is_none());
-        assert_eq!(slot.untranscribed_ranges(20.0), vec![(4.0, 7.5), (12.0, 20.0)]);
-        // Query does not mutate the open gap.
-        assert_eq!(slot.untranscribed_ranges(25.0), vec![(4.0, 7.5), (12.0, 25.0)]);
+        slot.record_dropped(1.0, 2.0);
+        slot.record_dropped(2.0, 3.0);
+        slot.record_dropped(4.0, 5.0); // silence between drops stays inside the range
+        slot.record_transcribed();
+        slot.record_transcribed();
+        slot.record_dropped(8.0, 9.0);
+        assert_eq!(slot.untranscribed_ranges(20.0), vec![(1.0, 5.0), (8.0, 9.0)]);
+        // Query does not mutate the open range.
+        assert_eq!(slot.untranscribed_ranges(20.0), vec![(1.0, 5.0), (8.0, 9.0)]);
     }
 
-    #[tokio::test]
-    async fn switching_engine_or_repeating_off_records_nothing_extra() {
+    #[test]
+    fn open_range_is_clamped_to_end_time() {
         let slot = LiveEngineSlot::new_off();
-        slot.set(on("deepgram"), 0.0).await;
-        slot.set(on("parakeet"), 3.0).await;
-        assert!(slot.untranscribed_ranges(5.0).is_empty());
-        slot.set(LiveState::Off, 5.0).await;
-        slot.set(LiveState::Off, 6.0).await;
-        assert_eq!(slot.untranscribed_ranges(8.0), vec![(5.0, 8.0)]);
+        slot.record_dropped(3.0, 6.0);
+        assert_eq!(slot.untranscribed_ranges(5.0), vec![(3.0, 5.0)]);
     }
 
     #[tokio::test]
