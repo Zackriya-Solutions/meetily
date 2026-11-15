@@ -10,6 +10,7 @@ pub mod worker;
 pub mod engine_selection;
 pub mod live_slot;
 pub mod live_control;
+pub mod cloud;
 
 // Re-export commonly used types
 pub use provider::{TranscriptionError, TranscriptionProvider, TranscriptResult};
@@ -17,7 +18,7 @@ pub use whisper_provider::WhisperProvider;
 pub use parakeet_provider::ParakeetProvider;
 pub use engine::{
     TranscriptionEngine,
-    validate_transcription_model_ready,
+    validate_selection_ready,
     get_or_init_transcription_engine,
     get_or_init_whisper,
     init_engine_for

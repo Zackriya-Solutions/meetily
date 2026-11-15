@@ -56,98 +56,67 @@ impl TranscriptionEngine {
 // MODEL VALIDATION AND INITIALIZATION
 // ============================================================================
 
-/// Validate that transcription models (Whisper or Parakeet) are ready before starting recording
-pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    // Check transcript configuration to determine which engine to validate
-    let config = match crate::api::api::api_get_transcript_config(
-        app.clone(),
-        app.clone().state(),
-        None,
+/// Cloud readiness gate, in order: key present, then consent present.
+/// Pure so it is unit-testable; returns the key to build the provider with.
+pub(crate) fn check_cloud_ready(
+    selection: &EngineSelection,
+    api_key: Option<String>,
+    consent: bool,
+) -> Result<String, String> {
+    let key = api_key
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "No API key is set for {}. Add one in the transcription settings.",
+                selection.provider
+            )
+        })?;
+    if !consent {
+        return Err(format!(
+            "Cloud transcription with {} needs your consent before audio is sent to it.",
+            selection.provider
+        ));
+    }
+    Ok(key)
+}
+
+/// Read the stored key and consent for a cloud selection and run the gate.
+async fn load_cloud_credentials<R: Runtime>(
+    app: &AppHandle<R>,
+    selection: &EngineSelection,
+) -> Result<String, String> {
+    let state = app
+        .try_state::<crate::state::AppState>()
+        .ok_or("App state not available")?;
+    let pool = state.db_manager.pool();
+    let api_key = crate::database::repositories::setting::SettingsRepository::get_transcript_api_key(
+        pool,
+        &selection.provider,
     )
     .await
-    {
-        Ok(Some(config)) => {
-            info!(
-                "📝 Found transcript config - provider: {}, model: {}",
-                config.provider, config.model
-            );
-            config
-        }
-        Ok(None) => {
-            info!("📝 No transcript config found, defaulting to parakeet");
-            crate::api::api::TranscriptConfig {
-                provider: "parakeet".to_string(),
-                model: crate::config::DEFAULT_PARAKEET_MODEL.to_string(),
-                api_key: None,
-            }
-        }
-        Err(e) => {
-            warn!("⚠️ Failed to get transcript config: {}, defaulting to parakeet", e);
-            crate::api::api::TranscriptConfig {
-                provider: "parakeet".to_string(),
-                model: crate::config::DEFAULT_PARAKEET_MODEL.to_string(),
-                api_key: None,
-            }
-        }
-    };
+    .map_err(|e| format!("Failed to read API key: {}", e))?;
+    let settings = super::engine_selection::load_engine_settings(pool).await?;
+    let consent = settings
+        .cloud_consent
+        .get(&selection.provider)
+        .copied()
+        .unwrap_or(false);
+    check_cloud_ready(selection, api_key, consent)
+}
 
-    // Validate based on provider
-    match config.provider.as_str() {
-        "localWhisper" => {
-            info!("🔍 Validating Whisper model...");
-            // Ensure whisper engine is initialized first
-            if let Err(init_error) = crate::whisper_engine::commands::whisper_init().await {
-                warn!("❌ Failed to initialize Whisper engine: {}", init_error);
-                return Err(format!(
-                    "Failed to initialize speech recognition: {}",
-                    init_error
-                ));
-            }
-
-            // Call the whisper validation command with config support
-            match crate::whisper_engine::commands::whisper_validate_model_ready_with_config(app).await {
-                Ok(model_name) => {
-                    info!("✅ Whisper model validation successful: {} is ready", model_name);
-                    Ok(())
-                }
-                Err(e) => {
-                    warn!("❌ Whisper model validation failed: {}", e);
-                    Err(e)
-                }
-            }
-        }
-        "parakeet" => {
-            info!("🔍 Validating Parakeet model...");
-            // Ensure parakeet engine is initialized first
-            if let Err(init_error) = crate::parakeet_engine::commands::parakeet_init().await {
-                warn!("❌ Failed to initialize Parakeet engine: {}", init_error);
-                return Err(format!(
-                    "Failed to initialize Parakeet speech recognition: {}",
-                    init_error
-                ));
-            }
-
-            // Use the validation command that includes auto-discovery and loading
-            // This matches the Whisper behavior for consistency
-            match crate::parakeet_engine::commands::parakeet_validate_model_ready_with_config(app).await {
-                Ok(model_name) => {
-                    info!("✅ Parakeet model validation successful: {} is ready", model_name);
-                    Ok(())
-                }
-                Err(e) => {
-                    warn!("❌ Parakeet model validation failed: {}", e);
-                    Err(e)
-                }
-            }
-        }
-        other => {
-            warn!("❌ Unsupported transcription provider for local recording: {}", other);
-            Err(format!(
-                "Provider '{}' is not supported for local transcription. Please select 'localWhisper' or 'parakeet'.",
-                other
-            ))
-        }
+/// Check that `selection` can start: valid, and for cloud providers a stored
+/// key plus the user's consent. Local model readiness is checked strictly by
+/// `init_engine_for` when the engine is loaded.
+pub async fn validate_selection_ready<R: Runtime>(
+    app: &AppHandle<R>,
+    selection: &EngineSelection,
+) -> Result<(), String> {
+    selection.validate()?;
+    if selection.is_cloud() {
+        load_cloud_credentials(app, selection).await?;
     }
+    Ok(())
 }
 
 /// Get or initialize the appropriate transcription engine based on provider configuration
@@ -535,17 +504,18 @@ pub(crate) fn check_whisper_model_ready(
 /// Unlike `get_or_init_transcription_engine`, this ignores the global
 /// transcript config. Local engines are cached by (provider, model), so
 /// re-enabling or re-selecting the same engine does not reload the model.
-/// Cloud providers are not supported yet.
+/// Cloud providers are built per call (cheap, nothing to load) after the key
+/// and consent gate; they are not cached.
 pub async fn init_engine_for<R: Runtime>(
-    _app: &AppHandle<R>,
+    app: &AppHandle<R>,
     selection: &EngineSelection,
 ) -> Result<TranscriptionEngine, String> {
     selection.validate()?;
     if selection.is_cloud() {
-        return Err(format!(
-            "Cloud provider '{}' is not available for live transcription yet",
-            selection.provider
-        ));
+        let api_key = load_cloud_credentials(app, selection).await?;
+        // Consent was just verified from the stored settings.
+        let provider = super::cloud::CloudProvider::from_selection(selection, api_key, true)?;
+        return Ok(TranscriptionEngine::Provider(Arc::new(provider)));
     }
     if let Some(engine) = lookup_cached_engine(&LOCAL_ENGINE_CACHE, selection).await {
         return Ok(engine);
@@ -668,6 +638,18 @@ mod tests {
         cache.lock().unwrap().insert(&sel, fake_engine("fake-large"));
         assert!(lookup_cached_engine(&cache, &sel).await.is_none());
         assert!(cache.lock().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn cloud_gate_requires_key_then_consent() {
+        let sel = local("deepgram", "nova-3", TranscriptLanguage::ArEn);
+        assert!(check_cloud_ready(&sel, None, true).unwrap_err().contains("API key"));
+        assert!(check_cloud_ready(&sel, Some("  ".into()), true).unwrap_err().contains("API key"));
+        // Key missing wins over missing consent (key is the first thing to fix).
+        assert!(check_cloud_ready(&sel, None, false).unwrap_err().contains("API key"));
+        let err = check_cloud_ready(&sel, Some("k".into()), false).unwrap_err();
+        assert!(err.contains("consent"), "{err}");
+        assert_eq!(check_cloud_ready(&sel, Some(" k ".into()), true).unwrap(), "k");
     }
 
     #[test]

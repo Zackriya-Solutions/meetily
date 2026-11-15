@@ -9,8 +9,8 @@ use super::live_slot::LiveEngineChange;
 /// Decide whether live transcription may move from `current` (the slot's
 /// selection, `None` = off) to `next`. Runs before any engine is initialised.
 ///
-/// - `next` is validated first, then cloud providers are refused until the
-///   cloud engines exist.
+/// - `next` is validated first. Cloud providers pass here; their key and
+///   consent are checked when the engine is built (`init_engine_for`).
 /// - While live is On with a local engine, that same local provider may not
 ///   switch to another model. The local engines are process-wide singletons:
 ///   loading another model would unload the one the worker's current snapshot
@@ -27,12 +27,6 @@ pub fn check_live_switch(
         return Ok(());
     };
     next.validate()?;
-    if next.is_cloud() {
-        return Err(format!(
-            "Cloud engines not available yet ('{}'). Choose a local engine for live transcription.",
-            next.provider
-        ));
-    }
     if let Some(current) = current {
         if !current.is_cloud() && current.provider == next.provider && current.model != next.model {
             return Err(format!(
@@ -105,16 +99,15 @@ mod tests {
     }
 
     #[test]
-    fn switch_rejects_cloud_selection_until_cloud_engines_exist() {
+    fn switch_accepts_cloud_selection_and_defers_key_consent_to_engine_init() {
         let cloud = sel("deepgram", "nova-3", TranscriptLanguage::ArEn);
-        let err = check_live_switch(None, Some(&cloud)).unwrap_err();
-        assert!(err.contains("not available yet"), "{err}");
-        let err = check_live_switch(Some(&parakeet()), Some(&cloud)).unwrap_err();
-        assert!(err.contains("not available yet"), "{err}");
+        assert!(check_live_switch(None, Some(&cloud)).is_ok());
+        assert!(check_live_switch(Some(&parakeet()), Some(&cloud)).is_ok());
+        assert!(check_live_switch(Some(&cloud), Some(&whisper("small"))).is_ok());
     }
 
     #[test]
-    fn switch_validates_selection_before_cloud_check() {
+    fn switch_validates_selection() {
         let unknown = sel("acme", "x", TranscriptLanguage::En);
         let err = check_live_switch(None, Some(&unknown)).unwrap_err();
         assert!(err.contains("Unknown transcription provider"), "{err}");

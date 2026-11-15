@@ -1,0 +1,358 @@
+// audio/transcription/cloud/mod.rs
+//
+// Shared cloud transcription core. A `CloudProvider` is built per session from
+// an EngineSelection plus the stored API key and the user's consent, and plugs
+// into the existing `TranscriptionProvider` trait.
+
+pub mod deepgram;
+pub mod http;
+pub mod wav;
+
+use async_trait::async_trait;
+use std::time::Instant;
+
+use super::engine_selection::{EngineSelection, TranscriptLanguage};
+use super::provider::{TranscriptResult, TranscriptionError, TranscriptionProvider};
+
+pub use http::{classify, CloudErrorKind};
+pub use wav::encode_wav_16k_mono;
+
+/// Supported cloud vendors. Add a variant plus an adapter module per vendor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudKind {
+    Deepgram,
+}
+
+impl CloudKind {
+    pub fn from_provider_id(id: &str) -> Option<Self> {
+        match id {
+            "deepgram" => Some(Self::Deepgram),
+            _ => None,
+        }
+    }
+
+    /// Stable id: matches the provider id in settings and the key store.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Deepgram => "deepgram",
+        }
+    }
+
+    pub fn default_base_url(&self) -> &'static str {
+        match self {
+            Self::Deepgram => deepgram::DEFAULT_BASE_URL,
+        }
+    }
+}
+
+// Deliberately no Debug derive: the struct holds the API key.
+pub struct CloudProvider {
+    kind: CloudKind,
+    client: reqwest::Client,
+    base_url: String,
+    api_key: String,
+    model: String,
+    language: TranscriptLanguage,
+}
+
+impl CloudProvider {
+    /// `consent == false` refuses to build: audio must never leave the device
+    /// without the user's explicit per-provider consent.
+    pub fn new(
+        kind: CloudKind,
+        base_url: Option<String>,
+        api_key: String,
+        model: String,
+        language: TranscriptLanguage,
+        consent: bool,
+    ) -> Result<Self, String> {
+        if !consent {
+            return Err(format!(
+                "Cloud transcription with {} needs your consent before audio is sent to it.",
+                kind.as_str()
+            ));
+        }
+        if api_key.trim().is_empty() {
+            return Err(format!("No API key is set for {}.", kind.as_str()));
+        }
+        Ok(Self {
+            kind,
+            client: http::build_client()?,
+            base_url: base_url
+                .unwrap_or_else(|| kind.default_base_url().to_string())
+                .trim_end_matches('/')
+                .to_string(),
+            api_key: api_key.trim().to_string(),
+            model,
+            language,
+        })
+    }
+
+    /// Build from a session selection; the language comes from the selection.
+    pub fn from_selection(
+        selection: &EngineSelection,
+        api_key: String,
+        consent: bool,
+    ) -> Result<Self, String> {
+        selection.validate()?;
+        let kind = CloudKind::from_provider_id(&selection.provider).ok_or_else(|| {
+            format!("Cloud provider '{}' is not supported yet", selection.provider)
+        })?;
+        Self::new(kind, None, api_key, selection.model.clone(), selection.language, consent)
+    }
+
+    async fn transcribe_deepgram(&self, wav: Vec<u8>) -> Result<TranscriptResult, TranscriptionError> {
+        let url = format!("{}/v1/listen", self.base_url);
+        let started = Instant::now();
+        let response = self
+            .client
+            .post(url)
+            .query(&deepgram::query_params(&self.model, self.language))
+            .header("Authorization", deepgram::auth_header(&self.api_key))
+            .header("Content-Type", "audio/wav")
+            .body(wav)
+            .send()
+            .await
+            .map_err(|e| http::transport_error(self.kind, &e))?;
+        let status = response.status();
+        perf_debug!(
+            "cloud {} status={} latency_ms={}",
+            self.kind.as_str(),
+            status.as_u16(),
+            started.elapsed().as_millis()
+        );
+        if !status.is_success() {
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            return Err(http::status_error(self.kind, status.as_u16(), retry_after.as_deref()));
+        }
+        let body = response
+            .bytes()
+            .await
+            .map_err(|e| http::transport_error(self.kind, &e))?;
+        let (text, confidence) =
+            deepgram::parse_response(&body).ok_or_else(|| http::parse_error(self.kind))?;
+        Ok(TranscriptResult { text, confidence, is_partial: false })
+    }
+}
+
+#[async_trait]
+impl TranscriptionProvider for CloudProvider {
+    /// The per-call `language` hint is ignored: the worker passes a Whisper
+    /// hint ("ar" for mixed ar-en), but cloud adapters need the full selection
+    /// language, which this provider carries from construction.
+    async fn transcribe(
+        &self,
+        audio: Vec<f32>,
+        _language: Option<String>,
+    ) -> Result<TranscriptResult, TranscriptionError> {
+        let wav = encode_wav_16k_mono(&audio);
+        match self.kind {
+            CloudKind::Deepgram => self.transcribe_deepgram(wav).await,
+        }
+    }
+
+    async fn is_model_loaded(&self) -> bool {
+        true
+    }
+
+    async fn get_current_model(&self) -> Option<String> {
+        Some(self.model.clone())
+    }
+
+    fn provider_name(&self) -> &'static str {
+        match self.kind {
+            CloudKind::Deepgram => "Deepgram (cloud)",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const KEY: &str = "sk-test-SECRET-123";
+
+    fn provider(server: &MockServer, language: TranscriptLanguage, consent: bool) -> Result<CloudProvider, String> {
+        CloudProvider::new(
+            CloudKind::Deepgram,
+            Some(server.uri()),
+            KEY.to_string(),
+            "nova-3".to_string(),
+            language,
+            consent,
+        )
+    }
+
+    fn ok_body() -> serde_json::Value {
+        serde_json::json!({"results":{"channels":[{"alternatives":[
+            {"transcript":"مرحبا hello","confidence":0.93}]}]}})
+    }
+
+    #[tokio::test]
+    async fn sends_expected_request_and_parses_text() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/listen"))
+            .and(header("Authorization", format!("Token {}", KEY).as_str()))
+            .and(header("Content-Type", "audio/wav"))
+            .and(query_param("model", "nova-3"))
+            .and(query_param("language", "multi"))
+            .and(query_param("smart_format", "true"))
+            .and(query_param("punctuate", "true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ok_body()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let p = provider(&server, TranscriptLanguage::ArEn, true).unwrap();
+        // The per-call hint must not override the selection language.
+        let result = p.transcribe(vec![0.1f32; 16_000], Some("ar".into())).await.unwrap();
+        assert_eq!(result.text, "مرحبا hello");
+        assert_eq!(result.confidence, Some(0.93));
+        assert!(!result.is_partial);
+
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        let hints: Vec<String> = reqs[0]
+            .url
+            .query_pairs()
+            .filter(|(k, _)| k == "language_hint")
+            .map(|(_, v)| v.into_owned())
+            .collect();
+        assert_eq!(hints, vec!["ar", "en"]);
+        assert_eq!(reqs[0].body.len(), 32_044);
+        assert_eq!(&reqs[0].body[0..4], b"RIFF");
+    }
+
+    #[tokio::test]
+    async fn single_language_params() {
+        for (lang, code) in [(TranscriptLanguage::Ar, "ar"), (TranscriptLanguage::En, "en")] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(query_param("language", code))
+                .respond_with(ResponseTemplate::new(200).set_body_json(ok_body()))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let p = provider(&server, lang, true).unwrap();
+            p.transcribe(vec![0.0; 1600], None).await.unwrap();
+            let reqs = server.received_requests().await.unwrap();
+            assert!(!reqs[0].url.query_pairs().any(|(k, _)| k == "language_hint"));
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_error_is_classified_and_not_retried() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("bad key"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let p = provider(&server, TranscriptLanguage::En, true).unwrap();
+        let err = p.transcribe(vec![0.0; 1600], None).await.unwrap_err();
+        assert_eq!(classify(&err), CloudErrorKind::Auth);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rate_limit_classified_with_retry_after() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "2"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let p = provider(&server, TranscriptLanguage::En, true).unwrap();
+        let err = p.transcribe(vec![0.0; 1600], None).await.unwrap_err();
+        assert_eq!(classify(&err), CloudErrorKind::RateLimited { retry_after_ms: Some(2000) });
+    }
+
+    #[tokio::test]
+    async fn server_error_is_transient_and_bad_body_is_other() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let p = provider(&server, TranscriptLanguage::En, true).unwrap();
+        let err = p.transcribe(vec![0.0; 1600], None).await.unwrap_err();
+        assert_eq!(classify(&err), CloudErrorKind::Transient);
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+            .mount(&server)
+            .await;
+        let p = provider(&server, TranscriptLanguage::En, true).unwrap();
+        let err = p.transcribe(vec![0.0; 1600], None).await.unwrap_err();
+        assert_eq!(classify(&err), CloudErrorKind::Other);
+    }
+
+    #[tokio::test]
+    async fn refuses_without_consent() {
+        let server = MockServer::start().await;
+        let err = provider(&server, TranscriptLanguage::En, false).err().unwrap();
+        assert!(err.contains("consent"), "{err}");
+        assert!(!err.contains(KEY));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn rejects_empty_key() {
+        let r = CloudProvider::new(
+            CloudKind::Deepgram, None, "  ".into(), "nova-3".into(), TranscriptLanguage::En, true,
+        );
+        assert!(r.is_err());
+    }
+
+    #[tokio::test]
+    async fn api_key_never_in_error_strings() {
+        // Every error class, via real responses, plus a transport failure.
+        for (status, retry) in [(401, None), (403, None), (429, Some("1")), (500, None), (400, None)] {
+            let server = MockServer::start().await;
+            let mut t = ResponseTemplate::new(status).set_body_string(KEY);
+            if let Some(r) = retry {
+                t = t.insert_header("Retry-After", r);
+            }
+            Mock::given(method("POST")).respond_with(t).mount(&server).await;
+            let p = provider(&server, TranscriptLanguage::En, true).unwrap();
+            let err = p.transcribe(vec![0.0; 1600], None).await.unwrap_err();
+            assert!(!err.to_string().contains(KEY), "{err}");
+            assert!(!format!("{err:?}").contains(KEY), "{err:?}");
+        }
+        // Connection refused (nothing listening) must not leak the key either.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let p = CloudProvider::new(
+            CloudKind::Deepgram,
+            Some(format!("http://127.0.0.1:{port}")),
+            KEY.to_string(),
+            "nova-3".to_string(),
+            TranscriptLanguage::En,
+            true,
+        )
+        .unwrap();
+        let err = p.transcribe(vec![0.0; 1600], None).await.unwrap_err();
+        assert_eq!(classify(&err), CloudErrorKind::Transient);
+        assert!(!err.to_string().contains(KEY));
+    }
+
+    #[test]
+    fn from_selection_uses_selection_language_and_validates() {
+        let sel = EngineSelection {
+            provider: "deepgram".into(),
+            model: "nova-3".into(),
+            language: TranscriptLanguage::ArEn,
+        };
+        assert!(CloudProvider::from_selection(&sel, KEY.into(), true).is_ok());
+        assert!(CloudProvider::from_selection(&sel, KEY.into(), false).is_err());
+        let other = EngineSelection { provider: "speechmatics".into(), ..sel };
+        assert!(CloudProvider::from_selection(&other, KEY.into(), true).is_err());
+    }
+}
