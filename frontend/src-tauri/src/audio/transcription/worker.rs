@@ -209,8 +209,15 @@ impl<R: Runtime> EventSink for AppHandle<R> {
 /// Production wraps `init_engine_for`; tests inject fakes.
 #[async_trait]
 pub(crate) trait FallbackEngineFactory: Send + Sync + 'static {
+    /// Serialises the fallback with user engine switches (they share the
+    /// local engine singletons). The worker holds the guard from re-checking
+    /// the slot until the swap, so a user switch is never undone and its
+    /// model is never unloaded by a fallback init.
+    async fn lock(&self) -> FallbackGuard;
     async fn build(&self, selection: &EngineSelection) -> Result<TranscriptionEngine, String>;
 }
+
+pub(crate) type FallbackGuard = Box<dyn Send>;
 
 fn language_wire(language: TranscriptLanguage) -> String {
     match serde_json::to_value(language) {
@@ -231,15 +238,18 @@ pub fn start_transcription_task<R: Runtime>(
     tokio::spawn(run_transcription_pipeline(app, transcription_receiver, slot, fallback))
 }
 
-/// Production fallback: serialised with user toggles and stop's fence by the
-/// engine lifecycle lock (both touch the shared local engine singletons);
-/// reuses a cached local engine when the same model is already loaded.
+/// Production fallback: `lock` is the engine lifecycle lock (serialises with
+/// user toggles and stop's fence); `build` reuses a cached local engine when
+/// the same model is already loaded.
 struct AppFallbackFactory<R: Runtime>(AppHandle<R>);
 
 #[async_trait]
 impl<R: Runtime> FallbackEngineFactory for AppFallbackFactory<R> {
+    async fn lock(&self) -> FallbackGuard {
+        Box::new(crate::audio::common::acquire_engine_lifecycle_lock().await)
+    }
+
     async fn build(&self, selection: &EngineSelection) -> Result<TranscriptionEngine, String> {
-        let _engine_lifecycle_guard = crate::audio::common::acquire_engine_lifecycle_lock().await;
         crate::ensure_onnx_runtime_available()
             .map_err(|error| format!("Speech recognition runtime unavailable: {error:#}"))?;
         super::engine::init_engine_for(&self.0, selection).await
@@ -317,7 +327,6 @@ pub(crate) async fn run_transcription_pipeline<S: EventSink>(
                                 selection,
                                 result: (transcript, confidence_opt, is_partial),
                             } => {
-                                slot_clone.record_transcribed();
                                 fallback_unavailable_warned = false;
                                 if let Some(confidence) = confidence_opt {
                                     stats.confidence_total += confidence as f64;
@@ -365,6 +374,7 @@ pub(crate) async fn run_transcription_pipeline<S: EventSink>(
                                         .map(|payload| sink_clone.emit_json("transcript-update", payload))
                                         .unwrap_or(false);
                                     if emitted {
+                                        slot_clone.record_transcribed();
                                         stats.emitted += 1;
                                         #[cfg(debug_assertions)]
                                         if should_log_transcript_snippet(stats.emitted) {
@@ -375,15 +385,26 @@ pub(crate) async fn run_transcription_pipeline<S: EventSink>(
                                             );
                                         }
                                     } else {
+                                        // The text never reached the transcript:
+                                        // keep the chunk inside a range.
                                         stats.record_failure(WorkerFailureCategory::TranscriptUpdateEmit);
+                                        slot_clone.record_dropped(
+                                            chunk_timestamp,
+                                            chunk_timestamp + chunk_duration,
+                                        );
                                     }
                                 } else {
+                                    slot_clone.record_transcribed();
                                     stats.empty += 1;
                                 }
                             }
                             ChunkOutcome::TooShort => {
                                 slot_clone.record_transcribed();
                                 stats.too_short += 1;
+                            }
+                            ChunkOutcome::DroppedLiveOff => {
+                                stats.dropped_live_off += 1;
+                                slot_clone.record_dropped(chunk_timestamp, chunk_timestamp + chunk_duration);
                             }
                             ChunkOutcome::Gap(category) => {
                                 stats.record_failure(category);
@@ -571,6 +592,9 @@ enum ChunkOutcome {
     TooShort,
     /// No engine transcribed it; the caller records an untranscribed range.
     Gap(WorkerFailureCategory),
+    /// Live was turned off while the chunk was retrying: dropped like any
+    /// live-off chunk (range, no gap event).
+    DroppedLiveOff,
 }
 
 /// Transcribe one live chunk with the snapshotted engine. For cloud engines:
@@ -579,8 +603,10 @@ enum ChunkOutcome {
 /// the slot still holds `selection`. Local engines are not retried.
 ///
 /// Waits happen here, in the worker task: the receive loop keeps draining the
-/// audio channel into the work queue meanwhile. No lock is held across any
-/// await (the slot is only locked for the final compare-and-swap).
+/// audio channel into the work queue meanwhile. The slot lock is never held
+/// across an await (only for the compare-and-swap); the fallback lock (engine
+/// lifecycle lock in production) is held from the slot re-check through the
+/// fallback build and swap, not while transcribing.
 async fn transcribe_live_chunk<S: EventSink>(
     sink: &S,
     slot: &LiveEngineSlot,
@@ -630,6 +656,28 @@ async fn transcribe_live_chunk<S: EventSink>(
     }
 
     let kind = classify(&error);
+
+    // Re-check the slot under the fallback lock: if the user switched engine
+    // (or turned live off) while this chunk was retrying, keep their choice
+    // and do not build a fallback (its init could unload their model).
+    let fallback_guard = fallback.lock().await;
+    match slot.current().await {
+        Some((current, _)) if current == selection => {}
+        Some((current, current_engine)) => {
+            drop(fallback_guard);
+            info!(
+                "Live engine changed to {} while {} was failing; using it for this chunk",
+                current.provider, selection.provider
+            );
+            return match run_engine(&current_engine, samples, current.whisper_language_hint()).await {
+                Ok(result) => ChunkOutcome::Done { selection: current, result },
+                Err(TranscriptionError::AudioTooShort { .. }) => ChunkOutcome::TooShort,
+                Err(error) => ChunkOutcome::Gap(failure_category(&error)),
+            };
+        }
+        None => return ChunkOutcome::DroppedLiveOff,
+    }
+
     let fallback_selection = selection.local_fallback();
     warn!(
         "Cloud engine {} still failing ({}); falling back to {} {}",
@@ -638,6 +686,7 @@ async fn transcribe_live_chunk<S: EventSink>(
     let fallback_engine = match fallback.build(&fallback_selection).await {
         Ok(engine) => engine,
         Err(init_error) => {
+            drop(fallback_guard);
             warn!(
                 "Local fallback {} {} unavailable: {}",
                 fallback_selection.provider, fallback_selection.model, init_error
@@ -657,6 +706,8 @@ async fn transcribe_live_chunk<S: EventSink>(
         }
     };
 
+    // Still a compare-and-swap: a toggle that does not take the lock must
+    // not be overwritten either.
     let swapped = slot
         .replace_if_current(
             &selection,
@@ -667,6 +718,7 @@ async fn transcribe_live_chunk<S: EventSink>(
             chunk_start,
         )
         .await;
+    drop(fallback_guard);
     if swapped {
         info!(
             "Live transcription switched from {} to fallback {} at {:.1}s",
@@ -686,8 +738,6 @@ async fn transcribe_live_chunk<S: EventSink>(
             }),
         );
     } else {
-        // The user switched (or turned live off) while the fallback was
-        // built: keep their choice; this chunk still uses the fallback.
         info!("Live engine changed during fallback init; slot left as the user set it");
     }
 
@@ -1137,31 +1187,36 @@ fn format_recording_time(seconds: f64) -> String {
         type Builds = Arc<std::sync::Mutex<Vec<EngineSelection>>>;
 
         /// Fake fallback factory: hands out `engine` (or fails like a missing
-        /// local model) and records each requested selection. `on_build` runs
-        /// inside `build`, e.g. to simulate a user switch during the model load.
+        /// local model) and records each requested selection. `on_lock` runs
+        /// before the lock is granted, e.g. a user switch that got the
+        /// lifecycle lock first.
         struct FakeFallback {
             engine: Option<TranscriptionEngine>,
             builds: Builds,
-            on_build: Option<Box<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>>,
+            on_lock: Option<Box<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>>,
         }
 
         impl FakeFallback {
             fn ready(engine: TranscriptionEngine) -> Self {
-                Self { engine: Some(engine), builds: Default::default(), on_build: None }
+                Self { engine: Some(engine), builds: Default::default(), on_lock: None }
             }
 
             fn unavailable() -> Self {
-                Self { engine: None, builds: Default::default(), on_build: None }
+                Self { engine: None, builds: Default::default(), on_lock: None }
             }
         }
 
         #[async_trait]
         impl FallbackEngineFactory for FakeFallback {
-            async fn build(&self, selection: &EngineSelection) -> Result<TranscriptionEngine, String> {
-                self.builds.lock().unwrap().push(selection.clone());
-                if let Some(hook) = &self.on_build {
+            async fn lock(&self) -> FallbackGuard {
+                if let Some(hook) = &self.on_lock {
                     hook().await;
                 }
+                Box::new(())
+            }
+
+            async fn build(&self, selection: &EngineSelection) -> Result<TranscriptionEngine, String> {
+                self.builds.lock().unwrap().push(selection.clone());
                 self.engine
                     .clone()
                     .ok_or_else(|| "Whisper model 'large-v3-turbo' is not downloaded.".to_string())
@@ -1435,12 +1490,16 @@ fn format_recording_time(seconds: f64) -> String {
 
         #[tokio::test(start_paused = true)]
         async fn fallback_does_not_override_user_switch_during_init() {
+            // The user switches engine while the chunk is retrying; their
+            // toggle holds the lifecycle lock first. The fallback must not be
+            // built (it would unload their model) nor swapped in.
             let provider = ScriptedProvider::always_failing("deepgram", err(401, None));
             let slot = cloud_slot(provider, TranscriptLanguage::En).await;
             let (whisper, _hints) = fake_whisper();
             let mut fallback = FakeFallback::ready(whisper);
+            let builds = fallback.builds.clone();
             let user_slot = slot.clone();
-            fallback.on_build = Some(Box::new(move || {
+            fallback.on_lock = Some(Box::new(move || {
                 let slot = user_slot.clone();
                 Box::pin(async move { slot.set(on_with("fake-user", FakeProvider::new("fake-user")), 0.5).await })
             }));
@@ -1449,13 +1508,41 @@ fn format_recording_time(seconds: f64) -> String {
             h.send_and_wait(1).await;
             let seen = h.finish_all().await;
 
+            assert!(builds.lock().unwrap().is_empty(), "no fallback init after a user switch");
             assert_eq!(slot.current().await.unwrap().0.provider, "fake-user", "user choice wins");
             assert!(events_named(&seen, "live-transcription-changed").is_empty());
+            assert!(events_named(&seen, "transcription-warning").is_empty());
             let updates = Harness::updates(&seen);
             let texts: Vec<_> = updates.iter().map(|u| u.text.as_str()).collect();
-            assert_eq!(texts, vec!["chunk-0", "chunk-1"], "the failed chunk is still transcribed");
+            assert_eq!(texts, vec!["chunk-0", "chunk-1"], "the failed chunk goes to the user's engine");
+            assert_eq!(updates[0].provider.as_deref(), Some("fake-user"));
             assert_eq!(updates[1].provider.as_deref(), Some("fake-user"));
             assert!(slot.untranscribed_ranges(2.0).is_empty());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn live_turned_off_during_retry_drops_chunk_without_fallback() {
+            let provider = ScriptedProvider::always_failing("deepgram", err(503, None));
+            let slot = cloud_slot(provider, TranscriptLanguage::En).await;
+            let (whisper, _hints) = fake_whisper();
+            let mut fallback = FakeFallback::ready(whisper);
+            let builds = fallback.builds.clone();
+            let user_slot = slot.clone();
+            fallback.on_lock = Some(Box::new(move || {
+                let slot = user_slot.clone();
+                Box::pin(async move { slot.set(LiveState::Off, 0.5).await })
+            }));
+            let mut h = Harness::start_with(slot.clone(), Arc::new(fallback));
+            h.send_and_wait(0).await;
+            let seen = h.finish_all().await;
+
+            assert!(builds.lock().unwrap().is_empty());
+            assert!(slot.current().await.is_none());
+            assert!(Harness::updates(&seen).is_empty());
+            // Dropped like any live-off chunk: inside a range, no gap event.
+            assert_eq!(slot.untranscribed_ranges(1.0), vec![(0.0, 1.0)]);
+            assert!(events_named(&seen, "transcript-gap").is_empty());
+            assert!(events_named(&seen, "transcription-warning").is_empty());
         }
 
         #[tokio::test]
