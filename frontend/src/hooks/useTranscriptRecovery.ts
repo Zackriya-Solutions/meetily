@@ -174,9 +174,9 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         };
       }
 
-      // Without transcripts, saving only makes sense if the audio came back. Keep the
+      // Without transcripts, saving only makes sense if an audio file came back. Keep the
       // checkpoints otherwise: they are the only copy of the recording.
-      if (audioOnly && audioRecoveryStatus.status !== 'success' && audioRecoveryStatus.status !== 'partial') {
+      if (audioOnly && (audioRecoveryStatus.status !== 'success' || !audioRecoveryStatus.audio_file_path)) {
         throw new Error(`Could not recover the recording audio: ${audioRecoveryStatus.message || 'unknown error'}`);
       }
 

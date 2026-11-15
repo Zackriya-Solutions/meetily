@@ -17,7 +17,10 @@ const invokeMock = mock(async (cmd: string, args?: any) => {
   invokeCalls.push([cmd, args]);
   if (cmd === 'has_audio_checkpoints') return hasCheckpoints;
   if (cmd === 'recover_audio_from_checkpoints') {
-    return { status: audioStatus, chunk_count: 3, estimated_duration_seconds: 90, message: '' };
+    return {
+      status: audioStatus, chunk_count: 3, estimated_duration_seconds: 90, message: '',
+      audio_file_path: audioStatus === 'success' ? '/rec/crashed/audio.mp4' : undefined,
+    };
   }
   return undefined;
 });
@@ -86,6 +89,14 @@ describe('recovering an interrupted meeting', () => {
 
   test('no transcripts and a failed audio recovery keeps the checkpoints and saves nothing', async () => {
     audioStatus = 'failed';
+    const { error } = await recover();
+    expect(error).toBeInstanceOf(Error);
+    expect(saveMeeting).not.toHaveBeenCalled();
+    expect(invokeCalls.map(c => c[0])).not.toContain('cleanup_checkpoints');
+  });
+
+  test('no transcripts and a non-success status without a recovered file keeps the checkpoints', async () => {
+    audioStatus = 'partial';
     const { error } = await recover();
     expect(error).toBeInstanceOf(Error);
     expect(saveMeeting).not.toHaveBeenCalled();
