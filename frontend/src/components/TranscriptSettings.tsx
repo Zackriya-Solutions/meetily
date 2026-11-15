@@ -34,7 +34,10 @@ import {
 export interface TranscriptModelProps {
     provider: 'localWhisper' | 'parakeet' | 'deepgram' | 'elevenLabs' | 'groq' | 'openai';
     model: string;
+    /** Always null from `api_get_transcript_config`; kept for the save request shape. */
     apiKey?: string | null;
+    /** A key is stored for `provider`. */
+    hasApiKey?: boolean;
 }
 
 export interface TranscriptSettingsProps {

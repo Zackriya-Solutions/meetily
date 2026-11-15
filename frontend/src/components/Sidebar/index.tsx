@@ -153,7 +153,8 @@ const Sidebar: React.FC = () => {
       try {
         const data = await invoke('api_get_transcript_config') as any;
         if (data && data.provider !== null) {
-          setTranscriptModelConfig(data);
+          // Key presence only: the key never reaches the webview.
+          setTranscriptModelConfig({ provider: data.provider, model: data.model, apiKey: null, hasApiKey: data.hasApiKey === true });
         }
       } catch (error) {
         console.error('Failed to fetch transcript settings:', error);

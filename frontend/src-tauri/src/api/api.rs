@@ -100,8 +100,20 @@ pub struct GetApiKeyRequest {
 pub struct TranscriptConfig {
     pub provider: String,
     pub model: String,
+    /// Never sent to the webview (`api_get_transcript_config` returns None);
+    /// kept for the request shape and legacy callers.
     #[serde(rename = "apiKey")]
     pub api_key: Option<String>,
+    /// A key is stored for `provider` (what the UI may know).
+    #[serde(rename = "hasApiKey", default)]
+    pub has_api_key: bool,
+}
+
+/// The transcript config as the webview gets it: key presence only.
+fn transcript_config_for_ui(provider: String, model: String, api_key: Option<String>) -> TranscriptConfig {
+    let has_api_key = api_key.as_deref().is_some_and(|k| !k.trim().is_empty());
+    let _ = api_key; // never leaves Rust
+    TranscriptConfig { provider, model, api_key: None, has_api_key }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -650,11 +662,7 @@ pub async fn api_get_transcript_config<R: Runtime>(
             match SettingsRepository::get_transcript_api_key(pool, &config.provider).await {
                 Ok(api_key) => {
                     log_info!("Successfully retrieved transcript config and API key.");
-                    Ok(Some(TranscriptConfig {
-                        provider: config.provider,
-                        model: config.model,
-                        api_key,
-                    }))
+                    Ok(Some(transcript_config_for_ui(config.provider, config.model, api_key)))
                 }
                 Err(e) => {
                     log_error!(
@@ -668,11 +676,11 @@ pub async fn api_get_transcript_config<R: Runtime>(
         }
         Ok(None) => {
             log_info!("No transcript config found, returning default.");
-            Ok(Some(TranscriptConfig {
-                provider: "parakeet".to_string(),
-                model: crate::config::DEFAULT_PARAKEET_MODEL.to_string(),
-                api_key: None,
-            }))
+            Ok(Some(transcript_config_for_ui(
+                "parakeet".to_string(),
+                crate::config::DEFAULT_PARAKEET_MODEL.to_string(),
+                None,
+            )))
         }
         Err(e) => {
             log_error!("Failed to get transcript config: {}", e);
@@ -717,36 +725,6 @@ pub async fn api_save_transcript_config<R: Runtime>(
     Ok(
         serde_json::json!({ "status": "success", "message": "Transcript configuration saved successfully" }),
     )
-}
-
-#[tauri::command]
-pub async fn api_get_transcript_api_key<R: Runtime>(
-    _app: AppHandle<R>,
-    state: tauri::State<'_, AppState>,
-    provider: String,
-    _auth_token: Option<String>,
-) -> Result<String, String> {
-    log_info!(
-        "api_get_transcript_api_key called (native) for provider '{}'",
-        &provider
-    );
-    match SettingsRepository::get_transcript_api_key(&state.db_manager.pool(), &provider).await {
-        Ok(key) => {
-            log_info!(
-                "Successfully retrieved transcript API key for provider '{}'.",
-                &provider
-            );
-            Ok(key.unwrap_or_default())
-        }
-        Err(e) => {
-            log_error!(
-                "Failed to get transcript API key for provider '{}': {}",
-                &provider,
-                e
-            );
-            Err(e.to_string())
-        }
-    }
 }
 
 #[tauri::command]
@@ -1423,6 +1401,21 @@ pub async fn api_test_custom_openai_connection<R: Runtime>(
                 Err(format!("Connection failed: {}", error))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod transcript_config_tests {
+    use super::*;
+
+    #[test]
+    fn transcript_config_for_the_webview_never_carries_the_key() {
+        let config = transcript_config_for_ui("deepgram".into(), "nova-3".into(), Some("dg-secret".into()));
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(!json.contains("dg-secret"), "{json}");
+        assert!(config.has_api_key);
+        assert!(!transcript_config_for_ui("parakeet".into(), "m".into(), None).has_api_key);
+        assert!(!transcript_config_for_ui("openai".into(), "m".into(), Some("  ".into())).has_api_key);
     }
 }
 

@@ -41,7 +41,9 @@ export default function SettingsPage() {
           setTranscriptModelConfig({
             provider: config.provider || 'localWhisper',
             model: config.model || 'large-v3',
-            apiKey: config.apiKey || null
+            // Key presence only: the key never reaches the webview.
+            apiKey: null,
+            hasApiKey: config.hasApiKey === true,
           });
         }
       } catch (error) {
