@@ -313,9 +313,10 @@ impl Service {
     /// Cancel on the auto-start toast: stops the recording the detector started
     /// and deletes its folder (no meeting is saved), and the meeting is not
     /// detected again until it ends. Refused when that recording is no longer
-    /// ours to cancel (the user is already stopping/saving it, or it ended);
-    /// `auto-recording-cancelled` is emitted only after that check, and the
-    /// folder is deleted only when this call actually stopped the recording.
+    /// ours to cancel (the user is already stopping/saving it, or it ended).
+    /// Only when this call actually stopped the recording is its folder
+    /// deleted, `auto-recording-cancelled` emitted and `Ok` returned; otherwise
+    /// the folder is kept and an error says why.
     pub async fn cancel_recording(&self) -> Result<(), String> {
         let mut inner = self.inner.lock().await;
         let (true, Some(session), Some(_)) =
@@ -333,24 +334,31 @@ impl Service {
         inner.pending = None;
         inner.stop_deadline = None;
 
-        // Tell the frontend first so it ignores the `recording-stopped` that follows.
-        self.events.emit(EVENT_CANCELLED, json!({}));
-
-        match self.recorder.stop(&session).await {
+        let result = match self.recorder.stop(&session).await {
             Ok(true) => {
                 if let Some(folder) = folder {
                     if let Err(e) = std::fs::remove_dir_all(&folder) {
                         log::warn!("Could not delete the cancelled recording folder: {e}");
                     }
                 }
+                // Only now: the frontend discards this recording (it handles
+                // either order with the `recording-stopped` the stop emitted).
+                self.events.emit(EVENT_CANCELLED, json!({}));
+                Ok(())
             }
-            Ok(false) => log::warn!("The cancelled auto recording was stopped elsewhere; its folder is kept"),
-            Err(e) => log::warn!("Stopping the cancelled auto recording failed: {e}"),
-        }
+            Ok(false) => {
+                log::warn!("The cancelled auto recording was stopped elsewhere; its folder is kept");
+                Err("The recording was already being stopped; it was not deleted".to_string())
+            }
+            Err(e) => {
+                log::warn!("Stopping the cancelled auto recording failed: {e}");
+                Err(format!("Could not stop the recording ({e}); it was not deleted"))
+            }
+        };
         if let (Some((_, _, d)), Some(meeting)) = (inner.detector.as_mut(), meeting) {
             d.on_cancelled(meeting.code);
         }
-        Ok(())
+        result
     }
 
     /// "Not now" on an ask-first prompt: acts on the pending prompt only (never
@@ -581,6 +589,8 @@ mod tests {
         stopping: AtomicBool,
         /// `stop` reports "not stopped" (e.g. already stopping) without stopping.
         stop_refuses: AtomicBool,
+        /// `stop` returns an error without stopping.
+        stop_fails: AtomicBool,
         starts: StdMutex<Vec<String>>,
         stops: AtomicUsize,
         folder: Option<PathBuf>,
@@ -595,6 +605,7 @@ mod tests {
                 next_id: AtomicUsize::new(1),
                 stopping: AtomicBool::new(false),
                 stop_refuses: AtomicBool::new(false),
+                stop_fails: AtomicBool::new(false),
                 starts: StdMutex::new(vec![]),
                 stops: AtomicUsize::new(0),
                 folder,
@@ -630,6 +641,9 @@ mod tests {
             self.stops.fetch_add(1, Ordering::SeqCst);
             if self.stop_refuses.load(Ordering::SeqCst) {
                 return Ok(false);
+            }
+            if self.stop_fails.load(Ordering::SeqCst) {
+                return Err("device busy".into());
             }
             let mut current = self.current.lock().unwrap();
             if *current == Some(Self::id_of(session)) {
@@ -821,7 +835,6 @@ mod tests {
         assert!(!dir.exists(), "recording folder must be deleted");
         let names = r.events.names();
         assert!(names.contains(&"auto-recording-cancelled".to_string()));
-        // Emitted before the stop so the frontend can ignore `recording-stopped`.
         assert_eq!(r.recorder.stops.load(Ordering::SeqCst), 1);
 
         // Same meeting is not detected again while it lasts.
@@ -893,8 +906,24 @@ mod tests {
         r.sources.set_meeting(true);
         run_ticks(&r, 0, 12).await;
         r.recorder.stop_refuses.store(true, Ordering::SeqCst);
-        let _ = r.svc.cancel_recording().await;
+        assert!(r.svc.cancel_recording().await.is_err(), "nothing was cancelled");
         assert!(dir.exists(), "folder deleted only after StopOutcome::Stopped");
+        assert!(!r.events.names().contains(&"auto-recording-cancelled".to_string()),
+            "the frontend must not discard a meeting that was not cancelled");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancel_whose_stop_fails_is_an_error_and_keeps_the_folder() {
+        let dir = temp_folder("stopfail");
+        let r = rig(Some(dir.clone()));
+        r.sources.set_meeting(true);
+        run_ticks(&r, 0, 12).await;
+        r.recorder.stop_fails.store(true, Ordering::SeqCst);
+        let error = r.svc.cancel_recording().await.unwrap_err();
+        assert!(error.contains("device busy"), "{error}");
+        assert!(dir.exists());
+        assert!(!r.events.names().contains(&"auto-recording-cancelled".to_string()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

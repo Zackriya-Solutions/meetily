@@ -153,6 +153,25 @@ describe('meeting detection listener', () => {
     expect(emitted).toEqual([]);
   });
 
+  test('a cancel confirmed after its recording-stopped (Rust emits it once the stop succeeded) is discarded', async () => {
+    store.set('indexeddb_current_meeting_id', 'meeting-3');
+    store.set('last_recording_folder_path', '/gone');
+    await fire('recording-stopped', { folder_path: '/gone' });
+    await fire('auto-recording-cancelled');
+    await act(async () => { await new Promise(r => setTimeout(r, CANCEL_CLEANUP_DELAY_MS + 100)); });
+    expect(deleteMeeting).toHaveBeenCalledWith('meeting-3');
+    expect(store.has('last_recording_folder_path')).toBe(false);
+  });
+
+  test('a stop followed by a new recording is never discarded by a late cancel', async () => {
+    store.set('indexeddb_current_meeting_id', 'meeting-4');
+    await fire('recording-stopped', {});
+    await fire('recording-started', {});
+    await fire('auto-recording-cancelled');
+    await act(async () => { await new Promise(r => setTimeout(r, CANCEL_CLEANUP_DELAY_MS + 100)); });
+    expect(deleteMeeting).not.toHaveBeenCalled();
+  });
+
   test('a later normal stop is not discarded', async () => {
     store.set('indexeddb_current_meeting_id', 'meeting-2');
     await fire('auto-recording-cancelled');

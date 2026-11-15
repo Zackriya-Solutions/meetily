@@ -51,6 +51,9 @@ export function useMeetingDetection(): void {
     let disposed = false;
     const unlisteners: Array<() => void> = [];
     let cancelledAt: number | null = null;
+    // Rust confirms a cancel only after its stop succeeded, so `auto-recording-cancelled` usually
+    // follows the `recording-stopped` of the cancelled recording: both orders are handled.
+    let stoppedAt: number | null = null;
     let stopping = false;
     let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -102,20 +105,30 @@ export function useMeetingDetection(): void {
       });
     };
 
+    const isFresh = (at: number | null) => at !== null && Date.now() - at < CANCEL_FLAG_TTL_MS;
+
     const onCancelled = () => {
-      cancelledAt = Date.now();
       toast.dismiss(START_TOAST_ID);
+      if (isFresh(stoppedAt)) {
+        stoppedAt = null;
+        discardCancelled();
+      } else {
+        cancelledAt = Date.now();
+      }
+    };
+
+    // Stopped by the user (or the meeting ending): Cancel no longer applies.
+    const onStopped = () => {
+      toast.dismiss(START_TOAST_ID);
+      const cancelled = isFresh(cancelledAt);
+      cancelledAt = null;
+      stoppedAt = cancelled ? null : Date.now();
+      if (cancelled) discardCancelled();
     };
 
     // The cancelled recording's folder is deleted by Rust: nothing may be saved, transcribed or
     // opened for it, and the crash-recovery copy must not offer it back.
-    const onStopped = () => {
-      // Stopped by the user (or the meeting ending): Cancel no longer applies.
-      toast.dismiss(START_TOAST_ID);
-      if (cancelledAt === null) return;
-      const fresh = Date.now() - cancelledAt < CANCEL_FLAG_TTL_MS;
-      cancelledAt = null;
-      if (!fresh) return;
+    const discardCancelled = () => {
       clearTimeout(cleanupTimer);
       cleanupTimer = setTimeout(async () => {
         try {
@@ -138,6 +151,7 @@ export function useMeetingDetection(): void {
     // so its stop waits for transcription / translations exactly like a UI start.
     const onStartedByAnyone = () => {
       cancelledAt = null;
+      stoppedAt = null;
       void rememberLiveSelectionFromNative();
       void rememberTranslationFromNative();
     };
