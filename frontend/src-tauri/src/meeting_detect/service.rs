@@ -512,8 +512,15 @@ pub fn start(app: &tauri::AppHandle<tauri::Wry>) {
         Arc::new(RealEvents { app: app.clone() }),
         Arc::new(RealSettings { app: app.clone() }),
     ));
+    // Managed everywhere (the commands take `State<Arc<Service>>`), but polled
+    // only on macOS: elsewhere the OS sources are stubs and permission reads
+    // false, which would only produce a misleading "paused for permission".
     app.manage(service.clone());
-    tauri::async_runtime::spawn(service.run());
+    if cfg!(target_os = "macos") {
+        tauri::async_runtime::spawn(service.run());
+    } else {
+        log::info!("Google Meet detection is macOS only; not polling");
+    }
 }
 
 #[cfg(test)]
