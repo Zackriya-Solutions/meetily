@@ -13,7 +13,7 @@ import {
   type ModelWithStatus,
 } from '@/lib/transcription-model-readiness';
 import { toast } from 'sonner';
-import { resolveLiveEngineForStart, type EngineSelection } from '@/lib/engine-settings';
+import { resolveLiveEngineForStart, resolveTranslationForStart, type EngineSelection } from '@/lib/engine-settings';
 
 const TRANSCRIPTION_RUNTIME_START_ERROR_CODE = 'TRANSCRIPTION_RUNTIME_INITIALIZATION_FAILED';
 const TRANSCRIPTION_RUNTIME_USER_MESSAGE = 'Speech recognition could not initialize. Restart Meetily. If the problem continues, repair or reinstall the app.';
@@ -161,7 +161,8 @@ export function useRecordingStart(
         selectedDevices?.micDevice || null,
         selectedDevices?.systemDevice || null,
         randomTitle,
-        liveEngine
+        liveEngine,
+        await resolveTranslationForStart(liveEngine)
       );
       console.log('Backend recording started successfully');
 
@@ -256,7 +257,8 @@ export function useRecordingStart(
               selectedDevices?.micDevice || null,
               selectedDevices?.systemDevice || null,
               generatedMeetingTitle,
-              liveEngine
+              liveEngine,
+              await resolveTranslationForStart(liveEngine)
             );
             console.log('Auto-start backend recording result:', result);
 
@@ -358,7 +360,8 @@ export function useRecordingStart(
           selectedDevices?.micDevice || null,
           selectedDevices?.systemDevice || null,
           generatedMeetingTitle,
-          liveEngine
+          liveEngine,
+          await resolveTranslationForStart(liveEngine)
         );
         console.log('Backend recording result:', result);
 

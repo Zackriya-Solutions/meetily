@@ -88,6 +88,7 @@ mock.module('../../src/lib/summary-language-preferences', () => ({
 
 const { useRecordingStop } = await import('../../src/hooks/useRecordingStop');
 const engine = await import('../../src/lib/engine-settings');
+const translation = await import('../../src/lib/translation');
 const LIVE = { provider: 'localWhisper', model: 'base', language: 'en' as const };
 
 const store = new Map<string, string>();
@@ -172,6 +173,16 @@ describe('record-only stop flow', () => {
     expect(messages.join('|')).not.toContain('Waiting for transcription');
     expect(messages.join('|')).not.toContain('remaining chunks');
   });
+
+  test('live stop with translation on says it is finishing translations', async () => {
+    await stop('live', { before: () => translation.rememberTranslation(true) });
+    expect(setStatus.mock.calls.map(c => c[1])).toContain('Finishing translations…');
+    expect(setStatus.mock.calls.map(c => c[1])).not.toContain('Waiting for transcription...');
+    // Used once: the next stop without translation waits as before.
+    await stop('live');
+    expect(setStatus.mock.calls.map(c => c[1])).toContain('Waiting for transcription...');
+    expect(setStatus.mock.calls.map(c => c[1])).not.toContain('Finishing translations…');
+  }, 30000);
 
   test('live stop still waits for transcription', async () => {
     await stop('live');

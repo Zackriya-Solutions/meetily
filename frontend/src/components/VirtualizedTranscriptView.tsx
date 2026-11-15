@@ -40,6 +40,8 @@ export interface VirtualizedTranscriptViewProps {
     activeIndex?: number;
     /** Called with a segment's start time (seconds) when it is clicked */
     onSegmentClick?: (timeSec: number) => void;
+    /** Retry a failed live translation (by transcript sequence_id) */
+    onRetryTranslation?: (sequenceId: number) => void;
 }
 
 // Threshold for enabling virtualization (below this, use simple rendering)
@@ -79,6 +81,10 @@ const TranscriptSegment = memo(function TranscriptSegment({
     showConfidence,
     isActive,
     onClick,
+    kind,
+    sequenceId,
+    translation,
+    onRetryTranslation,
 }: {
     id: string;
     timestamp: number;
@@ -88,7 +94,19 @@ const TranscriptSegment = memo(function TranscriptSegment({
     showConfidence: boolean;
     isActive?: boolean;
     onClick?: () => void;
+    kind?: 'gap';
+    sequenceId?: number;
+    translation?: { text: string; status: 'ok' | 'pending' | 'failed' };
+    onRetryTranslation?: (sequenceId: number) => void;
 }) {
+    if (kind === 'gap') {
+        return (
+            <div id={`segment-${id}`} className="mb-3">
+                <p className="pl-[58px] text-xs italic text-gray-400">{text}</p>
+            </div>
+        );
+    }
+
     const displayText = cleanStopWords(text) || (text.trim() === '' ? '[Silence]' : text);
 
     return (
@@ -118,6 +136,27 @@ const TranscriptSegment = memo(function TranscriptSegment({
                     ) : (
                         <p dir="auto" className="text-base text-gray-800 leading-relaxed">{displayText}</p>
                     )}
+                    {translation?.status === 'ok' && translation.text.trim() !== '' && (
+                        <p dir="rtl" lang="ar" className="mt-1 text-sm text-gray-500 leading-relaxed">{translation.text}</p>
+                    )}
+                    {translation?.status === 'pending' && (
+                        <p className="mt-1 text-xs text-gray-400">Translating…</p>
+                    )}
+                    {translation?.status === 'failed' && (
+                        <p className="mt-1 text-xs text-gray-400">
+                            Translation failed ·{' '}
+                            <button
+                                type="button"
+                                className="underline hover:text-gray-600"
+                                onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (sequenceId !== undefined) onRetryTranslation?.(sequenceId);
+                                }}
+                            >
+                                Retry
+                            </button>
+                        </p>
+                    )}
                 </div>
             </div>
         </div>
@@ -140,6 +179,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     onLoadMore,
     activeIndex = -1,
     onSegmentClick,
+    onRetryTranslation,
 }) => {
     // Create scroll ref first - shared between virtualizer and auto-scroll hook
     const scrollRef = useRef<HTMLDivElement>(null);
@@ -267,7 +307,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     }, [activeIndex, segments, virtualizer]);
 
     const clickHandler = (segment: TranscriptSegmentData) =>
-        onSegmentClick && typeof segment.endTime === 'number'
+        onSegmentClick && segment.kind !== 'gap' && typeof segment.endTime === 'number'
             ? () => onSegmentClick(segment.timestamp)
             : undefined;
 
@@ -325,7 +365,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                     >
                         {virtualizer.getVirtualItems().map((virtualRow) => {
                             const segment = segments[virtualRow.index];
-                            const isStreaming = streamingSegmentId === segment.id;
+                            const isStreaming = segment.kind !== 'gap' && streamingSegmentId === segment.id;
 
                             return (
                                 <div
@@ -343,12 +383,16 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                     <TranscriptSegment
                                         id={segment.id}
                                         timestamp={segment.timestamp}
-                                        text={getDisplayText(segment)}
+                                        text={segment.kind === 'gap' ? segment.text : getDisplayText(segment)}
                                         confidence={segment.confidence}
                                         isStreaming={isStreaming}
                                         showConfidence={showConfidence}
                                         isActive={virtualRow.index === activeIndex}
                                         onClick={clickHandler(segment)}
+                                        kind={segment.kind}
+                                        sequenceId={segment.sequenceId}
+                                        translation={segment.translation}
+                                        onRetryTranslation={onRetryTranslation}
                                     />
                                 </div>
                             );
@@ -389,7 +433,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                 <>
                     <div className="space-y-1">
                         {segments.map((segment, index) => {
-                            const isStreaming = streamingSegmentId === segment.id;
+                            const isStreaming = segment.kind !== 'gap' && streamingSegmentId === segment.id;
 
                             return (
                                 <motion.div
@@ -401,12 +445,16 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                     <TranscriptSegment
                                         id={segment.id}
                                         timestamp={segment.timestamp}
-                                        text={getDisplayText(segment)}
+                                        text={segment.kind === 'gap' ? segment.text : getDisplayText(segment)}
                                         confidence={segment.confidence}
                                         isStreaming={isStreaming}
                                         showConfidence={showConfidence}
                                         isActive={index === activeIndex}
                                         onClick={clickHandler(segment)}
+                                        kind={segment.kind}
+                                        sequenceId={segment.sequenceId}
+                                        translation={segment.translation}
+                                        onRetryTranslation={onRetryTranslation}
                                     />
                                 </motion.div>
                             );

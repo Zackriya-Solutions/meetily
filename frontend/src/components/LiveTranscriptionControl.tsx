@@ -13,13 +13,21 @@ import {
   engineChoices,
   getEngineSettings,
   getLiveTranscriptionState,
+  getTranslationSettings,
   rememberLiveSelection,
   sameSelection,
   setLiveTranscription,
   updateEngineSettings,
+  updateTranslationSettings,
   type EngineSelection,
   type TranscriptLanguage,
 } from '@/lib/engine-settings';
+
+import {
+  TRANSLATE_NEEDS_LIVE_HINT,
+  getLiveTranslationState,
+  setLiveTranslation,
+} from '@/lib/translation';
 
 const PROVIDER_LABELS: Record<string, string> = {
   [PROVIDER_PARAKEET]: 'Parakeet',
@@ -56,6 +64,8 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
   const [enabled, setEnabled] = useState(false);
   const [selection, setSelection] = useState<EngineSelection | null>(null);
   const [pending, setPending] = useState(false);
+  const [translateOn, setTranslateOn] = useState(false);
+  const [translatePending, setTranslatePending] = useState(false);
   const { availableModels, fetchModels } = useTranscriptionModels(undefined);
   const isRecordingRef = useRef(isRecording);
   isRecordingRef.current = isRecording;
@@ -72,8 +82,18 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
         if (cancelled || !settings?.liveEngine) return;
         const running = isRecording ? await getLiveTranscriptionState() : null;
         if (cancelled) return;
+        let translating = false;
+        try {
+          translating = isRecording
+            ? running !== null && (await getLiveTranslationState()) === true
+            : (await getTranslationSettings())?.translationStartsEnabled === true;
+        } catch (error) {
+          console.error('Failed to load translation state:', error);
+        }
+        if (cancelled) return;
         setEnabled(isRecording ? running !== null : settings.liveStartsEnabled);
         setSelection(running ?? settings.liveEngine);
+        setTranslateOn(translating);
         setLoaded(true);
       } catch (error) {
         console.error('Failed to load engine settings:', error);
@@ -90,6 +110,17 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
       setEnabled(next !== null);
       if (next) setSelection(next);
       rememberLiveSelection(next);
+    }).then((fn) => {
+      if (disposed) fn(); else unlisten = fn;
+    }).catch(() => {});
+    return () => { disposed = true; unlisten?.(); };
+  }, []);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    listen<{ enabled: boolean }>('live-translation-changed', (event) => {
+      setTranslateOn(event.payload?.enabled === true);
     }).then((fn) => {
       if (disposed) fn(); else unlisten = fn;
     }).catch(() => {});
@@ -137,6 +168,30 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
       await updateEngineSettings({ liveStartsEnabled: checked });
     } catch (error) {
       console.error('Failed to save live transcription default:', error);
+    }
+  };
+
+  // During a recording the native side decides (it can refuse: no consent, no key); before one
+  // the switch edits the default used at start.
+  const handleTranslate = async (checked: boolean) => {
+    if (!enabled || translatePending || disabled) return;
+    if (!isRecordingRef.current) {
+      setTranslateOn(checked);
+      try {
+        await updateTranslationSettings({ translationStartsEnabled: checked });
+      } catch (error) {
+        console.error('Failed to save translation default:', error);
+      }
+      return;
+    }
+    setTranslatePending(true);
+    try {
+      await setLiveTranslation(checked);
+      setTranslateOn(checked);
+    } catch (error) {
+      toast.error('Could not change translation', { description: errorText(error) });
+    } finally {
+      setTranslatePending(false);
     }
   };
 
@@ -210,11 +265,18 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
         {pending && <span className="text-xs text-gray-500">Switching…</span>}
       </div>
       <span className="hidden h-5 w-px bg-gray-200 sm:block" aria-hidden="true" />
-      <span className="flex items-center gap-2 text-gray-400" title="Coming soon">
-        <Switch aria-label="Translate" checked={false} disabled />
+      <label
+        className={`flex items-center gap-2 ${enabled ? 'cursor-pointer font-medium' : 'text-gray-400'}`}
+        title={enabled ? 'Show an Arabic translation under English lines' : TRANSLATE_NEEDS_LIVE_HINT}
+      >
+        <Switch
+          aria-label="Translate"
+          checked={translateOn}
+          disabled={!enabled || translatePending || disabled}
+          onCheckedChange={handleTranslate}
+        />
         <span>Translate</span>
-        <span className="rounded-full bg-gray-200 px-2 py-0.5 text-[11px] text-gray-500">Coming soon</span>
-      </span>
+      </label>
     </div>
   );
 }

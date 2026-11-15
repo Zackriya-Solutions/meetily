@@ -1,0 +1,219 @@
+import React from 'react';
+import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+
+const modules = [
+  '@tauri-apps/api/core', '@tauri-apps/api/event', 'sonner',
+  '../../src/contexts/RecordingStateContext', '../../src/contexts/ConfigContext',
+  '../../src/services/indexedDBService', '../../src/services/recordingService',
+  '../../src/hooks/usePermissionCheck', '../../src/hooks/usePlatform',
+  '../../src/components/PermissionWarning', '../../src/components/ui/tooltip',
+  '../../src/components/RecordingStatusBar',
+] as const;
+const originals = await Promise.all(modules.map(async m => [m, { ...await import(m) }] as const));
+const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+afterAll(() => {
+  for (const [m, exports] of originals) mock.module(m, () => exports);
+  if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator);
+  else delete (globalThis as { navigator?: unknown }).navigator;
+});
+
+const invokeCalls: Array<[string, any]> = [];
+let retryError: string | null = null;
+const invokeMock = mock(async (cmd: string, args?: any) => {
+  invokeCalls.push([cmd, args]);
+  if (cmd === 'retry_translation' && retryError) throw retryError;
+  if (cmd === 'get_transcript_history') return [];
+  return undefined;
+});
+const handlers = new Map<string, (e: { payload: any }) => void>();
+const toastError = mock((_m: string, _o?: any) => {});
+const toastInfo = mock((_m: string, _o?: any) => {});
+const clipboard: string[] = [];
+
+mock.module('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
+mock.module('@tauri-apps/api/event', () => ({
+  listen: async (name: string, cb: any) => { handlers.set(name, cb); return () => handlers.delete(name); },
+}));
+mock.module('sonner', () => ({ toast: { error: toastError, info: toastInfo, success: () => {}, warning: () => {} } }));
+mock.module('../../src/contexts/RecordingStateContext', () => ({
+  useRecordingState: () => ({ isRecording: true, isPaused: false }),
+}));
+mock.module('../../src/contexts/ConfigContext', () => ({
+  useConfig: () => ({ transcriptModelConfig: { provider: 'parakeet', model: 'm' } }),
+}));
+mock.module('../../src/services/indexedDBService', () => ({
+  indexedDBService: {
+    init: async () => {}, saveTranscript: async () => {}, saveMeetingMetadata: async () => {},
+    getMeetingMetadata: async () => null, markMeetingSaved: async () => {},
+  },
+}));
+mock.module('../../src/services/recordingService', () => ({
+  recordingService: {
+    onRecordingStarted: async () => () => {}, onRecordingStopped: async () => () => {},
+    getRecordingMeetingName: async () => null,
+  },
+}));
+mock.module('../../src/hooks/usePermissionCheck', () => ({
+  usePermissionCheck: () => ({ checkPermissions() {}, isChecking: false, hasSystemAudio: true, hasMicrophone: true }),
+}));
+mock.module('../../src/hooks/usePlatform', () => ({ useIsLinux: () => false }));
+mock.module('../../src/components/PermissionWarning', () => ({ PermissionWarning: () => null }));
+mock.module('../../src/components/RecordingStatusBar', () => ({ RecordingStatusBar: () => null }));
+const Container = ({ children }: any) => <div>{children}</div>;
+mock.module('../../src/components/ui/tooltip', () => ({
+  Tooltip: Container, TooltipTrigger: Container, TooltipContent: Container, TooltipProvider: Container,
+}));
+
+const { TranscriptProvider, useTranscripts } = await import('../../src/contexts/TranscriptContext');
+const { TranscriptPanel } = await import('../../src/app/_components/TranscriptPanel');
+
+let ctx: ReturnType<typeof useTranscripts>;
+const Probe = () => { ctx = useTranscripts(); return null; };
+const Harness = () => (
+  <TranscriptProvider>
+    <Probe />
+    <TranscriptPanel isProcessingStop={false} isStopping={false} showModal={() => {}} />
+  </TranscriptProvider>
+);
+
+let renderer: ReactTestRenderer | undefined;
+const tick = (ms = 40) => act(async () => { await new Promise(r => setTimeout(r, ms)); });
+const emit = (name: string, payload: any) => act(async () => { handlers.get(name)!({ payload }); });
+const line = (sequence_id: number, text: string, start: number) => ({
+  text, timestamp: '10:00:00', source: 'mic', sequence_id, chunk_start_time: start, is_partial: false,
+  confidence: 0.9, audio_start_time: start, audio_end_time: start + 2, duration: 2,
+});
+const tr = (sequence_id: number, status: string, text: string | null = null) =>
+  ({ sequence_id, status, text, provider: 'claude' });
+const segment = (id: string) => renderer!.root.findAll(n => n.type === 'div' && n.props.id === `segment-${id}`)[0];
+const textOf = (node: any): string => {
+  const out: string[] = [];
+  const walk = (n: any) => { if (typeof n === 'string') out.push(n); else n.children.forEach(walk); };
+  walk(node);
+  return out.join(' ');
+};
+const arabicNodes = (node: any) => node.findAll((n: any) => n.type === 'p' && n.props.lang === 'ar');
+const transcriptIds = () => ctx.transcripts.map(t => t.id);
+
+beforeEach(async () => {
+  invokeCalls.length = 0; handlers.clear(); clipboard.length = 0; retryError = null;
+  toastError.mockClear(); toastInfo.mockClear();
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { clipboard: { writeText: async (t: string) => { clipboard.push(t); } } },
+  });
+  await act(async () => { renderer = create(<Harness />); });
+  await tick();
+  await emit('transcript-update', line(1, 'Hello team', 0));
+  await emit('transcript-update', line(2, 'Please review the budget', 5));
+  // The newest line types itself in; keep it out of the way of the lines under test.
+  await emit('transcript-update', line(3, 'Thanks everyone', 20));
+  await tick();
+});
+afterEach(async () => { if (renderer) await act(async () => renderer!.unmount()); renderer = undefined; });
+
+describe('arabic under english lines', () => {
+  test('shows arabic under the matching sequence_id', async () => {
+    // The translation of line 2 can arrive before line 2 is on screen, and before line 1's.
+    await emit('translation-update', tr(2, 'ok', 'يرجى مراجعة الميزانية'));
+    const [first, second] = transcriptIds();
+    expect(arabicNodes(segment(first))).toHaveLength(0);
+    const arabic = arabicNodes(segment(second));
+    expect(arabic).toHaveLength(1);
+    expect(arabic[0].props.dir).toBe('rtl');
+    expect(textOf(arabic[0])).toBe('يرجى مراجعة الميزانية');
+    expect(textOf(segment(second))).toContain('Please review the budget');
+    // English comes first, Arabic after it.
+    expect(textOf(segment(second)).indexOf('Please review')).toBeLessThan(textOf(segment(second)).indexOf('يرجى'));
+  });
+
+  test('pending and failed states render', async () => {
+    const [first, second] = transcriptIds();
+    await emit('translation-update', tr(1, 'pending'));
+    expect(textOf(segment(first))).toContain('Translating…');
+    expect(arabicNodes(segment(first))).toHaveLength(0);
+    await emit('translation-update', tr(2, 'failed'));
+    expect(textOf(segment(second))).toContain('Translation failed');
+    expect(segment(second).findAllByType('button').map(b => textOf(b))).toEqual(['Retry']);
+    await emit('translation-update', tr(1, 'ok', 'مرحبا بالفريق'));
+    expect(textOf(segment(first))).not.toContain('Translating…');
+    expect(textOf(segment(first))).toContain('مرحبا بالفريق');
+  });
+
+  test('retry calls retry_translation, shows pending, and takes the new result', async () => {
+    const [, second] = transcriptIds();
+    await emit('translation-update', tr(2, 'failed'));
+    await act(async () => { segment(second).findByType('button').props.onClick({ stopPropagation() {} }); });
+    expect(invokeCalls).toContainEqual(['retry_translation', { sequenceId: 2 }]);
+    expect(textOf(segment(second))).toContain('Translating…');
+    await emit('translation-update', tr(2, 'ok', 'تمت المراجعة'));
+    expect(textOf(segment(second))).toContain('تمت المراجعة');
+  });
+
+  test('a refused retry goes back to failed and shows a toast', async () => {
+    const [, second] = transcriptIds();
+    retryError = 'Turn translation on first';
+    await emit('translation-update', tr(2, 'failed'));
+    await act(async () => { segment(second).findByType('button').props.onClick({ stopPropagation() {} }); });
+    expect(textOf(segment(second))).toContain('Translation failed');
+    expect(JSON.stringify(toastError.mock.calls[0])).toContain('Turn translation on first');
+  });
+
+  test('delay badge follows translation-delay and clears at 0', async () => {
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain('Translation delayed');
+    await emit('translation-delay', { seconds: 7 });
+    expect(JSON.stringify(renderer!.toJSON())).toContain('Translation delayed');
+    await emit('translation-delay', { seconds: 0 });
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain('Translation delayed');
+  });
+
+  test('translation-error shows the native message in a toast', async () => {
+    await emit('translation-error', { kind: 'auth', message: 'Anthropic rejected the API key' });
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(toastError.mock.calls[0])).toContain('Anthropic rejected the API key');
+    await emit('translation-error', { kind: 'startup', message: 'Add your Anthropic API key in Settings' });
+    expect(JSON.stringify(toastError.mock.calls[1])).toContain('Add your Anthropic API key in Settings');
+  });
+});
+
+describe('copy', () => {
+  test('copy includes arabic translations under english lines', async () => {
+    await emit('translation-update', tr(1, 'ok', 'مرحبا بالفريق'));
+    await emit('translation-update', tr(2, 'failed'));
+    await act(async () => { ctx.copyTranscript(); });
+    expect(clipboard).toEqual(['[00:00] Hello team\n    ↳ مرحبا بالفريق\n[00:05] Please review the budget\n[00:20] Thanks everyone']);
+  });
+});
+
+describe('transcription events', () => {
+  test('fallback warning shows its message as a toast; other kinds do not', async () => {
+    await emit('transcription-warning', { kind: 'fallback', from: {}, to: {}, message: 'Deepgram failed; using local Whisper' });
+    expect(toastInfo).toHaveBeenCalledTimes(1);
+    expect(toastInfo.mock.calls[0][0]).toBe('Deepgram failed; using local Whisper');
+    await emit('transcription-warning', { kind: 'other', message: 'x' });
+    expect(toastInfo).toHaveBeenCalledTimes(1);
+  });
+
+  test('a gap shows a muted line at its position in the transcript', async () => {
+    await emit('transcript-gap', { audio_start_time: 2.5, audio_end_time: 4.5 });
+    await emit('transcript-gap', { audio_start_time: 2.5, audio_end_time: 4.5 }); // repeated: shown once
+    const note = 'not transcribed live — will be transcribed after the meeting';
+    const full = JSON.stringify(renderer!.toJSON());
+    expect(full.split(note)).toHaveLength(2);
+    const [first, second] = transcriptIds();
+    const order = (t: string) => full.indexOf(t);
+    expect(order('Hello team')).toBeLessThan(order(note));
+    expect(order(note)).toBeLessThan(order('Please review the budget'));
+    expect(full).toContain('00:02–00:04');
+    expect(first).not.toBe(second);
+  });
+
+  test('clearing transcripts for a new recording clears translations and gaps', async () => {
+    await emit('translation-update', tr(1, 'ok', 'مرحبا'));
+    await emit('transcript-gap', { audio_start_time: 9, audio_end_time: 10 });
+    await act(async () => { ctx.clearTranscripts(); });
+    expect(ctx.translations).toEqual({});
+    expect(ctx.gaps).toEqual([]);
+  });
+});

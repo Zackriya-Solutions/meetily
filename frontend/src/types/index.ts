@@ -141,4 +141,10 @@ export interface TranscriptSegmentData {
   endTime?: number; // audio_end_time in seconds
   text: string;
   confidence?: number;
+  /** "gap" = a stretch that was not transcribed live (rendered as a muted note, `text` is the note). */
+  kind?: 'gap';
+  /** Transcript `sequence_id`, used to retry a failed translation. */
+  sequenceId?: number;
+  /** Arabic translation shown under the English line. */
+  translation?: { text: string; status: 'ok' | 'pending' | 'failed' };
 }

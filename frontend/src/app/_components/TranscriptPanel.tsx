@@ -10,6 +10,8 @@ import { usePermissionCheck } from '@/hooks/usePermissionCheck';
 import { ModalType } from '@/hooks/useModalState';
 import { useIsLinux } from '@/hooks/usePlatform';
 import { useMemo } from 'react';
+import { formatGapMessage } from '@/lib/translation';
+import type { TranscriptSegmentData } from '@/types';
 
 /**
  * TranscriptPanel Component
@@ -31,23 +33,46 @@ export function TranscriptPanel({
   showModal
 }: TranscriptPanelProps) {
   // Contexts
-  const { transcripts, transcriptContainerRef, copyTranscript } = useTranscripts();
+  const {
+    transcripts, transcriptContainerRef, copyTranscript,
+    translations, translationDelay, gaps, retryTranslation,
+  } = useTranscripts();
   const { transcriptModelConfig } = useConfig();
   const { isRecording, isPaused } = useRecordingState();
   const { checkPermissions, isChecking, hasSystemAudio, hasMicrophone } = usePermissionCheck();
   const isLinux = useIsLinux();
 
-  // Convert transcripts to segments for virtualized view
-  const segments = useMemo(() =>
-    transcripts.map(t => ({
+  // Convert transcripts to segments for virtualized view. Gaps (stretches not transcribed live)
+  // sit at their position in the timeline; each line carries its Arabic translation, if any.
+  const segments = useMemo(() => {
+    const lines: TranscriptSegmentData[] = transcripts.map(t => ({
       id: t.id,
       timestamp: t.audio_start_time ?? 0,
       endTime: t.audio_end_time,
       text: t.text,
       confidence: t.confidence,
-    })),
-    [transcripts]
-  );
+      sequenceId: t.sequence_id,
+      translation: t.sequence_id !== undefined ? translations[t.sequence_id] : undefined,
+    }));
+    if (gaps.length === 0) return lines;
+    const gapLines: TranscriptSegmentData[] = gaps.map(g => ({
+      id: `gap-${g.audio_start_time}-${g.audio_end_time}`,
+      timestamp: g.audio_start_time,
+      endTime: g.audio_end_time,
+      text: formatGapMessage(g),
+      kind: 'gap',
+    }));
+    // Stable merge by start time: a gap goes after lines that start at or before it.
+    const merged: TranscriptSegmentData[] = [];
+    let g = 0;
+    const sortedGaps = gapLines.sort((a, b) => a.timestamp - b.timestamp);
+    for (const line of lines) {
+      while (g < sortedGaps.length && sortedGaps[g].timestamp < line.timestamp) merged.push(sortedGaps[g++]);
+      merged.push(line);
+    }
+    while (g < sortedGaps.length) merged.push(sortedGaps[g++]);
+    return merged;
+  }, [transcripts, translations, gaps]);
 
   return (
     <div ref={transcriptContainerRef} className="w-full border-r border-gray-200 bg-white flex flex-col overflow-y-auto">
@@ -84,6 +109,14 @@ export function TranscriptPanel({
                   </Button>
                 }
               </ButtonGroup>
+              {translationDelay > 0 && (
+                <span
+                  className="rounded-full bg-amber-50 px-2 py-0.5 text-xs text-amber-700"
+                  title="Arabic translations are arriving later than usual"
+                >
+                  Translation delayed · {translationDelay}s
+                </span>
+              )}
             </div>
           </div>
         </div>
@@ -113,6 +146,7 @@ export function TranscriptPanel({
               isStopping={isStopping}
               enableStreaming={isRecording}
               showConfidence={true}
+              onRetryTranslation={retryTranslation}
             />
           </div>
         </div>

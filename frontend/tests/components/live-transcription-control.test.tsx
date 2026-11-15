@@ -13,6 +13,9 @@ const settings: any = {
 };
 let liveState: any = null;
 let setLiveError: string | null = null;
+let setTranslationError: string | null = null;
+let translationState = false;
+const translationSettings = { translationProvider: 'claude', translationModel: 'm', translationStartsEnabled: false };
 const calls: Array<[string, any]> = [];
 const invokeMock = mock(async (cmd: string, args?: any) => {
   calls.push([cmd, args]);
@@ -21,6 +24,9 @@ const invokeMock = mock(async (cmd: string, args?: any) => {
   if (cmd === 'whisper_get_available_models') return [{ name: 'base', size_mb: 1, status: 'Available' }, { name: 'small', size_mb: 2, status: 'Available' }];
   if (cmd === 'parakeet_get_available_models') return [{ name: 'p', size_mb: 1, status: 'Available' }];
   if (cmd === 'set_live_transcription' && setLiveError) throw setLiveError;
+  if (cmd === 'get_translation_settings') return structuredClone(translationSettings);
+  if (cmd === 'get_live_translation_state') return translationState;
+  if (cmd === 'set_live_translation' && setTranslationError) throw setTranslationError;
   return undefined;
 });
 const handlers = new Map<string, (e: { payload: any }) => void>();
@@ -48,7 +54,8 @@ const sent = (cmd: string) => calls.filter(c => c[0] === cmd);
 
 beforeEach(() => {
   calls.length = 0; handlers.clear(); toastError.mockClear();
-  liveState = null; setLiveError = null;
+  liveState = null; setLiveError = null; setTranslationError = null; translationState = false;
+  translationSettings.translationStartsEnabled = false;
   settings.liveStartsEnabled = true;
   settings.liveEngine = { provider: 'localWhisper', model: 'base', language: 'en' };
   engine.forgetLiveSelection();
@@ -80,12 +87,31 @@ describe('before recording', () => {
     expect(saved.language).toBe('ar');
   });
 
-  test('translate is visible, disabled and explains why', async () => {
+  test('translate switch disabled while live off, with a tooltip saying why', async () => {
+    settings.liveStartsEnabled = false;
     await render(false);
     expect(translateSwitch().props.disabled).toBe(true);
-    expect(text()).toContain('Coming soon');
+    const label = renderer!.root.findAll(n => n.type === 'label' && n.props.title === 'Turn on live transcript first');
+    expect(label).toHaveLength(1);
+    expect(text()).not.toContain('Coming soon');
   });
-});
+
+  test('translate switch is enabled with live on and edits the start default', async () => {
+    await render(false);
+    expect(translateSwitch().props.disabled).toBe(false);
+    expect(translateSwitch().props.checked).toBe(false);
+    await act(async () => { await translateSwitch().props.onCheckedChange(true); });
+    expect(translateSwitch().props.checked).toBe(true);
+    expect(sent('set_live_translation')).toHaveLength(0);
+    expect(sent('save_translation_settings').at(-1)![1].settings.translationStartsEnabled).toBe(true);
+  });
+
+  test('translate starts from translationStartsEnabled', async () => {
+    translationSettings.translationStartsEnabled = true;
+    await render(false);
+    expect(translateSwitch().props.checked).toBe(true);
+  });
+})
 
 describe('during recording', () => {
   test('toggling calls set_live_transcription with the selection, and off sends null', async () => {
@@ -138,5 +164,41 @@ describe('during recording', () => {
     expect(liveSwitch().props.checked).toBe(true);
     await act(async () => { handlers.get('live-transcription-changed')!({ payload: { selection: null } }); });
     expect(liveSwitch().props.checked).toBe(false);
+  });
+
+  test('translate during a recording calls set_live_translation and follows live-translation-changed', async () => {
+    liveState = { provider: 'localWhisper', model: 'base', language: 'en' };
+    await render(true);
+    expect(translateSwitch().props.disabled).toBe(false);
+    await act(async () => { await translateSwitch().props.onCheckedChange(true); });
+    expect(sent('set_live_translation')[0][1]).toEqual({ enabled: true });
+    expect(translateSwitch().props.checked).toBe(true);
+    expect(sent('save_translation_settings')).toHaveLength(0);
+    await act(async () => { handlers.get('live-translation-changed')!({ payload: { enabled: false } }); });
+    expect(translateSwitch().props.checked).toBe(false);
+  });
+
+  test('translate reverts with a toast when Rust refuses', async () => {
+    liveState = { provider: 'localWhisper', model: 'base', language: 'en' };
+    setTranslationError = 'Add your Anthropic API key in Settings';
+    await render(true);
+    await act(async () => { await translateSwitch().props.onCheckedChange(true); });
+    expect(translateSwitch().props.checked).toBe(false);
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(toastError.mock.calls[0])).toContain('Add your Anthropic API key in Settings');
+  });
+
+  test('translate state mid-recording comes from Rust', async () => {
+    liveState = { provider: 'localWhisper', model: 'base', language: 'en' };
+    translationState = true;
+    await render(true);
+    expect(translateSwitch().props.checked).toBe(true);
+  });
+
+  test('translate is disabled once live is off mid-recording', async () => {
+    liveState = { provider: 'localWhisper', model: 'base', language: 'en' };
+    await render(true);
+    await act(async () => { handlers.get('live-transcription-changed')!({ payload: { selection: null } }); });
+    expect(translateSwitch().props.disabled).toBe(true);
   });
 });

@@ -30,6 +30,8 @@ pub const LIVE_TRANSLATION_CHANGED_EVENT: &str = "live-translation-changed";
 pub const ERR_LIVE_OFF: &str = "Turn on live transcript first";
 pub const ERR_NO_CONSENT: &str = "Allow sending transcript text to Anthropic for translation in Settings";
 pub const ERR_NO_API_KEY: &str = "Add your Anthropic API key in Settings";
+pub const ERR_TRANSLATION_OFF: &str = "Turn translation on first";
+pub const ERR_UNKNOWN_LINE: &str = "That line was not sent for translation";
 pub const ERR_OLLAMA_UNAVAILABLE: &str = "Ollama translation isn't available yet";
 
 /// One entry of the session's translation history (metadata.json
@@ -99,6 +101,8 @@ struct State {
     unresolved: BTreeSet<u64>,
     /// Final result per forwarded line: Some(arabic) or None (failed).
     outcomes: BTreeMap<u64, Option<String>>,
+    /// Every forwarded line, kept so a failed one can be retried.
+    lines: BTreeMap<u64, LineToTranslate>,
     changes: Vec<TranslationChange>,
 }
 
@@ -154,6 +158,7 @@ impl LiveTranslation {
                     workers: Vec::new(),
                     unresolved: BTreeSet::new(),
                     outcomes: BTreeMap::new(),
+                    lines: BTreeMap::new(),
                     changes: Vec::new(),
                 }),
             }),
@@ -222,13 +227,29 @@ impl LiveTranslation {
             return false;
         };
         let line = LineToTranslate { sequence_id, text: text.to_string(), audio_start_time };
-        if sender.send(line).is_err() {
+        if sender.send(line.clone()).is_err() {
             return false; // worker gone (cannot happen while we hold its sender)
         }
+        state.lines.insert(sequence_id, line);
         // Same critical section as the send: the worker's final update for
         // this line takes the lock too, so it always finds the entry.
         state.unresolved.insert(sequence_id);
         true
+    }
+
+    /// Queue a line that failed (or was never answered) again. Needs translation
+    /// on; a line already in flight or already translated is left alone.
+    pub fn retry(&self, sequence_id: u64) -> Result<(), String> {
+        let mut state = self.state();
+        let sender = state.sender.clone().ok_or_else(|| ERR_TRANSLATION_OFF.to_string())?;
+        let line = state.lines.get(&sequence_id).cloned().ok_or_else(|| ERR_UNKNOWN_LINE.to_string())?;
+        if state.unresolved.contains(&sequence_id) || matches!(state.outcomes.get(&sequence_id), Some(Some(_))) {
+            return Ok(());
+        }
+        sender.send(line).map_err(|_| ERR_TRANSLATION_OFF.to_string())?;
+        state.outcomes.remove(&sequence_id);
+        state.unresolved.insert(sequence_id);
+        Ok(())
     }
 
     /// Stop: close the channel, let the workers drain for up to `timeout`,
@@ -552,5 +573,61 @@ mod tests {
         assert_eq!(s.changes().last(), Some(&TranslationChange { audio_time: 5.0, enabled: false }));
         s.finish(STOP_DRAIN_TIMEOUT).await;
         assert_eq!(rec.finals(), vec![(1, "failed".into())]);
+    }
+
+    /// Fails the first `fail_calls` requests (transient), then echoes.
+    struct Flaky {
+        calls: std::sync::atomic::AtomicUsize,
+        fail_calls: usize,
+    }
+
+    #[async_trait]
+    impl Translator for Flaky {
+        async fn translate(
+            &self,
+            lines: &[LineToTranslate],
+            _context: &[(String, String)],
+        ) -> Result<Vec<String>, TranslateError> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n < self.fail_calls {
+                return Err(TranslateError::Transient("down".into()));
+            }
+            Ok(lines.iter().map(|l| format!("ar:{}", l.text)).collect())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_requeues_a_failed_line() {
+        let s = session();
+        let rec = Recorder::default();
+        // One request plus the worker's single retry fail; the next succeeds.
+        let flaky: Arc<dyn Translator> =
+            Arc::new(Flaky { calls: std::sync::atomic::AtomicUsize::new(0), fail_calls: 2 });
+        assert_eq!(s.retry(1), Err(ERR_TRANSLATION_OFF.to_string()));
+        s.enable(true, flaky, rec.clone()).unwrap();
+        assert_eq!(s.retry(1), Err(ERR_UNKNOWN_LINE.to_string()));
+        assert!(s.forward(1, EN, 0.0));
+        for _ in 0..200 {
+            if s.outcomes().contains_key(&1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(s.outcomes(), BTreeMap::from([(1, None)]));
+        assert_eq!(rec.finals(), vec![(1, "failed".into())]);
+
+        assert_eq!(s.retry(1), Ok(()));
+        for _ in 0..200 {
+            if matches!(s.outcomes().get(&1), Some(Some(_))) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(s.outcomes(), BTreeMap::from([(1, Some(format!("ar:{EN}")))]));
+        assert_eq!(rec.finals(), vec![(1, "failed".into()), (1, "ok".into())]);
+        // A translated line is not sent again.
+        assert_eq!(s.retry(1), Ok(()));
+        s.finish(STOP_DRAIN_TIMEOUT).await;
+        assert_eq!(rec.finals().len(), 2);
     }
 }

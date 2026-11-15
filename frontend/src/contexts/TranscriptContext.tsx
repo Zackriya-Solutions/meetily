@@ -7,6 +7,8 @@ import { useRecordingState } from './RecordingStateContext';
 import { transcriptService } from '@/services/transcriptService';
 import { recordingService } from '@/services/recordingService';
 import { indexedDBService } from '@/services/indexedDBService';
+import { useLiveTranslationEvents } from '@/hooks/useLiveTranslationEvents';
+import { formatTranscriptForCopy, type TranscriptGap, type TranslationMap } from '@/lib/translation';
 
 interface TranscriptContextType {
   transcripts: Transcript[];
@@ -20,6 +22,13 @@ interface TranscriptContextType {
   clearTranscripts: () => void;
   currentMeetingId: string | null;
   markMeetingAsSaved: () => Promise<void>;
+  /** Arabic translations by transcript `sequence_id` (live view only; Task 5 persists them). */
+  translations: TranslationMap;
+  /** Seconds the translation is behind; 0 = not delayed. */
+  translationDelay: number;
+  /** Stretches that were not transcribed live. */
+  gaps: TranscriptGap[];
+  retryTranslation: (sequenceId: number) => Promise<void>;
 }
 
 const TranscriptContext = createContext<TranscriptContextType | undefined>(undefined);
@@ -31,6 +40,15 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
 
   // Recording state context - provides backend-synced state
   const recordingState = useRecordingState();
+
+  const {
+    translations,
+    translationsRef,
+    delaySeconds: translationDelay,
+    gaps,
+    retry: retryTranslation,
+    reset: resetLiveTranslationState,
+  } = useLiveTranslationEvents();
 
   // Refs for transcript management
   const transcriptsRef = useRef<Transcript[]>(transcripts);
@@ -455,15 +473,6 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
 
   // Copy transcript to clipboard with recording-relative timestamps
   const copyTranscript = useCallback(() => {
-    // Format timestamps as recording-relative [MM:SS] instead of wall-clock time
-    const formatTime = (seconds: number | undefined): string => {
-      if (seconds === undefined) return '[--:--]';
-      const totalSecs = Math.floor(seconds);
-      const mins = Math.floor(totalSecs / 60);
-      const secs = totalSecs % 60;
-      return `[${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}]`;
-    };
-
     if (transcripts.length === 0) {
       toast.info("Nothing to copy yet", {
         description: "Turn on live transcript to capture text during the meeting.",
@@ -471,15 +480,13 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
       return;
     }
 
-    const fullTranscript = transcripts
-      .map(t => `${formatTime(t.audio_start_time)} ${t.text}`)
-      .join('\n');
+    const fullTranscript = formatTranscriptForCopy(transcripts, translationsRef.current);
 
     navigator.clipboard.writeText(fullTranscript).then(
       () => toast.success(`Copied ${transcripts.length} lines up to now`),
       () => toast.error("Couldn't copy the transcript. Try again."),
     );
-  }, [transcripts]);
+  }, [transcripts, translationsRef]);
 
   // Force flush buffer (for final transcript processing)
   const flushBuffer = useCallback(() => {
@@ -492,8 +499,9 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
   // Clear transcripts (used when starting new recording)
   const clearTranscripts = useCallback(() => {
     setTranscripts([]);
+    resetLiveTranslationState();
     // Don't clear currentMeetingId here - it will be set by recording-started event
-  }, []);
+  }, [resetLiveTranslationState]);
 
   // Mark current meeting as saved in IndexedDB
   const markMeetingAsSaved = useCallback(async () => {
@@ -530,6 +538,10 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     clearTranscripts,
     currentMeetingId,
     markMeetingAsSaved,
+    translations,
+    translationDelay,
+    gaps,
+    retryTranslation,
   };
 
   return (

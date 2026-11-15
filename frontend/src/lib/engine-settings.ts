@@ -17,6 +17,13 @@ export interface EngineSettings {
   cloudConsent: Record<string, boolean>;
 }
 
+/** Mirrors translation/settings.rs `TranslationSettings` (camelCase on the wire). */
+export interface TranslationSettings {
+  translationProvider: string;
+  translationModel: string;
+  translationStartsEnabled: boolean;
+}
+
 export const PROVIDER_PARAKEET = 'parakeet';
 export const PROVIDER_LOCAL_WHISPER = 'localWhisper';
 // Mirrors config.rs DEFAULT_WHISPER_MODEL / DEFAULT_PARAKEET_MODEL.
@@ -150,4 +157,33 @@ export function engineChoices(
 export function sameSelection(a: EngineSelection | null, b: EngineSelection | null): boolean {
   if (a === null || b === null) return a === b;
   return a.provider === b.provider && a.model === b.model && a.language === b.language;
+}
+
+export function getTranslationSettings(): Promise<TranslationSettings> {
+  return invoke<TranslationSettings>('get_translation_settings');
+}
+
+export function saveTranslationSettings(settings: TranslationSettings): Promise<void> {
+  return invoke<void>('save_translation_settings', { settings });
+}
+
+/** Read-modify-write of the translation settings (e.g. the "starts enabled" default). */
+export async function updateTranslationSettings(patch: Partial<TranslationSettings>): Promise<TranslationSettings> {
+  const next = { ...(await getTranslationSettings()), ...patch };
+  await saveTranslationSettings(next);
+  return next;
+}
+
+/**
+ * Whether to ask for translation at recording start. Only meaningful with live transcript on
+ * (the native side ignores it otherwise). A failed read counts as off: translation is optional.
+ */
+export async function resolveTranslationForStart(liveEngine: EngineSelection | null): Promise<boolean> {
+  if (liveEngine === null) return false;
+  try {
+    return (await getTranslationSettings()).translationStartsEnabled === true;
+  } catch (error) {
+    console.error('Failed to load translation settings:', error);
+    return false;
+  }
 }

@@ -11,6 +11,7 @@ import Analytics from '@/lib/analytics';
 import { invoke } from '@tauri-apps/api/core';
 import { useConfig } from '@/contexts/ConfigContext';
 import { getEngineSettings, takeLiveSelectionAtStop, type EngineSelection } from '@/lib/engine-settings';
+import { FINISHING_TRANSLATIONS_MESSAGE, takeTranslationAtStop } from '@/lib/translation';
 import {
   clearAutoTranscribeMeeting,
   markAutoTranscribeMeeting,
@@ -203,6 +204,9 @@ export function useRecordingStop(
     // With live off nothing is transcribing, so there is nothing to wait for.
     const liveOnAtStop = (await takeLiveSelectionAtStop()) !== null;
     const skipTranscriptionWait = !liveOnAtStop;
+    // Rust drains queued translations for up to 10 s while stopping; say so instead of "waiting".
+    // Always taken, so a remembered value never leaks into the next recording.
+    const translationOnAtStop = (await takeTranslationAtStop()) && liveOnAtStop;
     // Nothing was transcribed at all: save as a record-only meeting (no summary from an empty
     // transcript). Live that was switched off mid-meeting still has its transcript to save.
     const isRecordOnly = skipTranscriptionWait && transcriptsRef.current.length === 0;
@@ -227,7 +231,10 @@ export function useRecordingStop(
       if (skipTranscriptionWait) {
         setStatus(RecordingStatus.SAVING, 'Saving recording...');
       } else {
-        setStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, 'Waiting for transcription...');
+        setStatus(
+          RecordingStatus.PROCESSING_TRANSCRIPTS,
+          translationOnAtStop ? FINISHING_TRANSLATIONS_MESSAGE : 'Waiting for transcription...',
+        );
         console.log('Waiting for transcription to complete...');
       }
 

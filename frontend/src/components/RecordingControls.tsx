@@ -15,6 +15,7 @@ import { useRecordingState } from '@/contexts/RecordingStateContext';
 import type { TranscriptionErrorPayload } from '@/services/transcriptService';
 import { LiveTranscriptionControl } from '@/components/LiveTranscriptionControl';
 import { getLiveTranscriptionState, rememberLiveSelection } from '@/lib/engine-settings';
+import { getLiveTranslationState, rememberTranslation } from '@/lib/translation';
 
 interface RecordingControlsProps {
   isRecording: boolean;
@@ -159,6 +160,11 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
         rememberLiveSelection(await getLiveTranscriptionState());
       } catch {
         // Keep whatever was remembered while recording.
+      }
+      try {
+        rememberTranslation(await getLiveTranslationState());
+      } catch {
+        // Keep whatever the live-translation-changed events left.
       }
       console.log('About to call stop_recording command');
       const result = await invoke<StopOutcome>('stop_recording', {

@@ -1595,6 +1595,14 @@ pub async fn set_live_translation<R: Runtime>(app: AppHandle<R>, enabled: bool) 
     Ok(())
 }
 
+/// Queue a failed translated line again (by its transcript `sequence_id`).
+/// Needs an active recording with translation on; the result arrives as the
+/// usual `translation-update` events.
+pub async fn retry_translation(sequence_id: u64) -> Result<(), String> {
+    let (_, _, translation) = current_live_session()?;
+    translation.retry(sequence_id)
+}
+
 /// Whether live translation is on (false when no recording is active).
 pub async fn get_live_translation_state() -> bool {
     RECORDING_MANAGER

@@ -504,6 +504,12 @@ async fn set_live_translation<R: Runtime>(app: AppHandle<R>, enabled: bool) -> R
     audio::recording_commands::set_live_translation(app, enabled).await
 }
 
+/// Re-queue a failed translated line of the current recording.
+#[tauri::command]
+async fn retry_translation(sequence_id: u64) -> Result<(), String> {
+    audio::recording_commands::retry_translation(sequence_id).await
+}
+
 /// Whether live translation is on (false when not recording).
 #[tauri::command]
 async fn get_live_translation_state() -> bool {
@@ -849,6 +855,7 @@ pub fn run() {
             get_live_transcription_state,
             set_live_translation,
             get_live_translation_state,
+            retry_translation,
             start_audio_level_monitoring,
             stop_audio_level_monitoring,
             is_audio_level_monitoring,

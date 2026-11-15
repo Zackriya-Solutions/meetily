@@ -89,19 +89,22 @@ export class RecordingService {
    * @param systemDeviceName - System audio device name (null for default)
    * @param meetingName - Meeting name/title
    * @param liveEngine - engine for live transcription, or null to start with live transcription off
+   * @param translation - start with live translation on (applied only when live transcription starts on)
    * @returns Promise<void>
    */
   async startRecordingWithDevices(
     micDeviceName: string | null,
     systemDeviceName: string | null,
     meetingName: string,
-    liveEngine: EngineSelection | null
+    liveEngine: EngineSelection | null,
+    translation?: boolean
   ): Promise<void> {
     await withStartTimeout(invoke('start_recording_with_devices_and_meeting', {
       micDeviceName,
       systemDeviceName,
       meetingName,
-      liveEngine
+      liveEngine,
+      translation
     }));
     // Remembered for the stop flow: the native slot is gone by the time stop completes.
     rememberLiveSelection(liveEngine);
