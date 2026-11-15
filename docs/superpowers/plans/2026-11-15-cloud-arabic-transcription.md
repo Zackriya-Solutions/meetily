@@ -271,3 +271,12 @@
 - [ ] Both suites + tsc; failures only those in the Task 0 baseline.
 - [ ] Manual, in `pnpm run tauri:dev`: (1) default meeting: record 2 min mixed speech → auto transcription with post-meeting engine → auto summary in Claude; (2) live switch on mid-meeting with cloud engine, off, on again → transcript only for on-periods, gap notice after stop; (3) switch engine mid-meeting; (4) Wi-Fi off during live cloud → fallback toast, no gaps if Whisper multilingual present; (5) wrong key → one clear error; (6) consent dialog on first cloud selection; (7) Phase 1 checks still pass (player, recovery).
 - [ ] Report results; no push without approval.
+
+### Task 12 (added 2026-11-16, user request): Custom OpenAI-compatible transcription endpoint
+
+**Files:** `frontend/src-tauri/src/audio/transcription/cloud/{openai.rs,mod.rs}` (reuse the OpenAI adapter with a configurable base URL), settings (`engine_selection.rs` or a new `custom_stt` settings row: `customSttBaseUrl`, `customSttModel`), key column `customSttApiKey` (migration), presence/test-key commands, UI fields in `TranscriptSettings.tsx`, `engineChoices`.
+- Provider wire string `"custom-openai"`; display "Custom (OpenAI-compatible)". Request = OpenAI transcription request (`POST {base_url}/audio/transcriptions`, multipart `file`, `model`, `response_format=json`) with the user's base URL (e.g. `https://oroute.sslab.om/v1`) and model (e.g. `nidal-stt`, a router over Groq Whisper).
+- Language mapping for Whisper-backed routers: `ar` → `language=ar`; `en` → `language=en`; `ar-en` → `language=ar` + prompt "The speakers mix Arabic and English. Write English words in English as spoken; do not translate." (Whisper translates Arabic to English when the hint is wrong.)
+- Consent key `cloudConsent["custom-openai"]`; base URL validated (https only, no credentials in URL); key never reaches the webview.
+- [ ] Failing tests (wiremock): request to the custom base URL with model and language/prompt mapping; 401/429/5xx classification; https-only validation; UI shows the provider when base URL + key are saved; consent dialog.
+- [ ] Implement, both suites + tsc, commit `feat(transcription): custom OpenAI-compatible endpoint`.
