@@ -847,6 +847,8 @@ pub fn run() {
             // api::api_get_auto_generate_setting,
             // api::api_save_auto_generate_setting,
             api::api_get_transcript_config,
+            audio::transcription::engine_selection::commands::get_engine_settings,
+            audio::transcription::engine_selection::commands::save_engine_settings,
             api::api_save_transcript_config,
             api::api_get_transcript_api_key,
             api::api_delete_meeting,
