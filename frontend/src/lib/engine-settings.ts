@@ -36,30 +36,81 @@ export const LANGUAGE_LABELS: Record<TranscriptLanguage, string> = {
   'ar-en': 'Arabic + English',
 };
 
-// Cloud providers are offered only with a saved key. The native side also checks the key and
-// the user's consent before it sends any audio.
+// Cloud engines offered in the pickers, and only with a saved key. OpenAI and Speechmatics have
+// key fields in settings but no engine yet (Task 10), so they are not selectable: offering an
+// engine that cannot run would only produce an error at recording start. The native side also
+// checks the key and the user's consent before it sends any audio.
 const CLOUD_CHOICES: Array<{ provider: string; model: string }> = [
   { provider: 'deepgram', model: 'nova-3' },
-  { provider: 'openai', model: 'gpt-4o-transcribe' },
-  { provider: 'speechmatics', model: 'enhanced' },
 ];
 
+/** Providers with an API key field in settings. `available` = has a working engine today. */
+export const CLOUD_KEY_PROVIDERS: Array<{ provider: string; label: string; available: boolean }> = [
+  { provider: 'deepgram', label: 'Deepgram', available: true },
+  { provider: 'openai', label: 'OpenAI', available: false },
+  { provider: 'speechmatics', label: 'Speechmatics', available: false },
+];
+
+export const CLOUD_PROVIDER_LABELS: Record<string, string> = Object.fromEntries(
+  CLOUD_KEY_PROVIDERS.map((p) => [p.provider, p.label]),
+);
+
+export const isCloudProvider = (provider: string) => provider in CLOUD_PROVIDER_LABELS;
+
+export const cloudConsentText = (provider: string) =>
+  `Meeting audio will be sent to ${CLOUD_PROVIDER_LABELS[provider] ?? provider} for transcription.`;
+
+export const ARABIC_FALLBACK_WARNING =
+  "No local engine supports Arabic; if the internet drops, Arabic speech won't be transcribed until you re-transcribe.";
+
+/** English-only Whisper models carry a `.en` suffix (tiny.en, base.en); everything else is multilingual. */
+export const isMultilingualWhisper = (model: string) => !/\.en(-|$)/.test(model);
+
 /**
- * Which cloud providers have a saved API key. Only presence is kept; the key itself is never
- * stored or logged here. A lookup that fails counts as "no key".
+ * True when a cloud engine is picked for Arabic and no local engine could take over if the
+ * internet drops (Parakeet is English only, so only a multilingual Whisper model counts).
+ */
+export function needsArabicFallbackWarning(
+  selection: Pick<EngineSelection, 'provider' | 'language'> | null,
+  downloadedWhisper: string[],
+): boolean {
+  return selection !== null
+    && isCloudProvider(selection.provider)
+    && selection.language !== 'en'
+    && !downloadedWhisper.some(isMultilingualWhisper);
+}
+
+/**
+ * Which cloud providers have a saved API key. Presence only: the key never reaches the webview
+ * (the native command returns booleans). A lookup that fails counts as "no key".
  */
 export async function cloudKeyPresence(): Promise<Record<string, boolean>> {
-  const entries = await Promise.all(
-    CLOUD_CHOICES.map(async ({ provider }) => {
-      try {
-        const key = await invoke<string | null>('api_get_transcript_api_key', { provider });
-        return [provider, typeof key === 'string' && key.trim().length > 0] as const;
-      } catch {
-        return [provider, false] as const;
-      }
-    }),
-  );
-  return Object.fromEntries(entries);
+  try {
+    const presence = await invoke<Record<string, boolean>>('get_transcript_api_key_presence');
+    return Object.fromEntries(
+      CLOUD_KEY_PROVIDERS.map(({ provider }) => [provider, presence?.[provider] === true]),
+    );
+  } catch {
+    return Object.fromEntries(CLOUD_KEY_PROVIDERS.map(({ provider }) => [provider, false]));
+  }
+}
+
+/** Write-only: saves (or with '' clears) a key. Rejects with a short message, never the key. */
+export async function saveTranscriptionApiKey(provider: string, apiKey: string): Promise<void> {
+  try {
+    await invoke<void>('save_transcription_api_key', { provider, apiKey });
+  } catch (error) {
+    throw error instanceof Error ? error : new Error(String(error));
+  }
+}
+
+/** Sends a silent probe with the saved key. Resolves on success, rejects with a friendly message. */
+export async function testTranscriptionApiKey(provider: string): Promise<void> {
+  try {
+    await invoke<void>('test_transcription_api_key', { provider });
+  } catch (error) {
+    throw error instanceof Error ? error : new Error(String(error));
+  }
 }
 
 export function getEngineSettings(): Promise<EngineSettings> {

@@ -1,13 +1,34 @@
-import { useState, useEffect } from 'react';
-import { invoke } from '@tauri-apps/api/core';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
+'use client';
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { toast } from 'sonner';
 import { Input } from './ui/input';
 import { Button } from './ui/button';
-import { Label } from './ui/label';
-import { Eye, EyeOff, Lock, Unlock } from 'lucide-react';
+import { ConsentDialog } from './ConsentDialog';
 import { ModelManager } from './WhisperModelManager';
 import { ParakeetModelManager } from './ParakeetModelManager';
-
+import { useTranscriptionModels } from '@/hooks/useTranscriptionModels';
+import {
+    ARABIC_FALLBACK_WARNING,
+    CLOUD_KEY_PROVIDERS,
+    CLOUD_PROVIDER_LABELS,
+    DEFAULT_WHISPER_MODEL,
+    LANGUAGE_LABELS,
+    PROVIDER_LOCAL_WHISPER,
+    PROVIDER_PARAKEET,
+    cloudConsentText,
+    cloudKeyPresence,
+    engineChoices,
+    getEngineSettings,
+    isCloudProvider,
+    needsArabicFallbackWarning,
+    saveTranscriptionApiKey,
+    testTranscriptionApiKey,
+    updateEngineSettings,
+    type EngineSelection,
+    type EngineSettings,
+    type TranscriptLanguage,
+} from '@/lib/engine-settings';
 
 export interface TranscriptModelProps {
     provider: 'localWhisper' | 'parakeet' | 'deepgram' | 'elevenLabs' | 'groq' | 'openai';
@@ -21,214 +42,331 @@ export interface TranscriptSettingsProps {
     onModelSelect?: () => void;
 }
 
+type Slot = 'liveEngine' | 'postMeetingEngine';
+
+const LANGUAGES: TranscriptLanguage[] = ['en', 'ar', 'ar-en'];
+const PROVIDER_LABELS: Record<string, string> = {
+    [PROVIDER_PARAKEET]: 'Parakeet',
+    [PROVIDER_LOCAL_WHISPER]: 'Local Whisper',
+    ...CLOUD_PROVIDER_LABELS,
+};
+
+const optionKey = (s: Pick<EngineSelection, 'provider' | 'model'>) => `${s.provider}:${s.model}`;
+const optionLabel = (s: Pick<EngineSelection, 'provider' | 'model'>) => {
+    const name = PROVIDER_LABELS[s.provider] ?? s.provider;
+    return s.provider === PROVIDER_PARAKEET ? name : `${name} · ${s.model}`;
+};
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+const SELECT_CLASS =
+    'h-9 rounded-md border border-gray-300 bg-white px-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500 disabled:opacity-60';
+
+interface PendingConsent {
+    slot: Slot;
+    selection: EngineSelection;
+}
+
 export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelConfig, onModelSelect }: TranscriptSettingsProps) {
-    const [apiKey, setApiKey] = useState<string | null>(transcriptModelConfig.apiKey || null);
-    const [showApiKey, setShowApiKey] = useState<boolean>(false);
-    const [isApiKeyLocked, setIsApiKeyLocked] = useState<boolean>(true);
-    const [isLockButtonVibrating, setIsLockButtonVibrating] = useState<boolean>(false);
-    const [uiProvider, setUiProvider] = useState<TranscriptModelProps['provider']>(transcriptModelConfig.provider);
+    const [settings, setSettings] = useState<EngineSettings | null>(null);
+    const [keys, setKeys] = useState<Record<string, boolean>>({});
+    const [pending, setPending] = useState<PendingConsent | null>(null);
+    const [saving, setSaving] = useState(false);
+    const { availableModels, fetchModels } = useTranscriptionModels(undefined);
+    const mounted = useRef(true);
 
-    // Sync uiProvider when backend config changes (e.g., after model selection or initial load)
+    useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+    useEffect(() => { void fetchModels(); }, [fetchModels]);
+
     useEffect(() => {
-        setUiProvider(transcriptModelConfig.provider);
-    }, [transcriptModelConfig.provider]);
+        let cancelled = false;
+        (async () => {
+            try {
+                const loaded = await getEngineSettings();
+                if (!cancelled && loaded?.liveEngine) setSettings(loaded);
+            } catch (error) {
+                console.error('Failed to load engine settings:', error);
+            }
+        })();
+        cloudKeyPresence().then((presence) => { if (!cancelled) setKeys(presence); });
+        return () => { cancelled = true; };
+    }, []);
 
-    useEffect(() => {
-        if (transcriptModelConfig.provider === 'localWhisper' || transcriptModelConfig.provider === 'parakeet') {
-            setApiKey(null);
-        }
-    }, [transcriptModelConfig.provider]);
+    const models = useMemo(() => ({
+        whisper: availableModels.filter((m) => m.provider === 'whisper').map((m) => m.name),
+        parakeet: availableModels.filter((m) => m.provider === 'parakeet').map((m) => m.name),
+    }), [availableModels]);
 
-    const fetchApiKey = async (provider: string) => {
+    const choicesFor = useCallback((language: TranscriptLanguage) =>
+        engineChoices(language, keys, models), [keys, models]);
+
+    const persist = useCallback(async (patch: Partial<EngineSettings>) => {
+        setSaving(true);
         try {
-
-            const data = await invoke('api_get_transcript_api_key', { provider }) as string;
-
-            setApiKey(data || '');
-        } catch (err) {
-            console.error('Error fetching API key:', err);
-            setApiKey(null);
+            const next = await updateEngineSettings(patch);
+            if (mounted.current) setSettings(next);
+            return true;
+        } catch (error) {
+            toast.error('Could not save your choice', { description: errorText(error) });
+            return false;
+        } finally {
+            if (mounted.current) setSaving(false);
         }
-    };
-    const modelOptions = {
-        localWhisper: [], // Model selection handled by ModelManager component
-        parakeet: [], // Model selection handled by ParakeetModelManager component
-        deepgram: ['nova-2-phonecall'],
-        elevenLabs: ['eleven_multilingual_v2'],
-        groq: ['llama-3.3-70b-versatile'],
-        openai: ['gpt-4o'],
-    };
-    const requiresApiKey = transcriptModelConfig.provider === 'deepgram' || transcriptModelConfig.provider === 'elevenLabs' || transcriptModelConfig.provider === 'openai' || transcriptModelConfig.provider === 'groq';
+    }, []);
 
-    const handleInputClick = () => {
-        if (isApiKeyLocked) {
-            setIsLockButtonVibrating(true);
-            setTimeout(() => setIsLockButtonVibrating(false), 500);
+    // A cloud engine without the user's consent opens the dialog; nothing is saved (and the
+    // select keeps showing the old engine) until they accept.
+    const choose = useCallback(async (slot: Slot, next: EngineSelection) => {
+        if (!settings) return;
+        if (isCloudProvider(next.provider) && settings.cloudConsent?.[next.provider] !== true) {
+            setPending({ slot, selection: next });
+            return;
         }
+        await persist({ [slot]: next });
+    }, [settings, persist]);
+
+    const acceptConsent = async () => {
+        if (!pending || !settings) return;
+        const { slot, selection } = pending;
+        const ok = await persist({
+            cloudConsent: { ...(settings.cloudConsent ?? {}), [selection.provider]: true },
+            [slot]: selection,
+        });
+        if (ok) setPending(null);
+    };
+
+    const handleEngine = (slot: Slot, key: string) => {
+        if (!settings) return;
+        const next = choicesFor(settings[slot].language).find((c) => optionKey(c) === key);
+        if (next && optionKey(next) !== optionKey(settings[slot])) void choose(slot, next);
+    };
+
+    // Changing language keeps the engine when it still works, else the same provider, else the first.
+    const handleLanguage = (slot: Slot, language: TranscriptLanguage) => {
+        if (!settings) return;
+        const current = settings[slot];
+        const list = choicesFor(language);
+        const next = list.find((c) => optionKey(c) === optionKey(current))
+            ?? list.find((c) => c.provider === current.provider)
+            ?? list[0]
+            ?? { provider: PROVIDER_LOCAL_WHISPER, model: DEFAULT_WHISPER_MODEL, language };
+        void choose(slot, next);
+    };
+
+    const optionsFor = (slot: Slot): EngineSelection[] => {
+        if (!settings) return [];
+        const current = settings[slot];
+        const list = choicesFor(current.language);
+        // The saved engine stays listed (it may lack a key or model) unless it cannot work for the language.
+        const valid = !(current.provider === PROVIDER_PARAKEET && current.language !== 'en');
+        return valid && !list.some((c) => optionKey(c) === optionKey(current)) ? [...list, current] : list;
     };
 
     const handleWhisperModelSelect = (modelName: string) => {
-        // Always update config when model is selected, regardless of current provider
-        // This ensures the model is set when user switches back
-        setTranscriptModelConfig({
-            ...transcriptModelConfig,
-            provider: 'localWhisper', // Ensure provider is set correctly
-            model: modelName
-        });
-        // Close modal after selection
-        if (onModelSelect) {
-            onModelSelect();
-        }
+        setTranscriptModelConfig({ ...transcriptModelConfig, provider: 'localWhisper', model: modelName });
+        onModelSelect?.();
     };
 
     const handleParakeetModelSelect = (modelName: string) => {
-        // Always update config when model is selected, regardless of current provider
-        // This ensures the model is set when user switches back
-        setTranscriptModelConfig({
-            ...transcriptModelConfig,
-            provider: 'parakeet', // Ensure provider is set correctly
-            model: modelName
-        });
-        // Close modal after selection
-        if (onModelSelect) {
-            onModelSelect();
-        }
+        setTranscriptModelConfig({ ...transcriptModelConfig, provider: 'parakeet', model: modelName });
+        onModelSelect?.();
+    };
+
+    const section = (slot: Slot, title: string, hint: string, label: string, languageLabel: string) => {
+        if (!settings) return null;
+        const current = settings[slot];
+        return (
+            <section className="space-y-2">
+                <div>
+                    <h3 className="text-base font-semibold text-gray-900">{title}</h3>
+                    <p className="text-sm text-gray-600">{hint}</p>
+                </div>
+                <div className="flex flex-wrap gap-2 mx-1">
+                    <select
+                        aria-label={label}
+                        className={SELECT_CLASS}
+                        value={optionKey(current)}
+                        disabled={saving}
+                        onChange={(e) => handleEngine(slot, e.target.value)}
+                    >
+                        {optionsFor(slot).map((o) => (
+                            <option key={optionKey(o)} value={optionKey(o)}>{optionLabel(o)}</option>
+                        ))}
+                    </select>
+                    <select
+                        aria-label={languageLabel}
+                        className={SELECT_CLASS}
+                        value={current.language}
+                        disabled={saving}
+                        onChange={(e) => handleLanguage(slot, e.target.value as TranscriptLanguage)}
+                    >
+                        {LANGUAGES.map((l) => (
+                            <option key={l} value={l}>{LANGUAGE_LABELS[l]}</option>
+                        ))}
+                    </select>
+                </div>
+                {needsArabicFallbackWarning(current, models.whisper) && (
+                    <p role="alert" className="mx-1 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">
+                        {ARABIC_FALLBACK_WARNING}
+                    </p>
+                )}
+            </section>
+        );
     };
 
     return (
-        <div>
-            <div>
-                {/* <div className="flex justify-between items-center mb-4">
-                    <h3 className="text-lg font-semibold text-gray-900">Transcript Settings</h3>
-                </div> */}
-                <div className="space-y-4 pb-6">
-                    <div>
-                        <Label className="block text-sm font-medium text-gray-700 mb-1">
-                            Transcript Model
-                        </Label>
-                        <div className="flex space-x-2 mx-1">
-                            <Select
-                                value={uiProvider}
-                                onValueChange={(value) => {
-                                    const provider = value as TranscriptModelProps['provider'];
-                                    setUiProvider(provider);
-                                    if (provider !== 'localWhisper' && provider !== 'parakeet') {
-                                        fetchApiKey(provider);
-                                    }
-                                }}
-                            >
-                                <SelectTrigger className='focus:ring-1 focus:ring-blue-500 focus:border-blue-500'>
-                                    <SelectValue placeholder="Select provider" />
-                                </SelectTrigger>
-                                <SelectContent>
-                                    <SelectItem value="parakeet">⚡ Parakeet (Recommended - Real-time / Accurate)</SelectItem>
-                                    <SelectItem value="localWhisper">🏠 Local Whisper (High Accuracy)</SelectItem>
-                                    {/* <SelectItem value="deepgram">☁️ Deepgram (Backup)</SelectItem>
-                                    <SelectItem value="elevenLabs">☁️ ElevenLabs</SelectItem>
-                                    <SelectItem value="groq">☁️ Groq</SelectItem>
-                                    <SelectItem value="openai">☁️ OpenAI</SelectItem> */}
-                                </SelectContent>
-                            </Select>
+        <div className="space-y-8 pb-6">
+            {settings ? (
+                <>
+                    {section('liveEngine', 'Live transcription',
+                        'Used while a meeting is being recorded.', 'Live engine', 'Live language')}
+                    {section('postMeetingEngine', 'After the meeting',
+                        'Used when you transcribe a saved recording, automatically or by hand.',
+                        'After the meeting engine', 'After the meeting language')}
+                </>
+            ) : (
+                <p className="text-sm text-gray-500">Loading transcription settings…</p>
+            )}
 
-                            {uiProvider !== 'localWhisper' && uiProvider !== 'parakeet' && (
-                                <Select
-                                    value={transcriptModelConfig.model}
-                                    onValueChange={(value) => {
-                                        const model = value as TranscriptModelProps['model'];
-                                        setTranscriptModelConfig({ ...transcriptModelConfig, provider: uiProvider, model });
-                                    }}
-                                >
-                                    <SelectTrigger className='focus:ring-1 focus:ring-blue-500 focus:border-blue-500'>
-                                        <SelectValue placeholder="Select model" />
-                                    </SelectTrigger>
-                                    <SelectContent>
-                                        {modelOptions[uiProvider].map((model) => (
-                                            <SelectItem key={model} value={model}>{model}</SelectItem>
-                                        ))}
-                                    </SelectContent>
-                                </Select>
-                            )}
-
-                        </div>
-                    </div>
-
-                    {uiProvider === 'localWhisper' && (
-                        <div className="mt-6">
-                            <ModelManager
-                                selectedModel={transcriptModelConfig.provider === 'localWhisper' ? transcriptModelConfig.model : undefined}
-                                onModelSelect={handleWhisperModelSelect}
-                                autoSave={true}
-                            />
-                        </div>
-                    )}
-
-                    {uiProvider === 'parakeet' && (
-                        <div className="mt-6">
-                            <ParakeetModelManager
-                                selectedModel={transcriptModelConfig.provider === 'parakeet' ? transcriptModelConfig.model : undefined}
-                                onModelSelect={handleParakeetModelSelect}
-                                autoSave={true}
-                            />
-                        </div>
-                    )}
-
-
-                    {requiresApiKey && (
-                        <div>
-                            <Label className="block text-sm font-medium text-gray-700 mb-1">
-                                API Key
-                            </Label>
-                            <div className="relative mx-1">
-                                <Input
-                                    type={showApiKey ? "text" : "password"}
-                                    className={`pr-24 focus:ring-1 focus:ring-blue-500 focus:border-blue-500 ${isApiKeyLocked ? 'bg-gray-100 cursor-not-allowed' : ''
-                                        }`}
-                                    value={apiKey || ''}
-                                    onChange={(e) => setApiKey(e.target.value)}
-                                    disabled={isApiKeyLocked}
-                                    onClick={handleInputClick}
-                                    placeholder="Enter your API key"
-                                />
-                                {isApiKeyLocked && (
-                                    <div
-                                        onClick={handleInputClick}
-                                        className="absolute inset-0 flex items-center justify-center bg-gray-100 bg-opacity-50 rounded-md cursor-not-allowed"
-                                    />
-                                )}
-                                <div className="absolute inset-y-0 right-0 pr-1 flex items-center">
-                                    <Button
-                                        type="button"
-                                        variant="ghost"
-                                        size="icon"
-                                        onClick={() => setIsApiKeyLocked(!isApiKeyLocked)}
-                                        className={`transition-colors duration-200 ${isLockButtonVibrating ? 'animate-vibrate text-red-500' : ''
-                                            }`}
-                                        title={isApiKeyLocked ? "Unlock to edit" : "Lock to prevent editing"}
-                                    >
-                                        {isApiKeyLocked ? <Lock className="h-4 w-4" /> : <Unlock className="h-4 w-4" />}
-                                    </Button>
-                                    <Button
-                                        type="button"
-                                        variant="ghost"
-                                        size="icon"
-                                        onClick={() => setShowApiKey(!showApiKey)}
-                                    >
-                                        {showApiKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                                    </Button>
-                                </div>
-                            </div>
-                        </div>
-                    )}
+            <section className="space-y-3">
+                <div>
+                    <h3 className="text-base font-semibold text-gray-900">Cloud API keys</h3>
+                    <p className="text-sm text-gray-600">
+                        A cloud engine appears above once its key is saved. Keys are stored on this device and are never shown again.
+                    </p>
                 </div>
-            </div>
-        </div >
-    )
+                {CLOUD_KEY_PROVIDERS.map((p) => (
+                    <KeyField
+                        key={p.provider}
+                        provider={p.provider}
+                        label={p.label}
+                        available={p.available}
+                        saved={keys[p.provider] === true}
+                        onSaved={(has) => setKeys((prev) => ({ ...prev, [p.provider]: has }))}
+                    />
+                ))}
+            </section>
+
+            <section className="space-y-4">
+                <h3 className="text-base font-semibold text-gray-900">Local models</h3>
+                <ModelManager
+                    selectedModel={transcriptModelConfig.provider === 'localWhisper' ? transcriptModelConfig.model : undefined}
+                    onModelSelect={handleWhisperModelSelect}
+                    autoSave={true}
+                />
+                <ParakeetModelManager
+                    selectedModel={transcriptModelConfig.provider === 'parakeet' ? transcriptModelConfig.model : undefined}
+                    onModelSelect={handleParakeetModelSelect}
+                    autoSave={true}
+                />
+            </section>
+
+            <ConsentDialog
+                open={pending !== null}
+                title={`Send audio to ${pending ? (CLOUD_PROVIDER_LABELS[pending.selection.provider] ?? pending.selection.provider) : ''}?`}
+                description={pending ? cloudConsentText(pending.selection.provider) : ''}
+                busy={saving}
+                onAccept={() => void acceptConsent()}
+                onCancel={() => setPending(null)}
+            />
+        </div>
+    );
 }
 
+interface KeyFieldProps {
+    provider: string;
+    label: string;
+    /** false = no engine yet; the key can be stored but not tested or used. */
+    available: boolean;
+    saved: boolean;
+    onSaved: (hasKey: boolean) => void;
+}
 
+type KeyStatus = { kind: 'ok' | 'error'; message: string } | null;
 
+function KeyField({ provider, label, available, saved, onSaved }: KeyFieldProps) {
+    const [value, setValue] = useState('');
+    const [busy, setBusy] = useState(false);
+    const [status, setStatus] = useState<KeyStatus>(null);
 
+    // Stores the typed key (if any). The field is cleared at once: the key is write-only.
+    const store = async (): Promise<boolean> => {
+        const key = value.trim();
+        if (!key) return true;
+        try {
+            await saveTranscriptionApiKey(provider, key);
+        } catch (error) {
+            setStatus({ kind: 'error', message: errorText(error) });
+            return false;
+        }
+        setValue('');
+        onSaved(true);
+        return true;
+    };
 
+    const handleSave = async () => {
+        if (!value.trim() || busy) return;
+        setBusy(true);
+        setStatus(null);
+        try { await store(); } finally { setBusy(false); }
+    };
 
+    const handleTest = async () => {
+        if (busy) return;
+        setBusy(true);
+        setStatus(null);
+        try {
+            if (!(await store())) return;
+            await testTranscriptionApiKey(provider);
+            setStatus({ kind: 'ok', message: `${label} key works` });
+        } catch (error) {
+            setStatus({ kind: 'error', message: errorText(error) });
+        } finally {
+            setBusy(false);
+        }
+    };
 
+    const handleClear = async () => {
+        if (busy) return;
+        setBusy(true);
+        setStatus(null);
+        try {
+            await saveTranscriptionApiKey(provider, '');
+            onSaved(false);
+        } catch (error) {
+            setStatus({ kind: 'error', message: errorText(error) });
+        } finally {
+            setBusy(false);
+        }
+    };
 
+    const canTest = available && (saved || value.trim().length > 0);
+
+    return (
+        <div className="mx-1 space-y-1">
+            <div className="flex items-center gap-2 text-sm font-medium text-gray-700">
+                <span>{label}</span>
+                {!available && <span className="rounded bg-gray-100 px-1.5 py-0.5 text-xs font-normal text-gray-500">Coming soon</span>}
+                {saved && <span className="text-xs font-normal text-green-700">Saved</span>}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+                <Input
+                    type="password"
+                    aria-label={`${label} API key`}
+                    autoComplete="off"
+                    className="max-w-xs"
+                    value={value}
+                    onChange={(e) => setValue(e.target.value)}
+                    placeholder={saved ? '••••••••••••' : 'Enter your API key'}
+                />
+                <Button type="button" size="sm" onClick={() => void handleSave()} disabled={busy || value.trim().length === 0}>Save</Button>
+                <Button type="button" size="sm" variant="outline" onClick={() => void handleTest()} disabled={busy || !canTest} aria-label={`Test ${label} key`}>Test key</Button>
+                {saved && <Button type="button" size="sm" variant="ghost" onClick={() => void handleClear()} disabled={busy}>Remove</Button>}
+            </div>
+            {status && (
+                <p role="status" className={`text-sm ${status.kind === 'ok' ? 'text-green-700' : 'text-red-600'}`}>
+                    {status.message}
+                </p>
+            )}
+        </div>
+    );
+}

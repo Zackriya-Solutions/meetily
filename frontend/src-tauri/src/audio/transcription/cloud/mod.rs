@@ -7,6 +7,7 @@
 pub mod deepgram;
 pub mod http;
 pub mod wav;
+pub mod commands;
 
 use async_trait::async_trait;
 use std::time::Instant;
@@ -14,7 +15,7 @@ use std::time::Instant;
 use super::engine_selection::{EngineSelection, TranscriptLanguage};
 use super::provider::{TranscriptResult, TranscriptionError, TranscriptionProvider};
 
-pub use http::{classify, CloudErrorKind};
+pub use http::{classify, friendly_error, friendly_message, CloudErrorKind};
 pub use wav::encode_wav_16k_mono;
 
 /// Supported cloud vendors. Add a variant plus an adapter module per vendor.
@@ -168,6 +169,29 @@ impl TranscriptionProvider for CloudProvider {
             CloudKind::Deepgram => "Deepgram (cloud)",
         }
     }
+}
+
+/// Check an API key by sending ~0.5 s of silence (no meeting content) through the normal
+/// provider path. The consent gate is bypassed here and only here: the probe carries no
+/// user audio, so there is nothing to consent to. Errors are friendly and never hold the key.
+pub async fn probe_key(
+    kind: CloudKind,
+    base_url: Option<String>,
+    api_key: String,
+) -> Result<(), String> {
+    let provider = CloudProvider::new(
+        kind,
+        base_url,
+        api_key,
+        deepgram::DEFAULT_MODEL.to_string(),
+        TranscriptLanguage::En,
+        true, // zero-content probe, see above
+    )?;
+    provider
+        .transcribe(vec![0.0f32; 8_000], None)
+        .await
+        .map(|_| ())
+        .map_err(|e| friendly_error(&e).unwrap_or_else(|| format!("Couldn't test the {} key", kind.as_str())))
 }
 
 #[cfg(test)]
@@ -354,5 +378,44 @@ mod tests {
         assert!(CloudProvider::from_selection(&sel, KEY.into(), false).is_err());
         let other = EngineSelection { provider: "speechmatics".into(), ..sel };
         assert!(CloudProvider::from_selection(&other, KEY.into(), true).is_err());
+    }
+
+    #[tokio::test]
+    async fn probe_sends_silence_without_consent_flag_and_succeeds() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/listen"))
+            .and(header("Authorization", format!("Token {}", KEY).as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"results":{"channels":[{"alternatives":[{"transcript":"","confidence":0.0}]}]}}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        probe_key(CloudKind::Deepgram, Some(server.uri()), KEY.into()).await.unwrap();
+        let reqs = server.received_requests().await.unwrap();
+        // 0.5 s of 16 kHz silence: 44-byte header + 8000 samples * 2 bytes.
+        assert_eq!(reqs[0].body.len(), 44 + 16_000);
+        assert!(reqs[0].body[44..].iter().all(|b| *b == 0));
+    }
+
+    #[tokio::test]
+    async fn probe_maps_failures_to_friendly_messages() {
+        for (status, expected) in [
+            (401, "Deepgram rejected the API key"),
+            (429, "Deepgram rate limit reached \u{2014} try again shortly"),
+            (503, "Couldn't reach Deepgram"),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            let err = probe_key(CloudKind::Deepgram, Some(server.uri()), KEY.into()).await.unwrap_err();
+            assert_eq!(err, expected);
+            assert!(!err.contains(KEY));
+        }
+        let err = probe_key(CloudKind::Deepgram, None, "  ".into()).await.unwrap_err();
+        assert!(err.contains("API key"), "{err}");
     }
 }

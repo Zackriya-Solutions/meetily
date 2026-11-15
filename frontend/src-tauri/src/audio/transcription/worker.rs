@@ -517,11 +517,16 @@ pub(crate) async fn run_transcription_pipeline<S: EventSink>(
 }
 
 fn emit_transcription_error<S: EventSink>(sink: &S, error: &TranscriptionError) {
+    // Cloud errors carry raw "provider:status" strings: show the friendly text instead.
+    let (error_text, user_message) = match super::cloud::friendly_error(error) {
+        Some(friendly) => (friendly.clone(), format!("Transcription failed: {}", friendly)),
+        None => (error.to_string(), format!("Transcription failed: {}", error)),
+    };
     let _ = sink.emit_json(
         "transcription-error",
         serde_json::json!({
-            "error": error.to_string(),
-            "userMessage": format!("Transcription failed: {}", error),
+            "error": error_text,
+            "userMessage": user_message,
             "actionable": false,
             "phase": "active"
         }),
@@ -887,6 +892,19 @@ fn format_recording_time(seconds: f64) -> String {
             fn emit_json(&self, event: &str, payload: serde_json::Value) -> bool {
                 self.0.send((event.to_string(), payload)).is_ok()
             }
+        }
+
+        #[test]
+        fn transcription_error_event_is_friendly_for_cloud_errors() {
+            let (tx, mut rx) = unbounded_channel();
+            let sink = ChannelSink(tx);
+            emit_transcription_error(&sink, &TranscriptionError::EngineFailed("deepgram:401".into()));
+            emit_transcription_error(&sink, &TranscriptionError::EngineFailed("whisper crashed".into()));
+            let (_, cloud) = rx.try_recv().unwrap();
+            assert_eq!(cloud["error"], "Deepgram rejected the API key");
+            assert_eq!(cloud["userMessage"], "Transcription failed: Deepgram rejected the API key");
+            let (_, local) = rx.try_recv().unwrap();
+            assert!(local["error"].as_str().unwrap().contains("whisper crashed"));
         }
 
         fn selection(provider: &str, language: TranscriptLanguage) -> EngineSelection {

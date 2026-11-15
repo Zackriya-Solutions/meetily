@@ -28,7 +28,7 @@ const invokeMock = mock(async (cmd: string, args?: any) => {
   if (cmd === 'whisper_get_available_models') return [
     { name: 'base', size_mb: 1, status: 'Available' }, { name: 'small', size_mb: 2, status: 'Available' }];
   if (cmd === 'parakeet_get_available_models') return [{ name: 'p', size_mb: 1, status: 'Available' }];
-  if (cmd === 'api_get_transcript_api_key') return keys[args.provider] ?? '';
+  if (cmd === 'get_transcript_api_key_presence') return Object.fromEntries(Object.entries(keys).map(([p, k]) => [p, !!k]));
   if (cmd === 'start_retranscription_command' && startError) throw startError;
   return undefined;
 });

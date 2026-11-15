@@ -4,7 +4,7 @@ use crate::audio::decoder::decode_audio_file;
 use crate::audio::vad::get_speech_chunks_with_progress;
 use super::common::{create_transcript_segments, split_segment_at_silence, write_transcripts_json};
 use super::constants::AUDIO_EXTENSIONS;
-use super::transcription::cloud::{classify, CloudErrorKind};
+use super::transcription::cloud::{classify, friendly_error, CloudErrorKind};
 use super::transcription::engine::{init_engine_for, validate_selection_ready, TranscriptionEngine};
 use super::transcription::engine_selection::{EngineSelection, PROVIDER_PARAKEET};
 use super::transcription::provider::TranscriptionError;
@@ -224,10 +224,20 @@ impl From<CloudErrorKind> for FailureKind {
 pub struct SegmentFailure {
     pub segment: usize,
     pub kind: FailureKind,
+    /// Friendly cloud text ("Deepgram rejected the API key"), when the engine named itself.
+    pub detail: Option<String>,
 }
 
 impl std::fmt::Display for SegmentFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(detail) = &self.detail {
+            return write!(
+                f,
+                "Transcription failed on segment {}: {}. Your existing transcript was kept.",
+                self.segment + 1,
+                detail
+            );
+        }
         let reason = match self.kind {
             FailureKind::Auth => "the cloud service rejected the API key. Check the key in the transcription settings",
             FailureKind::Network => "the cloud service could not be reached. Check your connection and try again",
@@ -316,7 +326,11 @@ async fn transcribe_with_retry(
                 attempt += 1;
                 if !retries || attempt > 1 || kind == CloudErrorKind::Auth {
                     warn!("Segment {} failed ({:?}) after {} attempt(s)", index, kind, attempt);
-                    return Err(SegmentFailure { segment: index, kind: kind.into() });
+                    return Err(SegmentFailure {
+                        segment: index,
+                        kind: kind.into(),
+                        detail: friendly_error(&error),
+                    });
                 }
                 tokio::time::sleep(retry_delay(kind)).await;
             }

@@ -71,6 +71,41 @@ pub fn classify(error: &TranscriptionError) -> CloudErrorKind {
     }
 }
 
+/// Display name of a provider id, for messages shown to the user.
+pub fn provider_label(id: &str) -> &str {
+    match id {
+        "deepgram" => "Deepgram",
+        "openai" => "OpenAI",
+        "speechmatics" => "Speechmatics",
+        other => other,
+    }
+}
+
+/// The one place that turns a cloud failure kind into text for the UI. Never contains status
+/// codes, URLs, bodies or the API key.
+pub fn friendly_message(provider: &str, kind: CloudErrorKind) -> String {
+    let name = provider_label(provider);
+    match kind {
+        CloudErrorKind::Auth => format!("{} rejected the API key", name),
+        CloudErrorKind::RateLimited { .. } => {
+            format!("{} rate limit reached \u{2014} try again shortly", name)
+        }
+        CloudErrorKind::Transient => format!("Couldn't reach {}", name),
+        CloudErrorKind::Other => format!("{} couldn't transcribe the audio", name),
+    }
+}
+
+/// Friendly text for an error produced by a cloud adapter (`"<provider>:<detail>"`), or `None`
+/// when the error is not one (local engines keep their own messages).
+pub fn friendly_error(error: &TranscriptionError) -> Option<String> {
+    let TranscriptionError::EngineFailed(msg) = error else {
+        return None;
+    };
+    let provider = msg.split(':').next()?;
+    CloudKind::from_provider_id(provider)?;
+    Some(friendly_message(provider, classify(error)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,5 +127,27 @@ mod tests {
         assert_eq!(classify(&status_error(k, 400, None)), CloudErrorKind::Other);
         assert_eq!(classify(&parse_error(k)), CloudErrorKind::Other);
         assert_eq!(classify(&TranscriptionError::ModelNotLoaded), CloudErrorKind::Other);
+    }
+
+    #[test]
+    fn friendly_messages_per_kind() {
+        assert_eq!(friendly_message("deepgram", CloudErrorKind::Auth), "Deepgram rejected the API key");
+        assert_eq!(
+            friendly_message("deepgram", CloudErrorKind::RateLimited { retry_after_ms: None }),
+            "Deepgram rate limit reached \u{2014} try again shortly"
+        );
+        assert_eq!(friendly_message("deepgram", CloudErrorKind::Transient), "Couldn't reach Deepgram");
+        assert_eq!(friendly_message("openai", CloudErrorKind::Other), "OpenAI couldn't transcribe the audio");
+    }
+
+    #[test]
+    fn friendly_error_maps_raw_cloud_strings_only() {
+        let raw = status_error(CloudKind::Deepgram, 401, None);
+        assert_eq!(friendly_error(&raw).unwrap(), "Deepgram rejected the API key");
+        let net = TranscriptionError::EngineFailed("deepgram:network".into());
+        assert_eq!(friendly_error(&net).unwrap(), "Couldn't reach Deepgram");
+        // Not a cloud error: left to the caller.
+        assert!(friendly_error(&TranscriptionError::EngineFailed("whisper crashed".into())).is_none());
+        assert!(friendly_error(&TranscriptionError::ModelNotLoaded).is_none());
     }
 }
