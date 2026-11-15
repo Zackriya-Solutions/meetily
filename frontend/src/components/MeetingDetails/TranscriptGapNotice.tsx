@@ -51,22 +51,30 @@ export function TranscriptGapNotice({
     return () => { cancelled = true; };
   }, [folderPath, transcriptCount, isTranscribing, reads]);
 
-  if (!shouldShowGapNotice(transcriptCount, folderPath, rangeCount) || !folderPath) return null;
+  const showNotice = shouldShowGapNotice(transcriptCount, folderPath, rangeCount);
+  // The dialog owns the job's progress and error reporting: keep it mounted while it is open
+  // or its job runs, even though the notice itself hides during a transcription.
+  const keepDialog = open || isTranscribing;
+  if (!folderPath || (!showNotice && !keepDialog)) return null;
 
   return (
-    <div className="mx-4 mt-4 rounded-lg border border-amber-200 bg-amber-50 p-4">
-      <div className="flex items-start gap-3">
-        <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" aria-hidden />
-        <div className="min-w-0 flex-1">
-          <div className="font-medium text-gray-900">Parts of this meeting were not transcribed</div>
-          <p className="mt-1 text-sm text-gray-600">
-            Live transcription was off or switched during the meeting. Transcribe the recording to fill the gaps.
-          </p>
-          <div className="mt-3">
-            <Button size="sm" onClick={() => setOpen(true)}>Transcribe whole meeting</Button>
+    <>
+      {showNotice && (
+        <div className="mx-4 mt-4 rounded-lg border border-amber-200 bg-amber-50 p-4">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" aria-hidden />
+            <div className="min-w-0 flex-1">
+              <div className="font-medium text-gray-900">Parts of this meeting were not transcribed</div>
+              <p className="mt-1 text-sm text-gray-600">
+                Live transcription was off or switched during the meeting. Transcribe the recording to fill the gaps.
+              </p>
+              <div className="mt-3">
+                <Button size="sm" onClick={() => setOpen(true)}>Transcribe whole meeting</Button>
+              </div>
+            </div>
           </div>
         </div>
-      </div>
+      )}
       <RetranscribeDialog
         open={open}
         onOpenChange={setOpen}
@@ -77,6 +85,6 @@ export function TranscriptGapNotice({
           onTranscribed?.();
         }}
       />
-    </div>
+    </>
   );
 }
