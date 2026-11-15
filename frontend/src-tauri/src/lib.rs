@@ -673,6 +673,9 @@ pub fn run() {
             };
             log::info!("Application setup complete");
 
+            // Google Meet auto-detection (idle until enabled + permitted)
+            meeting_detect::service::start(_app.handle());
+
             // Initialize system tray
             if let Err(e) = tray::create_tray(_app.handle()) {
                 log::error!("Failed to create system tray: {}", e);
@@ -900,6 +903,12 @@ pub fn run() {
             audio::transcription::engine_selection::commands::save_engine_settings,
             translation::settings::commands::get_translation_settings,
             translation::settings::commands::save_translation_settings,
+            meeting_detect::commands::get_meeting_detection_settings,
+            meeting_detect::commands::save_meeting_detection_settings,
+            meeting_detect::commands::confirm_auto_recording,
+            meeting_detect::commands::cancel_auto_recording,
+            meeting_detect::commands::get_screen_recording_permission,
+            meeting_detect::commands::request_screen_recording_permission,
             translation::meeting::translate_meeting,
             translation::meeting::cancel_translate_meeting,
             api::api_save_transcript_config,

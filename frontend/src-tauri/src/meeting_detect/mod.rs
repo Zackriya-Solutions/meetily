@@ -5,9 +5,12 @@
 //! microphone, and the Screen Recording permission. On other platforms the
 //! sources return empty results / `false`, so everything compiles everywhere.
 
+pub mod commands;
 pub mod detector;
 pub mod mic_source;
 pub mod permission;
+pub mod service;
+pub mod settings;
 pub mod title;
 pub mod window_source;
 
