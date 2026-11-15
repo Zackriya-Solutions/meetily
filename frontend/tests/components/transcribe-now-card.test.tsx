@@ -49,3 +49,15 @@ test('meeting page hides the card when transcripts exist or there is no folder',
   expect(shouldShowTranscribeNow(0, null)).toBe(false);
   expect(shouldShowTranscribeNow(0, '')).toBe(false);
 });
+
+test('while a background transcription runs, the card shows Transcribing and cannot start another', async () => {
+  const onTranscribed = mock(() => {});
+  let r: any;
+  await act(async () => {
+    r = create(<TranscribeNowCard meetingId="m1" folderPath="/rec" onTranscribed={onTranscribed} isTranscribing />);
+  });
+  expect(JSON.stringify(r.toJSON())).toContain('Transcribing…');
+  expect(buttons(r).length).toBeGreaterThan(0);
+  for (const b of buttons(r)) expect(b.props.disabled).toBe(true);
+  expect(dialogProps.open).toBe(false);
+});

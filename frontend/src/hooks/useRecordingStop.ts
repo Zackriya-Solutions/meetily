@@ -15,6 +15,11 @@ import {
   readAutoTranscribeAfterRecordOnly,
 } from '@/lib/transcription-mode';
 import {
+  canAutoTranscribe,
+  clearAutoTranscribeMeeting,
+  markAutoTranscribeMeeting,
+} from '@/lib/background-transcription';
+import {
   applyPinnedSummaryLanguageToMeeting,
   detectAndCacheSummaryLanguage,
 } from '@/lib/summary-language-preferences';
@@ -412,19 +417,27 @@ export function useRecordingStop(
 
           // Optionally start transcribing the saved recording in the background
           if (isRecordOnly && folderPath && readAutoTranscribeAfterRecordOnly()) {
-            const isParakeet = transcriptModelConfig?.provider === 'parakeet';
-            invoke('start_retranscription_command', {
-              meetingId,
-              meetingFolderPath: folderPath,
-              language: isParakeet || !selectedLanguage || selectedLanguage === 'auto' ? null : selectedLanguage,
-              model: transcriptModelConfig?.model || null,
-              provider: transcriptModelConfig?.provider || null,
-            }).catch((error) => {
-              console.error('Failed to start automatic transcription:', error);
-              toast.error('Could not start transcription', {
-                description: 'Open the meeting and use "Transcribe now" instead.',
+            if (!canAutoTranscribe(transcriptModelConfig?.provider)) {
+              toast.info('Automatic transcription skipped', {
+                description: 'It needs a local transcription model (Whisper or Parakeet). Open the meeting and use "Transcribe now" instead.',
               });
-            });
+            } else {
+              const isParakeet = transcriptModelConfig?.provider === 'parakeet';
+              markAutoTranscribeMeeting(meetingId);
+              invoke('start_retranscription_command', {
+                meetingId,
+                meetingFolderPath: folderPath,
+                language: isParakeet || !selectedLanguage || selectedLanguage === 'auto' ? null : selectedLanguage,
+                model: transcriptModelConfig?.model || null,
+                provider: transcriptModelConfig?.provider || null,
+              }).catch((error) => {
+                console.error('Failed to start automatic transcription:', error);
+                clearAutoTranscribeMeeting(meetingId);
+                toast.error('Could not start transcription', {
+                  description: 'Open the meeting and use "Transcribe now" instead.',
+                });
+              });
+            }
           }
 
           // Show success toast with navigation option

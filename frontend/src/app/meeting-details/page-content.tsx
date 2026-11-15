@@ -13,6 +13,7 @@ import { ModelConfig } from '@/components/ModelSettingsModal';
 import { TranscribeNowCard, shouldShowTranscribeNow } from '@/components/MeetingDetails/TranscribeNowCard';
 import { RecordingPlayer } from '@/components/MeetingDetails/RecordingPlayer';
 import { findActiveSegmentIndex, type TimedSegment } from '@/lib/playback';
+import { useBackgroundTranscription } from '@/hooks/meeting-details/useBackgroundTranscription';
 
 // Custom hooks
 import { useMeetingData } from '@/hooks/meeting-details/useMeetingData';
@@ -176,20 +177,9 @@ export default function PageContent({
     }
   };
 
-  // Background (automatic) transcription finishes without a dialog open: reload the transcripts.
-  const refetchRef = useRef(onRefetchTranscripts);
-  useEffect(() => { refetchRef.current = onRefetchTranscripts; }, [onRefetchTranscripts]);
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    let cancelled = false;
-    import('@tauri-apps/api/event')
-      .then(({ listen }) => listen<{ meeting_id: string }>('retranscription-complete', (event) => {
-        if (event.payload.meeting_id === meeting.id) void refetchRef.current?.();
-      }))
-      .then((fn) => { if (cancelled) fn(); else unlisten = fn; })
-      .catch((error) => console.warn('Could not listen for transcription completion:', error));
-    return () => { cancelled = true; unlisten?.(); };
-  }, [meeting.id]);
+  // Background (automatic) transcription: show it running, reload transcripts when it
+  // finishes, and report its errors, since no dialog is open for it.
+  const backgroundTranscription = useBackgroundTranscription(meeting.id, onRefetchTranscripts);
 
   // Track page view
   useEffect(() => {
@@ -256,6 +246,7 @@ export default function PageContent({
                 meetingId={meeting.id}
                 folderPath={meeting.folder_path}
                 onTranscribed={handleTranscribed}
+                isTranscribing={backgroundTranscription.isTranscribing}
               />
             )}
             {meeting.folder_path && (

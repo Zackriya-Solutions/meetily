@@ -29,7 +29,9 @@ const saveMeeting = mock(async (_t: string, _tr: unknown[], _f: string | null) =
 const push = mock((_url: string) => {});
 const setStatus = mock((_s: string, _m?: string) => {});
 const flushBuffer = mock(() => {});
-const toastMock = { success: () => {}, error: () => {}, warning: () => {}, info: () => {} };
+const toastInfo = mock((_m: string, _o?: any) => {});
+const toastMock = { success: () => {}, error: () => {}, warning: () => {}, info: toastInfo };
+let transcriptModelConfig = { provider: 'localWhisper', model: 'base' };
 const handlers = new Map<string, (event: { payload: any }) => unknown>();
 const listen = mock(async (name: string, cb: (event: { payload: any }) => unknown) => {
   handlers.set(name, cb);
@@ -61,7 +63,7 @@ mock.module('../../src/contexts/RecordingStateContext', () => ({
   useRecordingState: () => ({ status: 'idle', setStatus, isStopping: false, isProcessing: false, isSaving: false }),
 }));
 mock.module('../../src/contexts/ConfigContext', () => ({
-  useConfig: () => ({ selectedLanguage: 'en', transcriptModelConfig: { provider: 'whisper', model: 'base' } }),
+  useConfig: () => ({ selectedLanguage: 'en', transcriptModelConfig }),
 }));
 mock.module('../../src/services/storageService', () => ({
   storageService: { saveMeeting, getMeeting: async () => ({ title: 'Saved' }) },
@@ -106,7 +108,7 @@ async function stop(mode: string | null, opts: StopOpts = {}) {
 
   if (opts.autoTranscribe) store.set('auto_transcribe_after_record_only', 'true');
   invokeCalls.length = 0;
-  for (const m of [getTranscriptionStatus, saveMeeting, push, setStatus, flushBuffer, invokeMock]) m.mockClear();
+  for (const m of [getTranscriptionStatus, saveMeeting, push, setStatus, flushBuffer, invokeMock, toastInfo]) m.mockClear();
   const win = {
     localStorage: storage, sessionStorage: storage, addEventListener() {}, removeEventListener() {},
   };
@@ -172,8 +174,23 @@ describe('record-only stop flow', () => {
     await stop('record_only', { autoTranscribe: true });
     const call = invokeCalls.find(c => c[0] === 'start_retranscription_command');
     expect(call?.[1]).toEqual({
-      meetingId: 'm1', meetingFolderPath: '/rec/folder', language: 'en', model: 'base', provider: 'whisper',
+      meetingId: 'm1', meetingFolderPath: '/rec/folder', language: 'en', model: 'base', provider: 'localWhisper',
     });
+    // The meeting page uses this marker to show the background job and report its errors.
+    expect(store.get('auto_transcribe_meeting_id')).toBe('m1');
+  });
+
+  test('auto-transcribe is skipped with an explanation when the provider is not a local model', async () => {
+    transcriptModelConfig = { provider: 'deepgram', model: 'nova' };
+    try {
+      await stop('record_only', { autoTranscribe: true });
+    } finally {
+      transcriptModelConfig = { provider: 'localWhisper', model: 'base' };
+    }
+    expect(saveMeeting).toHaveBeenCalledTimes(1);
+    expect(invokeCalls.map(c => c[0])).not.toContain('start_retranscription_command');
+    expect(toastInfo).toHaveBeenCalledTimes(1);
+    expect(store.has('auto_transcribe_meeting_id')).toBe(false);
   });
 
   test('record_only waits for a recording-stopped event that arrives after stop_recording resolved', async () => {
