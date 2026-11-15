@@ -27,10 +27,12 @@ afterAll(() => {
 });
 
 let modelReady = false;
+let liveStartsEnabled = true;
+const LIVE = { provider: 'parakeet', model: 'p', language: 'en' };
 const calls: Array<[string, unknown]> = [];
 const invokeMock = mock(async (cmd: string, args?: unknown) => {
   calls.push([cmd, args]);
-  if (cmd === 'api_get_transcript_config') return { provider: 'parakeet' };
+  if (cmd === 'get_engine_settings') return { liveEngine: LIVE, liveStartsEnabled };
   if (cmd === 'parakeet_has_available_models') return modelReady;
   if (cmd === 'parakeet_get_available_models') return [];
   return undefined;
@@ -62,10 +64,10 @@ const storage = {
   removeItem: (k: string) => void store.delete(k),
 };
 
-async function startWith(mode: string) {
+async function startWith(liveOn: boolean) {
   store.clear();
   calls.length = 0;
-  store.set('default_transcription_mode', mode);
+  liveStartsEnabled = liveOn;
   Object.defineProperty(globalThis, 'window', {
     configurable: true,
     value: { localStorage: storage, sessionStorage: storage, addEventListener() {}, removeEventListener() {} },
@@ -83,16 +85,24 @@ async function startWith(mode: string) {
 
 beforeEach(() => { modelReady = false; });
 
-describe('start with transcription mode', () => {
-  test('record_only start does not require a ready transcription model', async () => {
-    const started = await startWith('record_only');
+describe('start with the live switch', () => {
+  test('start passes liveEngine null when switch is off, without requiring a ready model', async () => {
+    const started = await startWith(false);
     expect(started.length).toBe(1);
-    expect((started[0][1] as any).transcriptionMode).toBe('record_only');
-    expect(store.get('last_recording_transcription_mode')).toBe('record_only');
+    expect((started[0][1] as any).liveEngine).toBeNull();
+    expect(calls.map(([c]) => c)).not.toContain('parakeet_has_available_models');
   });
 
-  test('live start is still blocked when the model is not ready', async () => {
-    const started = await startWith('live');
+  test('live start passes the selected engine when the model is ready', async () => {
+    modelReady = true;
+    const started = await startWith(true);
+    expect(started.length).toBe(1);
+    expect((started[0][1] as any).liveEngine).toEqual(LIVE);
+  });
+
+  test('live start is still blocked when the selected engine model is not ready', async () => {
+    const started = await startWith(true);
     expect(started.length).toBe(0);
+    expect(calls.map(([c]) => c)).toContain('parakeet_has_available_models');
   });
 });

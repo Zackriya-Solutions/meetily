@@ -8,10 +8,7 @@ import { cachedDeviceLabel } from '@/lib/audioDevices';
 import { toast } from 'sonner';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { useConfig } from '@/contexts/ConfigContext';
-import {
-  readAutoTranscribeAfterRecordOnly,
-  writeAutoTranscribeAfterRecordOnly,
-} from '@/lib/transcription-mode';
+import { getEngineSettings, updateEngineSettings } from '@/lib/engine-settings';
 
 export interface RecordingPreferences {
   device_selection_version: [number, number];
@@ -67,7 +64,9 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
   }, []);
 
   useEffect(() => {
-    setAutoTranscribeRecordOnly(readAutoTranscribeAfterRecordOnly());
+    getEngineSettings()
+      .then((settings) => setAutoTranscribeRecordOnly(settings.autoTranscribeAfterStop === true))
+      .catch((error) => console.error('Failed to load automatic transcription setting:', error));
   }, []);
 
   // Load recording notification preference
@@ -267,8 +266,13 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
         <Switch
           checked={autoTranscribeRecordOnly}
           onCheckedChange={(checked) => {
+            const previous = autoTranscribeRecordOnly;
             setAutoTranscribeRecordOnly(checked);
-            writeAutoTranscribeAfterRecordOnly(checked);
+            updateEngineSettings({ autoTranscribeAfterStop: checked }).catch((error) => {
+              console.error('Failed to save automatic transcription setting:', error);
+              setAutoTranscribeRecordOnly(previous);
+              toast.error('Could not save setting');
+            });
           }}
         />
       </div>

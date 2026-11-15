@@ -10,10 +10,7 @@ import { transcriptService } from '@/services/transcriptService';
 import Analytics from '@/lib/analytics';
 import { invoke } from '@tauri-apps/api/core';
 import { useConfig } from '@/contexts/ConfigContext';
-import {
-  LAST_RECORDING_MODE_KEY,
-  readAutoTranscribeAfterRecordOnly,
-} from '@/lib/transcription-mode';
+import { getEngineSettings, takeLiveSelectionAtStop } from '@/lib/engine-settings';
 import {
   canAutoTranscribe,
   clearAutoTranscribeMeeting,
@@ -202,15 +199,14 @@ export function useRecordingStop(
     }
     stopInProgressRef.current = true;
 
-    // Consume the mode of the recording that just ended. Remove it so a stale value can never
-    // leak into a later recording (some start paths, e.g. the tray, do not write it).
-    let isRecordOnly = false;
-    try {
-      isRecordOnly = sessionStorage.getItem(LAST_RECORDING_MODE_KEY) === 'record_only';
-      sessionStorage.removeItem(LAST_RECORDING_MODE_KEY);
-    } catch {
-      // Missing/unavailable storage means a live recording.
-    }
+    // Was live transcription on when the recording ended? Taken from what the recording used
+    // (remembered at start / on every switch), because the native slot is gone after stop.
+    // With live off nothing is transcribing, so there is nothing to wait for.
+    const liveOnAtStop = (await takeLiveSelectionAtStop()) !== null;
+    const skipTranscriptionWait = !liveOnAtStop;
+    // Nothing was transcribed at all: save as a record-only meeting (no summary from an empty
+    // transcript). Live that was switched off mid-meeting still has its transcript to save.
+    const isRecordOnly = skipTranscriptionWait && transcriptsRef.current.length === 0;
 
     // Set status to STOPPING immediately
     setStatus(RecordingStatus.STOPPING);
@@ -228,8 +224,8 @@ export function useRecordingStop(
       // This function only handles post-stop processing (transcription wait, API call, navigation)
       console.log('Recording already stopped by RecordingControls, processing transcription...');
 
-      // Record-only meetings have no live transcription to wait for: save straight away.
-      if (isRecordOnly) {
+      // With live transcription off there is nothing to wait for: save straight away.
+      if (skipTranscriptionWait) {
         setStatus(RecordingStatus.SAVING, 'Saving recording...');
       } else {
         setStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, 'Waiting for transcription...');
@@ -239,10 +235,10 @@ export function useRecordingStop(
       const MAX_WAIT_TIME = 60000; // 60 seconds maximum wait (increased for longer processing)
       const POLL_INTERVAL = 500; // Check every 500ms
       let elapsedTime = 0;
-      let transcriptionComplete = isRecordOnly;
+      let transcriptionComplete = skipTranscriptionWait;
 
       // Listen for transcription-complete event
-      const unlistenComplete = isRecordOnly ? () => {} : await listen('transcription-complete', () => {
+      const unlistenComplete = skipTranscriptionWait ? () => {} : await listen('transcription-complete', () => {
         console.log('Received transcription-complete event');
         transcriptionComplete = true;
       });
@@ -288,14 +284,17 @@ export function useRecordingStop(
 
       if (!transcriptionComplete && elapsedTime >= MAX_WAIT_TIME) {
         console.warn('⏰ Transcription wait timeout reached after', elapsedTime, 'ms');
-      } else if (!isRecordOnly) {
+      } else if (!skipTranscriptionWait) {
         console.log('✅ Transcription completed after', elapsedTime, 'ms');
         // Wait longer for any late transcript segments (increased from 1s to 4s)
         console.log('⏳ Waiting for late transcript segments...');
         await new Promise(resolve => setTimeout(resolve, 4000));
       }
 
-      if (!isRecordOnly) {
+      if (skipTranscriptionWait) {
+        // Live was switched off mid-meeting: keep any lines still buffered.
+        if (!isRecordOnly) flushBuffer();
+      } else {
         // Final buffer flush: process ALL remaining transcripts regardless of timing
         const flushStartTime = Date.now();
         console.log('🔄 Final buffer flush: forcing processing of any remaining transcripts...', {
@@ -324,14 +323,14 @@ export function useRecordingStop(
       // This ensures user sees all transcripts streaming in before database save
       if (isCallApi && transcriptionComplete == true) {
 
-        setStatus(RecordingStatus.SAVING, isRecordOnly ? 'Saving recording...' : 'Saving meeting to database...');
+        setStatus(RecordingStatus.SAVING, skipTranscriptionWait ? 'Saving recording...' : 'Saving meeting to database...');
 
         // Get fresh transcript state (ALL transcripts including late ones)
-        const freshTranscripts = isRecordOnly ? [] : [...transcriptsRef.current];
+        const freshTranscripts = [...transcriptsRef.current];
 
-        // Record-only saves right away, so this recording's recording-stopped event may not
-        // have arrived yet (live mode waits several seconds above, which hides the race).
-        if (isRecordOnly) {
+        // Without a live wait we save right away, so this recording's recording-stopped event may
+        // not have arrived yet (waiting for live transcription takes seconds, which hides the race).
+        if (skipTranscriptionWait) {
           await waitForStoppedEvent(STOPPED_EVENT_WAIT_MS);
           if (recordingStoppedDataRef.current) {
             await recordingStoppedDataRef.current;
@@ -420,7 +419,15 @@ export function useRecordingStop(
           setStatus(RecordingStatus.COMPLETED);
 
           // Optionally start transcribing the saved recording in the background
-          if (isRecordOnly && folderPath && readAutoTranscribeAfterRecordOnly()) {
+          let autoTranscribe = false;
+          if (isRecordOnly && folderPath) {
+            try {
+              autoTranscribe = (await getEngineSettings()).autoTranscribeAfterStop === true;
+            } catch (error) {
+              console.warn('Could not read automatic transcription setting:', error);
+            }
+          }
+          if (autoTranscribe && folderPath) {
             if (!canAutoTranscribe(transcriptModelConfig?.provider)) {
               toast.info('Automatic transcription skipped', {
                 description: 'It needs a local transcription model (Whisper or Parakeet). Open the meeting and use "Transcribe now" instead.',

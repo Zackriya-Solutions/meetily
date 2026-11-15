@@ -13,17 +13,8 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import Analytics from '@/lib/analytics';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import type { TranscriptionErrorPayload } from '@/services/transcriptService';
-import {
-  SELECTABLE_MODES,
-  readDefaultTranscriptionMode,
-  writeDefaultTranscriptionMode,
-  type TranscriptionMode,
-} from '@/lib/transcription-mode';
-
-const MODE_LABELS: Partial<Record<TranscriptionMode, string>> = {
-  live: 'Live transcript',
-  record_only: 'Record only',
-};
+import { LiveTranscriptionControl } from '@/components/LiveTranscriptionControl';
+import { getLiveTranscriptionState, rememberLiveSelection } from '@/lib/engine-settings';
 
 interface RecordingControlsProps {
   isRecording: boolean;
@@ -60,15 +51,6 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   const isPaused = recordingState.isPaused;
   const isGloballyStopping = recordingState.isStopping;
   const isStartingRecording = recordingState.isStartingRecording;
-
-  const [transcriptionMode, setTranscriptionMode] = useState<TranscriptionMode>('live');
-  useEffect(() => {
-    setTranscriptionMode(readDefaultTranscriptionMode());
-  }, []);
-  const handleModeChange = (mode: TranscriptionMode) => {
-    setTranscriptionMode(mode);
-    writeDefaultTranscriptionMode(mode);
-  };
 
   const [showPlayback, setShowPlayback] = useState(false);
   const [recordingPath, setRecordingPath] = useState<string | null>(null);
@@ -172,6 +154,12 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
       const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
       const savePath = `${dataDir}/recording-${timestamp}.wav`;
       console.log('Saving recording to:', savePath);
+      // The native live slot is gone once stop completes, so record whether live was on now.
+      try {
+        rememberLiveSelection(await getLiveTranscriptionState());
+      } catch {
+        // Keep whatever was remembered while recording.
+      }
       console.log('About to call stop_recording command');
       const result = await invoke<StopOutcome>('stop_recording', {
         args: {
@@ -507,30 +495,8 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
           )}
         </div>
 
-        {/* Transcription mode selector (locked while a recording is active) */}
-        <div
-          role="radiogroup"
-          aria-label="Transcription mode"
-          className="flex self-center rounded-full bg-gray-100 p-0.5 text-xs"
-        >
-          {SELECTABLE_MODES.map((mode) => (
-            <button
-              key={mode}
-              type="button"
-              role="radio"
-              aria-checked={transcriptionMode === mode}
-              disabled={isRecording || isStartingRecording}
-              onClick={() => handleModeChange(mode)}
-              className={`rounded-full px-3 py-1 transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
-                transcriptionMode === mode
-                  ? 'bg-white text-gray-900 shadow-sm'
-                  : 'text-gray-600 hover:text-gray-900'
-              }`}
-            >
-              {MODE_LABELS[mode]}
-            </button>
-          ))}
-        </div>
+        {/* Live transcription switch and engine picker (works before and during a recording) */}
+        <LiveTranscriptionControl isRecording={isRecording} disabled={isStartingRecording} />
 
         {/* Show validation status only */}
         {isValidatingModel && (

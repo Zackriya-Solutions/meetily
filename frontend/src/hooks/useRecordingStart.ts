@@ -13,7 +13,7 @@ import {
   type ModelWithStatus,
 } from '@/lib/transcription-model-readiness';
 import { toast } from 'sonner';
-import { readDefaultTranscriptionMode, rememberRecordingMode } from '@/lib/transcription-mode';
+import { resolveLiveEngineForStart, type EngineSelection } from '@/lib/engine-settings';
 
 const TRANSCRIPTION_RUNTIME_START_ERROR_CODE = 'TRANSCRIPTION_RUNTIME_INITIALIZATION_FAILED';
 const TRANSCRIPTION_RUNTIME_USER_MESSAGE = 'Speech recognition could not initialize. Restart Meetily. If the problem continues, repair or reinstall the app.';
@@ -24,10 +24,6 @@ const isTranscriptionRuntimeStartError = (error: unknown) =>
 interface UseRecordingStartReturn {
   handleRecordingStart: () => Promise<void>;
   isAutoStarting: boolean;
-}
-
-interface TranscriptConfig {
-  provider?: string;
 }
 
 /**
@@ -69,20 +65,22 @@ export function useRecordingStart(
     return `Meeting ${day}_${month}_${year}_${hours}_${minutes}_${seconds}`;
   }, []);
 
-  const getTranscriptionProvider = useCallback(async (): Promise<string> => {
+  // Engine for live transcription, or null when the live switch is off (record only).
+  const loadLiveEngine = useCallback(async (): Promise<EngineSelection | null> => {
     try {
-      const config = await invoke<TranscriptConfig | null>('api_get_transcript_config');
-      return config?.provider || 'parakeet';
+      return await resolveLiveEngineForStart();
     } catch (error) {
-      console.error('Failed to load transcription provider:', error);
-      return 'parakeet';
+      console.error('Failed to load engine settings:', error);
+      toast.error('Could not load transcription settings', {
+        description: 'Recording will start without live transcription.',
+      });
+      return null;
     }
   }, []);
 
   // Check the selected local transcription provider, not a hardcoded engine.
-  const checkTranscriptionModelReady = useCallback(async (): Promise<boolean> => {
+  const checkTranscriptionModelReady = useCallback(async (provider: string): Promise<boolean> => {
     try {
-      const provider = await getTranscriptionProvider();
       const commands = getProviderCommands(provider);
 
       if (commands) {
@@ -96,12 +94,11 @@ export function useRecordingStart(
       console.error('Failed to check transcription model status:', error);
       return false;
     }
-  }, [getTranscriptionProvider]);
+  }, []);
 
   // Check download status for the selected local transcription provider.
-  const checkIfModelDownloading = useCallback(async (): Promise<boolean> => {
+  const checkIfModelDownloading = useCallback(async (provider: string): Promise<boolean> => {
     try {
-      const provider = await getTranscriptionProvider();
       const commands = getProviderCommands(provider);
       if (!commands) return false;
 
@@ -111,7 +108,7 @@ export function useRecordingStart(
       console.error('Failed to check model download status:', error);
       return false; // Default to not downloading (will show error + modal)
     }
-  }, [getTranscriptionProvider]);
+  }, []);
 
   // The Rust recording command validates the same provider again before capture.
   const checkModelReady = checkTranscriptionModelReady;
@@ -127,11 +124,11 @@ export function useRecordingStart(
       console.log('handleRecordingStart called - checking selected transcription model status');
 
       // Check the selected transcription model before starting.
-      // record_only needs no transcription model; the backend skips its check too.
-      const mode = readDefaultTranscriptionMode();
-      const modelReady = mode === 'record_only' || await checkModelReady();
+      // Only live transcription needs a ready model; the backend checks the same selection again.
+      const liveEngine = await loadLiveEngine();
+      const modelReady = liveEngine === null || await checkModelReady(liveEngine.provider);
       if (!modelReady) {
-        const isDownloading = await checkIfModelDownloading();
+        const isDownloading = await checkIfModelDownloading(liveEngine?.provider ?? '');
         if (isDownloading) {
           toast.info('Model download in progress', {
             description: 'Please wait for the transcription model to finish downloading before recording.',
@@ -164,7 +161,7 @@ export function useRecordingStart(
         selectedDevices?.micDevice || null,
         selectedDevices?.systemDevice || null,
         randomTitle,
-        mode
+        liveEngine
       );
       console.log('Backend recording started successfully');
 
@@ -174,7 +171,6 @@ export function useRecordingStart(
       setIsRecording(true); // This will also update the sidebar via the useEffect
       clearTranscripts(); // Clear previous transcripts when starting new recording
       setIsMeetingActive(true);
-      rememberRecordingMode(mode);
       Analytics.trackButtonClick('start_recording', 'home_page');
 
       // Show recording notification if enabled
@@ -210,7 +206,7 @@ export function useRecordingStart(
     } finally {
       isStartingRef.current = false;
     }
-  }, [generateMeetingTitle, setMeetingTitle, setIsRecording, clearTranscripts, setIsMeetingActive, checkModelReady, checkIfModelDownloading, selectedDevices, showModal, setStatus]);
+  }, [generateMeetingTitle, setMeetingTitle, setIsRecording, clearTranscripts, setIsMeetingActive, checkModelReady, checkIfModelDownloading, loadLiveEngine, selectedDevices, showModal, setStatus]);
 
   // Check for autoStartRecording flag and start recording automatically
   useEffect(() => {
@@ -223,11 +219,11 @@ export function useRecordingStart(
           sessionStorage.removeItem('autoStartRecording'); // Clear the flag
 
           // Check the selected transcription model before starting.
-          // record_only needs no transcription model; the backend skips its check too.
-          const mode = readDefaultTranscriptionMode();
-          const modelReady = mode === 'record_only' || await checkModelReady();
+          // Only live transcription needs a ready model; the backend checks the same selection again.
+          const liveEngine = await loadLiveEngine();
+          const modelReady = liveEngine === null || await checkModelReady(liveEngine.provider);
           if (!modelReady) {
-            const isDownloading = await checkIfModelDownloading();
+            const isDownloading = await checkIfModelDownloading(liveEngine?.provider ?? '');
             if (isDownloading) {
               toast.info('Model download in progress', {
                 description: 'Please wait for the transcription model to finish downloading before recording.',
@@ -260,7 +256,7 @@ export function useRecordingStart(
               selectedDevices?.micDevice || null,
               selectedDevices?.systemDevice || null,
               generatedMeetingTitle,
-              mode
+              liveEngine
             );
             console.log('Auto-start backend recording result:', result);
 
@@ -270,7 +266,6 @@ export function useRecordingStart(
             setIsRecording(true);
             clearTranscripts();
             setIsMeetingActive(true);
-            rememberRecordingMode(mode);
             Analytics.trackButtonClick('start_recording', 'sidebar_auto');
 
             // Show recording notification if enabled
@@ -310,6 +305,7 @@ export function useRecordingStart(
     setIsMeetingActive,
     checkModelReady,
     checkIfModelDownloading,
+    loadLiveEngine,
     showModal,
     setStatus,
   ]);
@@ -326,11 +322,11 @@ export function useRecordingStart(
       setIsAutoStarting(true);
 
       // Check the selected transcription model before starting.
-      // record_only needs no transcription model; the backend skips its check too.
-      const mode = readDefaultTranscriptionMode();
-      const modelReady = mode === 'record_only' || await checkModelReady();
+      // Only live transcription needs a ready model; the backend checks the same selection again.
+      const liveEngine = await loadLiveEngine();
+      const modelReady = liveEngine === null || await checkModelReady(liveEngine.provider);
       if (!modelReady) {
-        const isDownloading = await checkIfModelDownloading();
+        const isDownloading = await checkIfModelDownloading(liveEngine?.provider ?? '');
         if (isDownloading) {
           toast.info('Model download in progress', {
             description: 'Please wait for the transcription model to finish downloading before recording.',
@@ -362,7 +358,7 @@ export function useRecordingStart(
           selectedDevices?.micDevice || null,
           selectedDevices?.systemDevice || null,
           generatedMeetingTitle,
-          mode
+          liveEngine
         );
         console.log('Backend recording result:', result);
 
@@ -372,7 +368,6 @@ export function useRecordingStart(
         setIsRecording(true);
         clearTranscripts();
         setIsMeetingActive(true);
-        rememberRecordingMode(mode);
         Analytics.trackButtonClick('start_recording', 'sidebar_direct');
 
         // Show recording notification if enabled
@@ -414,6 +409,7 @@ export function useRecordingStart(
     setIsMeetingActive,
     checkModelReady,
     checkIfModelDownloading,
+    loadLiveEngine,
     showModal,
     setStatus,
   ]);

@@ -7,7 +7,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
-import type { TranscriptionMode } from '@/lib/transcription-mode';
+import { rememberLiveSelection, type EngineSelection } from '@/lib/engine-settings';
 
 export type StopOutcome = 'stopped' | 'already_stopping' | 'not_active';
 
@@ -88,21 +88,23 @@ export class RecordingService {
    * @param micDeviceName - Microphone device name (null for default)
    * @param systemDeviceName - System audio device name (null for default)
    * @param meetingName - Meeting name/title
-   * @param transcriptionMode - 'live' | 'record_only' | 'live_translate'
+   * @param liveEngine - engine for live transcription, or null to start with live transcription off
    * @returns Promise<void>
    */
   async startRecordingWithDevices(
     micDeviceName: string | null,
     systemDeviceName: string | null,
     meetingName: string,
-    transcriptionMode: TranscriptionMode
+    liveEngine: EngineSelection | null
   ): Promise<void> {
-    return withStartTimeout(invoke('start_recording_with_devices_and_meeting', {
+    await withStartTimeout(invoke('start_recording_with_devices_and_meeting', {
       micDeviceName,
       systemDeviceName,
       meetingName,
-      transcriptionMode
+      liveEngine
     }));
+    // Remembered for the stop flow: the native slot is gone by the time stop completes.
+    rememberLiveSelection(liveEngine);
   }
 
   /**

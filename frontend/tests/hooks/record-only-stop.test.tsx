@@ -20,8 +20,12 @@ afterAll(() => {
 });
 
 const invokeCalls: Array<[string, any]> = [];
+let autoTranscribeSetting = false;
+let nativeLiveState: unknown = null;
 const invokeMock = mock(async (cmd: string, args?: any) => {
   invokeCalls.push([cmd, args]);
+  if (cmd === 'get_engine_settings') return { autoTranscribeAfterStop: autoTranscribeSetting };
+  if (cmd === 'get_live_transcription_state') return nativeLiveState;
   return cmd === 'plugin:store|get' ? [null, false] : undefined;
 });
 const getTranscriptionStatus = mock(async () => ({ is_processing: false, chunks_in_queue: 0, last_activity_ms: 0 }));
@@ -32,6 +36,8 @@ const flushBuffer = mock(() => {});
 const toastInfo = mock((_m: string, _o?: any) => {});
 const toastError = mock((_m: string, _o?: any) => {});
 const toastMock = { success: () => {}, error: toastError, warning: () => {}, info: toastInfo };
+const LIVE_TRANSCRIPT = { id: 'x', text: 'live text', timestamp: '00:00' };
+const transcriptsRef: { current: Array<typeof LIVE_TRANSCRIPT> } = { current: [] };
 let transcriptModelConfig = { provider: 'localWhisper', model: 'base' };
 const handlers = new Map<string, (event: { payload: any }) => unknown>();
 const listen = mock(async (name: string, cb: (event: { payload: any }) => unknown) => {
@@ -46,7 +52,7 @@ mock.module('sonner', () => ({ toast: toastMock }));
 mock.module('next/navigation', () => ({ useRouter: () => ({ push }) }));
 mock.module('../../src/contexts/TranscriptContext', () => ({
   useTranscripts: () => ({
-    transcriptsRef: { current: [{ id: 'x', text: 'live text', timestamp: '00:00' }] },
+    transcriptsRef,
     flushBuffer, clearTranscripts: () => {}, meetingTitle: 'Title', markMeetingAsSaved: async () => {},
   }),
 }));
@@ -80,6 +86,8 @@ mock.module('../../src/lib/summary-language-preferences', () => ({
 }));
 
 const { useRecordingStop } = await import('../../src/hooks/useRecordingStop');
+const engine = await import('../../src/lib/engine-settings');
+const LIVE = { provider: 'localWhisper', model: 'base', language: 'en' as const };
 
 const store = new Map<string, string>();
 const storage = {
@@ -99,15 +107,24 @@ type StopOpts = {
   /** Fire `recording-stopped` with this payload this many ms after the stop handler starts. */
   lateEvent?: { delayMs: number; payload: any };
   callApi?: boolean;
+  /** Runs after the mode is applied, before the stop handler. */
+  before?: () => void;
 };
 
-async function stop(mode: string | null, opts: StopOpts = {}) {
+/**
+ * 'live' / 'record_only': what the recording used (remembered at start). null: nothing was
+ * remembered (e.g. tray start), so the stop flow asks Rust, which answers `nativeLiveState`.
+ */
+async function stop(mode: 'live' | 'record_only' | null, opts: StopOpts = {}) {
   store.clear();
   handlers.clear();
   for (const [k, v] of Object.entries(opts.stale ?? {})) store.set(k, v);
-  if (mode) store.set('last_recording_transcription_mode', mode);
-
-  if (opts.autoTranscribe) store.set('auto_transcribe_after_record_only', 'true');
+  if (mode === 'live') engine.rememberLiveSelection(LIVE);
+  else if (mode === 'record_only') engine.rememberLiveSelection(null);
+  else engine.forgetLiveSelection();
+  transcriptsRef.current = mode === 'live' ? [LIVE_TRANSCRIPT] : [];
+  autoTranscribeSetting = opts.autoTranscribe ?? false;
+  opts.before?.();
   invokeCalls.length = 0;
   for (const m of [getTranscriptionStatus, saveMeeting, push, setStatus, flushBuffer, invokeMock, toastInfo]) m.mockClear();
   toastError.mockClear();
@@ -162,13 +179,39 @@ describe('record-only stop flow', () => {
     expect(saveMeeting.mock.calls[0]?.[1]).toHaveLength(1);
   }, 15000);
 
-  test('stop consumes the stored mode so it cannot leak into a later recording', async () => {
-    await stop('record_only');
-    expect(store.has('last_recording_transcription_mode')).toBe(false);
-    // A later stop with no stored mode (e.g. started from the tray) is treated as live.
+  test('stop flow waits for transcription only when get_live_transcription_state returns non-null', async () => {
+    nativeLiveState = null;
     await stop(null);
-    expect(getTranscriptionStatus).toHaveBeenCalled();
+    expect(getTranscriptionStatus).not.toHaveBeenCalled();
+    expect(invokeCalls.map(c => c[0])).toContain('get_live_transcription_state');
+    nativeLiveState = LIVE;
+    try {
+      await stop(null);
+      expect(getTranscriptionStatus).toHaveBeenCalled();
+    } finally {
+      nativeLiveState = null;
+    }
   }, 15000);
+
+  test('the remembered live state is used once, so it cannot leak into a later recording', async () => {
+    await stop('live');
+    expect(getTranscriptionStatus).toHaveBeenCalled();
+    getTranscriptionStatus.mockClear();
+    nativeLiveState = null;
+    await stop(null);
+    expect(getTranscriptionStatus).not.toHaveBeenCalled();
+  }, 30000);
+
+  test('live switched off mid-meeting saves without waiting but keeps the transcript it already has', async () => {
+    engine.rememberLiveSelection(null);
+    await stop('record_only', { before: () => { transcriptsRef.current = [LIVE_TRANSCRIPT]; } });
+    expect(getTranscriptionStatus).not.toHaveBeenCalled();
+    expect(flushBuffer).toHaveBeenCalled();
+    expect(saveMeeting.mock.calls[0]?.[1]).toHaveLength(1);
+    await act(async () => { await new Promise(r => setTimeout(r, 2100)); });
+    expect(push).toHaveBeenCalledWith('/meeting-details?id=m1&source=recording');
+    expect(invokeCalls.map(c => c[0])).not.toContain('start_retranscription_command');
+  });
 
   test('auto-transcribe starts retranscription only when enabled', async () => {
     await stop('record_only');
@@ -252,7 +295,8 @@ describe('record-only stop flow', () => {
     // during the live wait, before the earlier meeting is saved.
     store.clear();
     handlers.clear();
-    store.set('last_recording_transcription_mode', 'live');
+    engine.rememberLiveSelection(LIVE);
+    transcriptsRef.current = [LIVE_TRANSCRIPT];
     for (const m of [saveMeeting, getTranscriptionStatus]) m.mockClear();
     const win = { localStorage: storage, sessionStorage: storage, addEventListener() {}, removeEventListener() {} };
     Object.defineProperty(globalThis, 'window', { configurable: true, value: win });
