@@ -7,7 +7,7 @@ use super::title::{browser_owns_bundle, meeting_display_name, parse_meet_title, 
 
 /// Both signals must hold this long before a meeting is considered started.
 pub const START_AFTER: Duration = Duration::from_secs(6);
-/// Window gone (and browser mic off) this long means the meeting ended.
+/// End signal (see [`MUTE_RELEASES_MIC`]) held this long means the meeting ended.
 pub const END_AFTER: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,9 +67,25 @@ struct Suppression {
     gone_since: Option<Duration>,
 }
 
+/// Whether muting in Meet makes the browser stop using the microphone.
+///
+/// Spec 5.1: the meeting ends when the Meet window is gone for 30 s OR the
+/// browser mic is off for 30 s. With `false` (the default, per the spec's
+/// expectation that Meet keeps the device open while muted) mic off alone ends
+/// the meeting. If the manual mute check shows that muting releases the mic,
+/// set this to `true`: mic off then only ends the meeting once the window is
+/// gone too, so a long mute never stops the recording. Either way a hidden Meet
+/// tab (window gone, mic on) keeps the meeting alive.
+///
+/// To decide: join a Meet in Chrome, mute for a minute, and check whether the
+/// browser still appears among the processes capturing input (the mic source
+/// this detector polls, `mic_source.rs`).
+pub const MUTE_RELEASES_MIC: bool = false;
+
 pub struct Detector {
     mode: Mode,
     auto_stop: bool,
+    mute_releases_mic: bool,
     state: State,
     suppressed: Option<Suppression>,
 }
@@ -97,7 +113,13 @@ fn same_meeting(tracked: &Option<String>, window: &Option<String>) -> bool {
 
 impl Detector {
     pub fn new(mode: Mode, auto_stop: bool) -> Self {
-        Self { mode, auto_stop, state: State::Idle, suppressed: None }
+        Self { mode, auto_stop, mute_releases_mic: MUTE_RELEASES_MIC, state: State::Idle, suppressed: None }
+    }
+
+    /// Override [`MUTE_RELEASES_MIC`] (tests cover both policies).
+    pub fn with_mute_releases_mic(mut self, mute_releases_mic: bool) -> Self {
+        self.mute_releases_mic = mute_releases_mic;
+        self
     }
 
     /// The user cancelled / declined the meeting: do not start it again until it ends.
@@ -206,9 +228,12 @@ impl Detector {
     ) -> Decision {
         let window = meet_windows(s)
             .any(|w| w.bundle_id == meeting.bundle_id && same_meeting(&meeting.code, &w.code));
-        // Window gone but browser still capturing = Meet tab hidden: keep going.
-        // Window present with mic off = muted: keep going.
-        let alive = window || mic_on(s, &meeting.bundle_id);
+        // Spec 5.1: ended = window gone 30 s OR browser mic off 30 s. Window gone
+        // but mic still capturing = Meet tab hidden: keep going. Window present
+        // with mic off counts as alive only when muting releases the mic
+        // (MUTE_RELEASES_MIC); otherwise it is the mic-off end signal.
+        let mic = mic_on(s, &meeting.bundle_id);
+        let alive = mic || (self.mute_releases_mic && window);
 
         // The user accepted an ask-first prompt: the detector now owns the recording.
         if !by_detector && s.detector_recording && !s.manual_recording {
@@ -352,12 +377,43 @@ mod tests {
     }
 
     #[test]
-    fn mute_does_not_end_while_window_present() {
+    fn mic_off_for_30s_ends_even_with_window_present() {
+        // Spec 5.1 default (MUTE_RELEASES_MIC = false): browser mic off 30 s = ended.
+        assert!(!MUTE_RELEASES_MIC);
         let mut d = started();
-        // Mic off for 5 minutes while the Meet window stays open.
+        assert_eq!(d.on_snapshot(&snap(9, &rec(Some(MEET), false))), Decision::None); // mic off at 9
+        assert_eq!(d.on_snapshot(&snap(36, &rec(Some(MEET), false))), Decision::None);
+        assert_eq!(d.on_snapshot(&snap(39, &rec(Some(MEET), false))), Decision::StopRecording);
+    }
+
+    #[test]
+    fn mic_back_before_30s_cancels_ending() {
+        let mut d = started();
+        assert_eq!(d.on_snapshot(&snap(9, &rec(Some(MEET), false))), Decision::None);
+        assert_eq!(d.on_snapshot(&snap(30, &rec(Some(MEET), true))), Decision::None);
+        assert_eq!(run(&mut d, 33, 54, &rec(Some(MEET), false)), vec![]);
+    }
+
+    #[test]
+    fn mute_releases_mic_policy_keeps_meeting_while_window_present() {
+        // MUTE_RELEASES_MIC = true: mute in Meet stops the browser's mic use, so
+        // mic off alone must not end a meeting whose window is still open.
+        let mut d = Detector::new(Mode::Automatic, true).with_mute_releases_mic(true);
+        assert_eq!(run(&mut d, 0, 6, &sig(Some(MEET), true)), vec![(6, start_decision())]);
         assert_eq!(run(&mut d, 9, 309, &rec(Some(MEET), false)), vec![]);
-        // Unmuting is fine too.
-        assert_eq!(run(&mut d, 312, 330, &rec(Some(MEET), true)), vec![]);
+        // Window gone too: ends 30 s later.
+        assert_eq!(d.on_snapshot(&snap(312, &rec(None, false))), Decision::None);
+        assert_eq!(d.on_snapshot(&snap(342, &rec(None, false))), Decision::StopRecording);
+    }
+
+    #[test]
+    fn cancelled_meeting_stays_suppressed_while_muted() {
+        // Suppression keeps the window-OR-mic rule: a cancelled meeting is not
+        // recorded again just because the user stayed muted for 30 s.
+        let mut d = started();
+        d.on_cancelled(Some("abc-defg-hij".into()));
+        assert_eq!(run(&mut d, 9, 120, &sig(Some(MEET), false)), vec![]);
+        assert_eq!(run(&mut d, 123, 140, &sig(Some(MEET), true)), vec![]);
     }
 
     #[test]
