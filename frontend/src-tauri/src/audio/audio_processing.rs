@@ -37,10 +37,17 @@ pub fn create_meeting_folder(
     meeting_name: &str,
     create_checkpoints_dir: bool,
 ) -> Result<PathBuf> {
-    let timestamp = Utc::now().format("%Y-%m-%d_%H-%M").to_string();
+    // Seconds, plus a numeric suffix if the folder still exists: two recordings
+    // must never share (and overwrite) one folder.
+    let timestamp = Utc::now().format("%Y-%m-%d_%H-%M-%S").to_string();
     let sanitized_name = sanitize_filename(meeting_name);
     let folder_name = format!("{}_{}", sanitized_name, timestamp);
-    let meeting_folder = base_path.join(folder_name);
+    let mut meeting_folder = base_path.join(&folder_name);
+    let mut n = 2;
+    while meeting_folder.exists() {
+        meeting_folder = base_path.join(format!("{}_{}", folder_name, n));
+        n += 1;
+    }
 
     // Create main meeting folder
     std::fs::create_dir_all(&meeting_folder)?;
@@ -736,4 +743,23 @@ pub fn write_transcript_json_to_file(
     std::fs::write(&file_path, json_string)?;
 
     Ok(file_path.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod meeting_folder_tests {
+    use super::*;
+
+    #[test]
+    fn two_meetings_with_the_same_name_get_separate_folders() {
+        let base = tempfile::tempdir().unwrap();
+        let base = base.path().to_path_buf();
+        let first = create_meeting_folder(&base, "Weekly sync", false).unwrap();
+        let second = create_meeting_folder(&base, "Weekly sync", false).unwrap();
+        assert_ne!(first, second, "a second recording must never share the first one's folder");
+        assert!(first.is_dir() && second.is_dir());
+        let name = first.file_name().unwrap().to_string_lossy().to_string();
+        // Seconds in the name: Weekly_sync_YYYY-MM-DD_HH-MM-SS
+        let stamp = name.rsplit('_').next().unwrap();
+        assert_eq!(stamp.split('-').count(), 3, "{name}");
+    }
 }
