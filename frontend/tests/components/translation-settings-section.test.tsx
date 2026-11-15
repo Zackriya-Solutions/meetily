@@ -21,7 +21,9 @@ const invokeMock = mock(async (cmd: string, args?: any) => {
   if (cmd === 'get_translation_settings') return structuredClone(saved);
   if (cmd === 'save_translation_settings') { Object.assign(saved, args.settings); return undefined; }
   if (cmd === 'get_engine_settings') return structuredClone(engineSettings);
-  if (cmd === 'save_engine_settings') { Object.assign(engineSettings, args.settings); return undefined; }
+  // Like Rust: save never writes consent; set_cloud_consent writes one key.
+  if (cmd === 'save_engine_settings') { const { cloudConsent: _c, ...rest } = args.settings; Object.assign(engineSettings, rest); return undefined; }
+  if (cmd === 'set_cloud_consent') { engineSettings.cloudConsent = { ...engineSettings.cloudConsent, [args.provider]: args.granted }; return undefined; }
   if (cmd === 'api_get_api_key') return apiKey;
   if (cmd === 'api_get_model_config') return { ollamaEndpoint: 'http://box:11434' };
   if (cmd === 'get_anthropic_models') {

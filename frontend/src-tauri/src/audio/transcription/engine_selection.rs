@@ -155,17 +155,23 @@ pub(crate) async fn load_with_legacy_language(
     let live_json: Option<String> = row.try_get("liveEngine").map_err(|e| e.to_string())?;
     let post_json: Option<String> = row.try_get("postMeetingEngine").map_err(|e| e.to_string())?;
 
+    let consent_json: Option<String> = row.try_get("cloudConsent").map_err(|e| e.to_string())?;
+    let cloud_consent: BTreeMap<String, bool> = match consent_json {
+        Some(j) if !j.is_empty() => serde_json::from_str(&j).map_err(|e| e.to_string())?,
+        _ => BTreeMap::new(),
+    };
+
     let (Some(live_json), Some(post_json)) = (live_json, post_json) else {
-        // Legacy row: derive, persist once.
+        // Legacy row: derive, persist once (consent already stored is kept).
         let provider: String = row.try_get("provider").map_err(|e| e.to_string())?;
         let model: String = row.try_get("model").map_err(|e| e.to_string())?;
-        let settings =
+        let mut settings =
             EngineSettings::from_selection(legacy_selection(&provider, &model, legacy_language));
         save_engine_settings(pool, &settings).await?;
+        settings.cloud_consent = cloud_consent;
         return Ok(settings);
     };
 
-    let consent_json: Option<String> = row.try_get("cloudConsent").map_err(|e| e.to_string())?;
     Ok(EngineSettings {
         live_engine: serde_json::from_str(&live_json).map_err(|e| e.to_string())?,
         post_meeting_engine: serde_json::from_str(&post_json).map_err(|e| e.to_string())?,
@@ -178,18 +184,17 @@ pub(crate) async fn load_with_legacy_language(
             .try_get::<i64, _>("autoSummarizeAfterStop")
             .map_err(|e| e.to_string())?
             != 0,
-        cloud_consent: match consent_json {
-            Some(j) if !j.is_empty() => serde_json::from_str(&j).map_err(|e| e.to_string())?,
-            _ => BTreeMap::new(),
-        },
+        cloud_consent,
     })
 }
 
+/// Save everything except `cloud_consent`, which only `set_cloud_consent`
+/// writes: a settings object read before a consent was given must never
+/// withdraw it.
 pub async fn save_engine_settings(pool: &SqlitePool, s: &EngineSettings) -> Result<(), String> {
     s.validate()?;
     let live = serde_json::to_string(&s.live_engine).map_err(|e| e.to_string())?;
     let post = serde_json::to_string(&s.post_meeting_engine).map_err(|e| e.to_string())?;
-    let consent = serde_json::to_string(&s.cloud_consent).map_err(|e| e.to_string())?;
     // Legacy provider/model columns are left untouched on update; on first insert
     // they get the Parakeet default.
     sqlx::query(
@@ -203,8 +208,7 @@ pub async fn save_engine_settings(pool: &SqlitePool, s: &EngineSettings) -> Resu
             postMeetingEngine = excluded.postMeetingEngine,
             liveStartsEnabled = excluded.liveStartsEnabled,
             autoTranscribeAfterStop = excluded.autoTranscribeAfterStop,
-            autoSummarizeAfterStop = excluded.autoSummarizeAfterStop,
-            cloudConsent = excluded.cloudConsent
+            autoSummarizeAfterStop = excluded.autoSummarizeAfterStop
         "#,
     )
     .bind(PROVIDER_PARAKEET)
@@ -214,7 +218,32 @@ pub async fn save_engine_settings(pool: &SqlitePool, s: &EngineSettings) -> Resu
     .bind(s.live_starts_enabled as i64)
     .bind(s.auto_transcribe_after_stop as i64)
     .bind(s.auto_summarize_after_stop as i64)
-    .bind(consent)
+    .bind("{}")
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Keys `set_cloud_consent` accepts: cloud transcription providers plus the
+/// translation consent (`translation::session::CLAUDE_TRANSLATION_CONSENT_KEY`).
+const CONSENT_KEYS: &[&str] = &["deepgram", "openai", "speechmatics", "claude-translation"];
+
+/// Grant or withdraw one consent without touching the others.
+pub async fn set_cloud_consent(pool: &SqlitePool, key: &str, granted: bool) -> Result<(), String> {
+    if !CONSENT_KEYS.contains(&key) {
+        return Err(format!("Unknown consent: {}", key));
+    }
+    // Make sure the row exists (first run), then change this one key atomically.
+    let s = load_engine_settings(pool).await?;
+    save_engine_settings(pool, &s).await?;
+    sqlx::query(
+        "UPDATE transcript_settings \
+         SET cloudConsent = json_set(COALESCE(NULLIF(cloudConsent, ''), '{}'), '$.\"' || $1 || '\"', json($2)) \
+         WHERE id = '1'",
+    )
+    .bind(key)
+    .bind(if granted { "true" } else { "false" })
     .execute(pool)
     .await
     .map_err(|e| e.to_string())?;
@@ -233,12 +262,24 @@ pub mod commands {
         super::load_engine_settings(state.db_manager.pool()).await
     }
 
+    /// Saves everything but `cloudConsent` (see `set_cloud_consent`).
     #[tauri::command]
     pub async fn save_engine_settings(
         state: tauri::State<'_, crate::state::AppState>,
         settings: EngineSettings,
     ) -> Result<(), String> {
         super::save_engine_settings(state.db_manager.pool(), &settings).await
+    }
+
+    /// Grant or withdraw one consent (`provider`: a cloud engine id or
+    /// "claude-translation"), leaving the others as stored.
+    #[tauri::command]
+    pub async fn set_cloud_consent(
+        state: tauri::State<'_, crate::state::AppState>,
+        provider: String,
+        granted: bool,
+    ) -> Result<(), String> {
+        super::set_cloud_consent(state.db_manager.pool(), &provider, granted).await
     }
 }
 
@@ -336,6 +377,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn saving_settings_never_overwrites_consent() {
+        let pool = pool().await;
+        set_cloud_consent(&pool, "deepgram", true).await.unwrap();
+        // A settings object read before the consent was given (stale, empty consent).
+        let mut stale = EngineSettings::defaults();
+        stale.live_starts_enabled = true;
+        save_engine_settings(&pool, &stale).await.unwrap();
+        let loaded = load_with_legacy_language(&pool, None).await.unwrap();
+        assert!(loaded.live_starts_enabled, "the rest of the settings is saved");
+        assert_eq!(loaded.cloud_consent.get("deepgram"), Some(&true), "consent kept");
+    }
+
+    #[tokio::test]
+    async fn set_cloud_consent_merges_and_accepts_the_translation_key() {
+        let pool = pool().await;
+        set_cloud_consent(&pool, "deepgram", true).await.unwrap();
+        set_cloud_consent(&pool, "claude-translation", true).await.unwrap();
+        set_cloud_consent(&pool, "deepgram", false).await.unwrap();
+        let consent = load_with_legacy_language(&pool, None).await.unwrap().cloud_consent;
+        assert_eq!(consent.get("deepgram"), Some(&false));
+        assert_eq!(consent.get("claude-translation"), Some(&true));
+        assert!(set_cloud_consent(&pool, "acme", true).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_migration_keeps_consent() {
+        let pool = pool().await;
+        SettingsRepository::save_transcript_config(&pool, "localWhisper", "large-v3").await.unwrap();
+        sqlx::query("UPDATE transcript_settings SET cloudConsent = '{\"openai\":true}' WHERE id = '1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let s = load_with_legacy_language(&pool, Some("ar")).await.unwrap();
+        assert_eq!(s.cloud_consent.get("openai"), Some(&true));
+    }
+
+    #[tokio::test]
     async fn round_trip_save_load() {
         let pool = pool().await;
         let mut s = EngineSettings::defaults();
@@ -344,8 +422,9 @@ mod tests {
         s.live_starts_enabled = true;
         s.auto_transcribe_after_stop = false;
         s.auto_summarize_after_stop = false;
-        s.cloud_consent.insert("deepgram".into(), true);
         save_engine_settings(&pool, &s).await.unwrap();
+        set_cloud_consent(&pool, "deepgram", true).await.unwrap();
+        s.cloud_consent.insert("deepgram".into(), true);
         assert_eq!(load_with_legacy_language(&pool, None).await.unwrap(), s);
 
         let mut bad = s.clone();

@@ -256,9 +256,15 @@ export async function hasClaudeTranslationConsent(): Promise<boolean> {
   }
 }
 
+/**
+ * Grant or withdraw one consent (a cloud engine id or the translation key). The only way to
+ * change consent: saving the engine settings never writes it, so a stale settings object can
+ * never withdraw one.
+ */
+export async function setCloudConsent(provider: string, granted: boolean): Promise<void> {
+  await invoke('set_cloud_consent', { provider, granted });
+}
+
 export async function grantClaudeTranslationConsent(): Promise<void> {
-  const current = await getEngineSettings();
-  await updateEngineSettings({
-    cloudConsent: { ...(current.cloudConsent ?? {}), [CLAUDE_TRANSLATION_CONSENT_KEY]: true },
-  });
+  await setCloudConsent(CLAUDE_TRANSLATION_CONSENT_KEY, true);
 }

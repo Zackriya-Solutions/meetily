@@ -902,6 +902,7 @@ pub fn run() {
             api::api_get_transcript_config,
             audio::transcription::engine_selection::commands::get_engine_settings,
             audio::transcription::engine_selection::commands::save_engine_settings,
+            audio::transcription::engine_selection::commands::set_cloud_consent,
             audio::transcription::cloud::commands::get_transcript_api_key_presence,
             audio::transcription::cloud::commands::save_transcription_api_key,
             audio::transcription::cloud::commands::test_transcription_api_key,

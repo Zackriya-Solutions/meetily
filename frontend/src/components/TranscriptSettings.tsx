@@ -23,6 +23,7 @@ import {
     isCloudProvider,
     needsArabicFallbackWarning,
     saveTranscriptionApiKey,
+    setCloudConsent,
     testTranscriptionApiKey,
     updateEngineSettings,
     type EngineSelection,
@@ -127,6 +128,13 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
     const acceptConsent = async () => {
         if (!pending || !settings) return;
         const { slot, selection } = pending;
+        try {
+            await setCloudConsent(selection.provider, true);
+        } catch (error) {
+            toast.error('Could not save your choice', { description: error instanceof Error ? error.message : String(error) });
+            return;
+        }
+        // cloudConsent here only updates the local copy; the native save never writes it.
         const ok = await persist({
             cloudConsent: { ...(settings.cloudConsent ?? {}), [selection.provider]: true },
             [slot]: selection,

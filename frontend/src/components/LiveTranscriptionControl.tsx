@@ -25,6 +25,7 @@ import {
   hasClaudeTranslationConsent,
   rememberLiveSelection,
   sameSelection,
+  setCloudConsent,
   setLiveTranscription,
   updateEngineSettings,
   updateTranslationSettings,
@@ -274,10 +275,7 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
     const next = pendingCloud;
     if (!next) return;
     try {
-      const current = await getEngineSettings();
-      await updateEngineSettings({
-        cloudConsent: { ...(current.cloudConsent ?? {}), [next.provider]: true },
-      });
+      await setCloudConsent(next.provider, true);
     } catch (error) {
       toast.error('Could not save your choice', { description: errorText(error) });
       return;

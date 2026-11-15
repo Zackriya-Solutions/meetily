@@ -23,7 +23,9 @@ const calls: Array<[string, any]> = [];
 const invokeMock = mock(async (cmd: string, args?: any) => {
   calls.push([cmd, args]);
   if (cmd === 'get_engine_settings') return structuredClone(engineSettings);
-  if (cmd === 'save_engine_settings') { Object.assign(engineSettings, structuredClone(args.settings)); return undefined; }
+  // Like Rust: save never writes consent; set_cloud_consent writes one key.
+  if (cmd === 'save_engine_settings') { const { cloudConsent: _c, ...rest } = structuredClone(args.settings); Object.assign(engineSettings, rest); return undefined; }
+  if (cmd === 'set_cloud_consent') { engineSettings.cloudConsent = { ...engineSettings.cloudConsent, [args.provider]: args.granted }; return undefined; }
   if (cmd === 'get_transcript_api_key_presence') return { deepgram: false, openai: false, speechmatics: false, ...presence };
   if (cmd === 'save_transcription_api_key') { presence[args.provider] = args.apiKey.length > 0; return undefined; }
   if (cmd === 'test_transcription_api_key') { if (testResult !== 'ok') throw testResult; return undefined; }

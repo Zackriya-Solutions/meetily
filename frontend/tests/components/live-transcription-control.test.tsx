@@ -27,7 +27,9 @@ const calls: Array<[string, any]> = [];
 const invokeMock = mock(async (cmd: string, args?: any) => {
   calls.push([cmd, args]);
   if (cmd === 'get_engine_settings') return structuredClone(settings);
-  if (cmd === 'save_engine_settings') { Object.assign(settings, structuredClone(args.settings)); return undefined; }
+  // Like Rust: save never writes consent; set_cloud_consent writes one key.
+  if (cmd === 'save_engine_settings') { const { cloudConsent: _c, ...rest } = structuredClone(args.settings); Object.assign(settings, rest); return undefined; }
+  if (cmd === 'set_cloud_consent') { settings.cloudConsent = { ...settings.cloudConsent, [args.provider]: args.granted }; return undefined; }
   if (cmd === 'get_live_transcription_state') return liveState;
   if (cmd === 'get_transcript_api_key_presence') return { deepgram: false, openai: false, speechmatics: false, ...presence };
   if (cmd === 'whisper_get_available_models') return [{ name: 'base', size_mb: 1, status: 'Available' }, { name: 'small', size_mb: 2, status: 'Available' }];
@@ -233,7 +235,8 @@ describe('translation consent', () => {
     expect(toastError).not.toHaveBeenCalled();
 
     await click('Allow');
-    expect(sent('save_engine_settings').at(-1)![1].settings.cloudConsent).toEqual({ 'claude-translation': true });
+    expect(sent('set_cloud_consent')).toEqual([['set_cloud_consent', { provider: 'claude-translation', granted: true }]]);
+    expect(settings.cloudConsent).toEqual({ 'claude-translation': true });
     expect(sent('set_live_translation')[0][1]).toEqual({ enabled: true });
     expect(dialogOpen()).toBe(false);
   });
@@ -322,7 +325,7 @@ describe('cloud engine in the live picker', () => {
     await act(async () => { await allow.props.onClick(); });
     expect(settings.cloudConsent.deepgram).toBe(true);
     const order = calls.map(c => c[0]);
-    expect(order.indexOf('save_engine_settings')).toBeLessThan(order.lastIndexOf('set_live_transcription'));
+    expect(order.indexOf('set_cloud_consent')).toBeLessThan(order.lastIndexOf('set_live_transcription'));
     expect(sent('set_live_transcription')[0][1].selection).toMatchObject({ provider: 'deepgram', model: 'nova-3' });
     expect(engineSelect().props.value).toBe('deepgram:nova-3');
   });
