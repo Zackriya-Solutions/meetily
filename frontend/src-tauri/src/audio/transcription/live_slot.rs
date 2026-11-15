@@ -186,6 +186,12 @@ impl LiveEngineSlot {
         self.changes.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Changes so far: differs whenever the selection was set again (switch,
+    /// re-enable, fallback), so the worker can start a new failure streak.
+    pub(crate) fn generation(&self) -> usize {
+        self.changes.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// True once any local (non-cloud) engine has been put in the slot.
     pub fn ever_loaded_local_model(&self) -> bool {
         self.local_model_loaded.load(Ordering::SeqCst)

@@ -567,9 +567,12 @@ impl Drop for AbortOnDrop {
 /// (auth) trips at once.
 const CLOUD_FAILURES_BEFORE_SWITCH: u32 = 3;
 
-/// Per-worker failure bookkeeping; reset when the selected engine succeeds.
+/// Per-worker failure bookkeeping; reset when the selected engine succeeds
+/// and when the slot's selection changes (user switch or re-enable).
 #[derive(Default)]
 struct FailureStreak {
+    /// Slot generation this streak belongs to.
+    generation: usize,
     /// Consecutive chunks the selected cloud engine failed on.
     cloud_failures: u32,
     /// "No local engine is ready" shown for this streak.
@@ -580,7 +583,14 @@ struct FailureStreak {
 
 impl FailureStreak {
     fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self { generation: self.generation, ..Self::default() };
+    }
+
+    /// Start a new streak if the slot was set since the last chunk.
+    fn follow(&mut self, generation: usize) {
+        if generation != self.generation {
+            *self = Self { generation, ..Self::default() };
+        }
     }
 }
 
@@ -714,6 +724,7 @@ async fn transcribe_live_chunk<S: EventSink>(
     engine: TranscriptionEngine,
     chunk: AudioChunk,
 ) -> ChunkOutcome {
+    streak.follow(slot.generation());
     let chunk_start = chunk.timestamp;
     let samples = if chunk.sample_rate != 16000 {
         crate::audio::audio_processing::resample_audio(&chunk.data, chunk.sample_rate, 16000)
@@ -1918,6 +1929,34 @@ fn format_recording_time(seconds: f64) -> String {
             assert_eq!(warnings.len(), 2, "{warnings:?}");
             assert!(warnings.iter().all(|w| w["kind"] == "chunk_failed"));
             assert!(warnings[0]["message"].as_str().unwrap().contains("whisper crashed"));
+        }
+
+        #[tokio::test]
+        async fn a_new_selection_starts_a_new_failure_streak() {
+            let selection = EngineSelection {
+                provider: "localWhisper".into(),
+                model: "large-v3-turbo".into(),
+                language: TranscriptLanguage::Ar,
+            };
+            let failing = || {
+                TranscriptionEngine::Provider(Arc::new(ScriptedProvider::scripted(
+                    "localWhisper",
+                    vec![Some(TranscriptionError::EngineFailed("whisper crashed".into()))],
+                )))
+            };
+            let slot = LiveEngineSlot::new_off();
+            slot.set(LiveState::On { selection: selection.clone(), engine: failing() }, 0.0).await;
+            let mut h = Harness::start(slot.clone());
+            h.send_and_wait(0).await;
+            // The user turns live off and on again (same model): a new streak.
+            slot.set(LiveState::Off, 1.0).await;
+            slot.set(LiveState::On { selection, engine: failing() }, 2.0).await;
+            h.send_and_wait(1).await;
+            let seen = h.finish_all().await;
+
+            let warnings = events_named(&seen, "transcription-warning");
+            assert_eq!(warnings.len(), 2, "{warnings:?}");
+            assert!(warnings.iter().all(|w| w["kind"] == "chunk_failed"));
         }
 
         #[tokio::test]
