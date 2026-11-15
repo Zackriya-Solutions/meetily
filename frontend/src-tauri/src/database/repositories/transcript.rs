@@ -47,8 +47,8 @@ impl TranscriptsRepository {
         for segment in transcripts {
             let transcript_id = format!("transcript-{}", Uuid::new_v4());
             let result = sqlx::query(
-                "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)"
+                "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration, translation, translation_lang, translation_provider)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             )
             .bind(&transcript_id)
             .bind(&meeting_id)
@@ -57,6 +57,9 @@ impl TranscriptsRepository {
             .bind(segment.audio_start_time)
             .bind(segment.audio_end_time)
             .bind(segment.duration)
+            .bind(&segment.translation)
+            .bind(segment.translation.as_ref().map(|_| "ar"))
+            .bind(segment.translation.as_ref().and(segment.translation_provider.as_ref()))
             .execute(&mut *transaction)
             .await;
 
@@ -77,6 +80,67 @@ impl TranscriptsRepository {
         transaction.commit().await?;
 
         Ok(meeting_id)
+    }
+
+    /// Late translation: set the translation of the row whose `audio_start_time` is within
+    /// 0.05 s of `audio_start_time`, in the meeting recorded in `folder_path` (the closest
+    /// row wins). Returns the number of rows updated.
+    pub async fn apply_late_translation(
+        pool: &SqlitePool,
+        folder_path: &str,
+        audio_start_time: f64,
+        text: &str,
+        provider: Option<&str>,
+    ) -> Result<u64, SqlxError> {
+        let result = sqlx::query(
+            "UPDATE transcripts
+             SET translation = ?, translation_lang = 'ar', translation_provider = ?
+             WHERE id = (
+                 SELECT t.id FROM transcripts t
+                 JOIN meetings m ON m.id = t.meeting_id
+                 WHERE m.folder_path = ?
+                   AND t.audio_start_time IS NOT NULL
+                   AND ABS(t.audio_start_time - ?) <= 0.05
+                 ORDER BY ABS(t.audio_start_time - ?) ASC
+                 LIMIT 1
+             )",
+        )
+        .bind(text)
+        .bind(provider)
+        .bind(folder_path)
+        .bind(audio_start_time)
+        .bind(audio_start_time)
+        .execute(pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Fill translations from `<folder>/transcripts.json` into the saved rows (the file is
+    /// written as translations arrive, so it holds ones the UI never saw). Returns how many
+    /// rows were updated; a missing or unreadable file updates nothing.
+    pub async fn apply_translations_from_folder(
+        pool: &SqlitePool,
+        folder_path: &str,
+    ) -> Result<usize, SqlxError> {
+        let path = std::path::Path::new(folder_path).join("transcripts.json");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Ok(0);
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Ok(0);
+        };
+        let mut updated = 0;
+        for segment in json["segments"].as_array().into_iter().flatten() {
+            let (Some(start), Some(translation)) = (
+                segment["audio_start_time"].as_f64(),
+                segment["translation"].as_str().filter(|t| !t.trim().is_empty()),
+            ) else {
+                continue;
+            };
+            let provider = segment["translation_provider"].as_str();
+            updated += Self::apply_late_translation(pool, folder_path, start, translation, provider).await? as usize;
+        }
+        Ok(updated)
     }
 
     /// Searches for a query string within the transcripts.
@@ -146,6 +210,151 @@ impl TranscriptsRepository {
 mod tests {
     use super::*;
     use sqlx::sqlite::SqlitePoolOptions;
+
+    async fn test_pool() -> SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        pool
+    }
+
+    fn segment(id: &str, start: f64, translation: Option<&str>) -> TranscriptSegment {
+        TranscriptSegment {
+            id: id.to_string(),
+            text: format!("English {id}"),
+            timestamp: "10:00:00".to_string(),
+            audio_start_time: Some(start),
+            audio_end_time: Some(start + 2.0),
+            duration: Some(2.0),
+            translation: translation.map(str::to_string),
+            translation_provider: translation.map(|_| "claude".to_string()),
+        }
+    }
+
+    async fn translations(pool: &SqlitePool) -> Vec<(f64, Option<String>, Option<String>, Option<String>)> {
+        sqlx::query_as(
+            "SELECT audio_start_time, translation, translation_lang, translation_provider
+             FROM transcripts ORDER BY audio_start_time",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn save_transcript_persists_translation_columns() {
+        let pool = test_pool().await;
+        TranscriptsRepository::save_transcript(
+            &pool,
+            "Translated",
+            &[segment("a", 1.0, Some("مرحبا")), segment("b", 5.0, None)],
+            Some("/rec/one".to_string()),
+        )
+        .await
+        .unwrap();
+        let rows = translations(&pool).await;
+        assert_eq!(
+            rows[0],
+            (1.0, Some("مرحبا".to_string()), Some("ar".to_string()), Some("claude".to_string()))
+        );
+        assert_eq!(rows[1], (5.0, None, None, None));
+    }
+
+    #[tokio::test]
+    async fn late_translation_updates_db_by_folder_and_time() {
+        let pool = test_pool().await;
+        TranscriptsRepository::save_transcript(
+            &pool,
+            "One",
+            &[segment("a", 1.0, None), segment("b", 5.0, None)],
+            Some("/rec/one".to_string()),
+        )
+        .await
+        .unwrap();
+        // Same times in another meeting: must stay untouched.
+        TranscriptsRepository::save_transcript(&pool, "Two", &[segment("c", 5.0, None)], Some("/rec/two".to_string()))
+            .await
+            .unwrap();
+
+        let n = TranscriptsRepository::apply_late_translation(&pool, "/rec/one", 5.04, "متأخر", Some("claude"))
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        // Outside the 0.05 s tolerance, or an unknown folder: nothing changes.
+        assert_eq!(
+            TranscriptsRepository::apply_late_translation(&pool, "/rec/one", 5.2, "x", None).await.unwrap(),
+            0
+        );
+        assert_eq!(
+            TranscriptsRepository::apply_late_translation(&pool, "/rec/none", 1.0, "x", None).await.unwrap(),
+            0
+        );
+
+        let rows: Vec<(String, f64, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT m.folder_path, t.audio_start_time, t.translation, t.translation_lang, t.translation_provider
+             FROM transcripts t JOIN meetings m ON m.id = t.meeting_id ORDER BY m.folder_path, t.audio_start_time",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows[0].2, None);
+        assert_eq!(
+            rows[1],
+            ("/rec/one".to_string(), 5.0, Some("متأخر".to_string()), Some("ar".to_string()), Some("claude".to_string()))
+        );
+        assert_eq!(rows[2].2, None);
+    }
+
+    #[tokio::test]
+    async fn late_translation_picks_the_closest_row() {
+        let pool = test_pool().await;
+        TranscriptsRepository::save_transcript(
+            &pool,
+            "Close",
+            &[segment("a", 5.00, None), segment("b", 5.03, None)],
+            Some("/rec/close".to_string()),
+        )
+        .await
+        .unwrap();
+        TranscriptsRepository::apply_late_translation(&pool, "/rec/close", 5.03, "ثانٍ", None).await.unwrap();
+        let rows = translations(&pool).await;
+        assert_eq!(rows[0].1, None);
+        assert_eq!(rows[1].1, Some("ثانٍ".to_string()));
+    }
+
+    #[tokio::test]
+    async fn translations_fill_from_the_recording_folder() {
+        let pool = test_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_string_lossy().to_string();
+        TranscriptsRepository::save_transcript(
+            &pool,
+            "Folder",
+            &[segment("a", 1.0, None), segment("b", 5.0, Some("موجود"))],
+            Some(folder.clone()),
+        )
+        .await
+        .unwrap();
+        std::fs::write(
+            dir.path().join("transcripts.json"),
+            serde_json::json!({"version": "1.0", "segments": [
+                {"audio_start_time": 1.0, "text": "a", "translation": "أول", "translation_provider": "claude"},
+                {"audio_start_time": 5.0, "text": "b", "translation": "موجود"},
+                {"audio_start_time": 9.0, "text": "c"}
+            ]}).to_string(),
+        )
+        .unwrap();
+        let n = TranscriptsRepository::apply_translations_from_folder(&pool, &folder).await.unwrap();
+        assert_eq!(n, 2);
+        let rows = translations(&pool).await;
+        assert_eq!(rows[0].1, Some("أول".to_string()));
+        assert_eq!(rows[1].1, Some("موجود".to_string()));
+        // A folder without a file is fine.
+        assert_eq!(TranscriptsRepository::apply_translations_from_folder(&pool, "/no/such").await.unwrap(), 0);
+    }
 
     #[tokio::test]
     async fn save_meeting_with_no_transcripts() {

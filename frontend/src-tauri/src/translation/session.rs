@@ -316,6 +316,11 @@ impl LiveTranslation {
         self.state().changes.clone()
     }
 
+    /// Provider label of the translator in use (empty before translation was ever enabled).
+    pub fn provider(&self) -> String {
+        self.state().provider.clone()
+    }
+
     /// True once translation was turned on in this session.
     pub fn used(&self) -> bool {
         self.state().changes.iter().any(|c| c.enabled)

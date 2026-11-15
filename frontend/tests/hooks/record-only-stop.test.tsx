@@ -38,7 +38,8 @@ const toastInfo = mock((_m: string, _o?: any) => {});
 const toastError = mock((_m: string, _o?: any) => {});
 const toastMock = { success: () => {}, error: toastError, warning: () => {}, info: toastInfo };
 const LIVE_TRANSCRIPT = { id: 'x', text: 'live text', timestamp: '00:00' };
-const transcriptsRef: { current: Array<typeof LIVE_TRANSCRIPT> } = { current: [] };
+const transcriptsRef: { current: Array<typeof LIVE_TRANSCRIPT & { sequence_id?: number }> } = { current: [] };
+const translationsRef: { current: Record<number, any> } = { current: {} };
 let transcriptModelConfig = { provider: 'localWhisper', model: 'base' };
 const handlers = new Map<string, (event: { payload: any }) => unknown>();
 const listen = mock(async (name: string, cb: (event: { payload: any }) => unknown) => {
@@ -53,7 +54,7 @@ mock.module('sonner', () => ({ toast: toastMock }));
 mock.module('next/navigation', () => ({ useRouter: () => ({ push }) }));
 mock.module('../../src/contexts/TranscriptContext', () => ({
   useTranscripts: () => ({
-    transcriptsRef,
+    transcriptsRef, translationsRef,
     flushBuffer, clearTranscripts: () => {}, meetingTitle: 'Title', markMeetingAsSaved: async () => {},
   }),
 }));
@@ -183,6 +184,28 @@ describe('record-only stop flow', () => {
     expect(setStatus.mock.calls.map(c => c[1])).toContain('Waiting for transcription...');
     expect(setStatus.mock.calls.map(c => c[1])).not.toContain('Finishing translations…');
   }, 30000);
+
+  test('stop saves translations with segments', async () => {
+    translationsRef.current = {
+      1: { text: 'مرحبا بالجميع', status: 'ok', provider: 'claude' },
+      2: { text: '', status: 'pending' },
+      3: { text: 'لا', status: 'failed' },
+    };
+    try {
+      await stop('live', {
+        before: () => {
+          transcriptsRef.current = [1, 2, 3, 4].map(n => ({ id: `s${n}`, text: `line ${n}`, timestamp: '00:00', sequence_id: n }));
+        },
+      });
+      const saved = saveMeeting.mock.calls[0]?.[1] as any[];
+      expect(saved).toHaveLength(4);
+      expect(saved[0]).toMatchObject({ sequence_id: 1, translation: 'مرحبا بالجميع', translation_provider: 'claude' });
+      // Lines whose translation is pending, failed or missing are saved as English only.
+      for (const line of saved.slice(1)) expect(line).not.toHaveProperty('translation');
+    } finally {
+      translationsRef.current = {};
+    }
+  }, 15000);
 
   test('live stop still waits for transcription', async () => {
     await stop('live');

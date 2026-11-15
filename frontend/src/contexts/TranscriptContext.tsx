@@ -22,8 +22,10 @@ interface TranscriptContextType {
   clearTranscripts: () => void;
   currentMeetingId: string | null;
   markMeetingAsSaved: () => Promise<void>;
-  /** Arabic translations by transcript `sequence_id` (live view only; Task 5 persists them). */
+  /** Arabic translations by transcript `sequence_id` (also saved with the meeting). */
   translations: TranslationMap;
+  /** Same map as a ref, so the stop flow saves the translations received so far. */
+  translationsRef: MutableRefObject<TranslationMap>;
   /** Seconds the translation is behind; 0 = not delayed. */
   translationDelay: number;
   /** Stretches that were not transcribed live. */
@@ -539,6 +541,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     currentMeetingId,
     markMeetingAsSaved,
     translations,
+    translationsRef,
     translationDelay,
     gaps,
     retryTranslation,

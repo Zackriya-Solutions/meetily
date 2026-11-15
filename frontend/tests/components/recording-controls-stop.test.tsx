@@ -9,7 +9,12 @@ afterAll(() => { for (const [path, exports] of originals) mock.module(path, () =
 let outcome = 'stopped';
 let globalStopping = false;
 let releaseStop: (() => void) | undefined;
+let translationOn = false;
+const order: string[] = [];
+const setStatus = mock((status: string, message?: string) => { order.push(`status:${status}:${message ?? ''}`); });
 const invoke = mock(async (command: string) => {
+  if (command === 'get_live_translation_state') return translationOn;
+  if (command === 'stop_recording') order.push('stop_recording');
   if (command !== 'stop_recording') return true;
   if (outcome === 'pending') {
     await new Promise<void>(resolve => { releaseStop = resolve; });
@@ -22,7 +27,8 @@ mock.module('@tauri-apps/api/core', () => ({ invoke }));
 mock.module('@tauri-apps/api/path', () => ({ appDataDir: async () => '/tmp' }));
 mock.module('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
 mock.module('../../src/contexts/RecordingStateContext', () => ({
-  useRecordingState: () => ({ isPaused: false, isStartingRecording: false, isStopping: globalStopping }),
+  RecordingStatus: { IDLE: 'idle', PROCESSING_TRANSCRIPTS: 'processing' },
+  useRecordingState: () => ({ isPaused: false, isStartingRecording: false, isStopping: globalStopping, setStatus }),
 }));
 mock.module('../../src/lib/analytics', () => ({ default: {
   trackButtonClick: () => {}, trackTranscriptionSuccess: () => {},
@@ -107,4 +113,33 @@ test('global stopping keeps the processing indicator after a losing Stop', async
   expect(JSON.stringify(renderer!.toJSON())).toContain('Processing recording...');
   expect(postprocess).not.toHaveBeenCalled();
   globalStopping = false;
+});
+
+test('Finishing translations is shown before stop_recording runs, only with translation on', async () => {
+  const props = { isRecording: true, barHeights: [], onRecordingStop: () => {},
+    onRecordingStart: () => {}, onTranscriptReceived: () => {},
+    isRecordingDisabled: false, isParentProcessing: false };
+  try {
+    for (const on of [true, false]) {
+      outcome = 'stopped';
+      translationOn = on;
+      order.length = 0;
+      await act(async () => { renderer = create(<RecordingControls {...props} />); });
+      await act(async () => { renderer!.root.findAllByType('button')[1].props.onClick(); });
+      if (on) expect(order).toEqual(['status:processing:Finishing translations…', 'stop_recording']);
+      else expect(order).toEqual(['stop_recording']);
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+    }
+    // A stop that turns out to be a no-op takes the message down again.
+    outcome = 'not_active';
+    translationOn = true;
+    order.length = 0;
+    await act(async () => { renderer = create(<RecordingControls {...props} />); });
+    await act(async () => { renderer!.root.findAllByType('button')[1].props.onClick(); });
+    expect(order).toEqual(['status:processing:Finishing translations…', 'stop_recording', 'status:idle:']);
+  } finally {
+    translationOn = false;
+    outcome = 'stopped';
+  }
 });

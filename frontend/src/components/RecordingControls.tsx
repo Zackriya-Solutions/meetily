@@ -11,11 +11,11 @@ import { listen } from '@tauri-apps/api/event';
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import Analytics from '@/lib/analytics';
-import { useRecordingState } from '@/contexts/RecordingStateContext';
+import { RecordingStatus, useRecordingState } from '@/contexts/RecordingStateContext';
 import type { TranscriptionErrorPayload } from '@/services/transcriptService';
 import { LiveTranscriptionControl } from '@/components/LiveTranscriptionControl';
 import { getLiveTranscriptionState, rememberLiveSelection } from '@/lib/engine-settings';
-import { getLiveTranslationState, rememberTranslation } from '@/lib/translation';
+import { FINISHING_TRANSLATIONS_MESSAGE, getLiveTranslationState, rememberTranslation } from '@/lib/translation';
 
 interface RecordingControlsProps {
   isRecording: boolean;
@@ -52,6 +52,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   const isPaused = recordingState.isPaused;
   const isGloballyStopping = recordingState.isStopping;
   const isStartingRecording = recordingState.isStartingRecording;
+  const setRecordingStatus = recordingState.setStatus;
 
   const [showPlayback, setShowPlayback] = useState(false);
   const [recordingPath, setRecordingPath] = useState<string | null>(null);
@@ -149,6 +150,11 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
 
   const stopRecordingAction = useCallback(async () => {
     console.log('Executing stop recording...');
+    // "Finishing translations…" was put up for a stop that turned out not to be ours to run.
+    let finishingShown = false;
+    const clearFinishing = () => {
+      if (finishingShown) setRecordingStatus?.(RecordingStatus.IDLE);
+    };
     try {
       setIsProcessing(true);
       const dataDir = await appDataDir();
@@ -162,7 +168,14 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
         // Keep whatever was remembered while recording.
       }
       try {
-        rememberTranslation(await getLiveTranslationState());
+        const translationOn = await getLiveTranslationState();
+        rememberTranslation(translationOn);
+        // Rust drains queued translations (up to 10 s) inside stop_recording, so say so
+        // before invoking it rather than after it returns.
+        if (translationOn) {
+          setRecordingStatus?.(RecordingStatus.PROCESSING_TRANSCRIPTS, FINISHING_TRANSLATIONS_MESSAGE);
+          finishingShown = true;
+        }
       } catch {
         // Keep whatever the live-translation-changed events left.
       }
@@ -172,7 +185,11 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
           save_path: savePath
         }
       });
-      if (result !== 'stopped') return;
+      if (result !== 'stopped') {
+        // Another stop in progress owns the status; with nothing recording, drop ours.
+        if (result === 'not_active') clearFinishing();
+        return;
+      }
       onStopInitiated?.();
       console.log('stop_recording command completed successfully:', result);
       setRecordingPath(savePath);
@@ -190,12 +207,15 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
           stack: error.stack,
         });
         if (error.message.includes('No recording in progress')) {
+          clearFinishing();
           return;
         }
       } else if (typeof error === 'string' && error.includes('No recording in progress')) {
+        clearFinishing();
         return;
       } else if (error && typeof error === 'object' && 'toString' in error) {
         if (error.toString().includes('No recording in progress')) {
+          clearFinishing();
           return;
         }
       }
@@ -205,7 +225,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
       setIsProcessing(false);
       setIsStopping(false);
     }
-  }, [onRecordingStop, onStopInitiated]);
+  }, [onRecordingStop, onStopInitiated, setRecordingStatus]);
 
   const handleStopRecording = useCallback(async () => {
     console.log('handleStopRecording called - isRecording:', isRecording, 'isStarting:', isStarting, 'isStopping:', isStopping, 'isStartingRecording:', isStartingRecording);

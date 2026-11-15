@@ -581,6 +581,16 @@ impl RecordingManager {
         self.recording_saver.add_transcript_segment(segment);
     }
 
+    /// Attach a live translation to a transcript line (persisted to transcripts.json).
+    pub fn set_segment_translation(&self, sequence_id: u64, text: String, provider: Option<String>) {
+        self.recording_saver.set_segment_translation(sequence_id, text, provider);
+    }
+
+    /// Recording folder, when one exists.
+    pub fn meeting_folder(&self) -> Option<std::path::PathBuf> {
+        self.recording_saver.get_meeting_folder().cloned()
+    }
+
     /// Add a transcript chunk to be saved later (legacy method)
     pub fn add_transcript_chunk(&self, text: String) {
         self.recording_saver.add_transcript_chunk(text);

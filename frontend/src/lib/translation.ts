@@ -110,6 +110,22 @@ export function formatTranscriptForCopy(
     .join('\n');
 }
 
+/**
+ * The lines to save: each line whose translation finished (`ok`) carries it as `translation`
+ * and `translation_provider`; everything else is saved as it is.
+ */
+export function attachTranslations<T extends { sequence_id?: number }>(
+  lines: T[],
+  translations: TranslationMap,
+): Array<T & { translation?: string; translation_provider?: string }> {
+  return lines.map((line) => {
+    const entry = line.sequence_id === undefined ? undefined : translations[line.sequence_id];
+    const text = entry?.status === 'ok' ? entry.text.trim() : '';
+    if (!text) return line;
+    return { ...line, translation: text, ...(entry?.provider ? { translation_provider: entry.provider } : {}) };
+  });
+}
+
 /** Toast copy for a `translation-error`; the message comes from the native side. */
 export function translationErrorTitle(kind: string): string {
   if (kind === 'auth') return 'Translation turned off';

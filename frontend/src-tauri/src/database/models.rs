@@ -35,6 +35,10 @@ pub struct Transcript {
     pub audio_start_time: Option<f64>,
     pub audio_end_time: Option<f64>,
     pub duration: Option<f64>,
+    // Live Arabic translation (absent when the line was not translated)
+    pub translation: Option<String>,
+    pub translation_lang: Option<String>,
+    pub translation_provider: Option<String>,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]

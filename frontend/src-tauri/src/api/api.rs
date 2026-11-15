@@ -138,6 +138,11 @@ pub struct MeetingTranscript {
     pub audio_end_time: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
+    /// Arabic live translation, when the line was translated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation_provider: Option<String>,
 }
 
 /// Meeting metadata without transcripts (for pagination)
@@ -189,6 +194,11 @@ pub struct TranscriptSegment {
     pub audio_end_time: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
+    /// Arabic live translation, when the line was translated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation_provider: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -904,6 +914,8 @@ pub async fn api_get_meeting_transcripts<R: Runtime>(
                     audio_start_time: t.audio_start_time,
                     audio_end_time: t.audio_end_time,
                     duration: t.duration,
+                    translation: t.translation,
+                    translation_provider: t.translation_provider,
                 })
                 .collect::<Vec<_>>();
 
@@ -980,6 +992,7 @@ pub async fn api_save_transcript<R: Runtime>(
 
 
     let pool = state.db_manager.pool();
+    let folder_for_translations = folder_path.clone();
 
     // Now, call the repository with the correctly typed data.
     match TranscriptsRepository::save_transcript(
@@ -995,6 +1008,12 @@ pub async fn api_save_transcript<R: Runtime>(
                 "Successfully saved transcript and created meeting with id: {}",
                 meeting_id
             );
+            // Translations the UI did not have (late ones) are in the recording folder.
+            if let Some(folder) = &folder_for_translations {
+                if let Err(e) = TranscriptsRepository::apply_translations_from_folder(pool, folder).await {
+                    log_error!("Could not fill translations from the recording folder: {}", e);
+                }
+            }
             Ok(serde_json::json!({
                 "status": "success",
                 "message": "Transcript saved successfully",

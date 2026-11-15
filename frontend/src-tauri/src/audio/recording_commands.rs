@@ -147,6 +147,9 @@ static TRANSCRIPTION_TASK: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
 // Listener ID for proper cleanup - prevents microphone from staying active after recording stops
 static TRANSCRIPT_LISTENER_ID: Mutex<Option<tauri::EventId>> = Mutex::new(None);
+/// `translation-update` listener that writes translations into the recording saver.
+/// Removed after the translation drain at stop (late translations still arrive then).
+static TRANSLATION_LISTENER_ID: Mutex<Option<tauri::EventId>> = Mutex::new(None);
 
 const TRANSCRIPTION_RUNTIME_START_ERROR_CODE: &str =
     "TRANSCRIPTION_RUNTIME_INITIALIZATION_FAILED";
@@ -636,6 +639,8 @@ fn activate_recording_session<R: Runtime>(
                     display_time: update.timestamp.clone(), // Use wall-clock timestamp for display
                     confidence: update.confidence,
                     sequence_id: update.sequence_id,
+                    translation: None,
+                    translation_provider: None,
                 };
 
                 // Save to recording manager
@@ -650,6 +655,43 @@ fn activate_recording_session<R: Runtime>(
         *global_listener = Some(listener_id);
         info!("✅ Transcript-update event listener registered for history persistence");
     }
+
+    // Persist translations as they arrive (transcripts.json), so a crash keeps them.
+    {
+        use tauri::Listener;
+        if let Some(old) = TRANSLATION_LISTENER_ID.lock().unwrap().take() {
+            app.unlisten(old);
+        }
+        let listener_id = app.listen("translation-update", move |event: tauri::Event| {
+            let Some((sequence_id, text, provider)) = parse_translation_update(event.payload()) else {
+                return;
+            };
+            if let Ok(manager_guard) = RECORDING_MANAGER.lock() {
+                if let Some(manager) = manager_guard.as_ref() {
+                    manager.set_segment_translation(sequence_id, text, provider);
+                }
+            }
+        });
+        *TRANSLATION_LISTENER_ID.lock().unwrap() = Some(listener_id);
+    }
+}
+
+/// A finished translation from a `translation-update` payload:
+/// `(sequence_id, arabic text, provider)`; `None` for pending/failed updates.
+fn parse_translation_update(payload: &str) -> Option<(u64, String, Option<String>)> {
+    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
+    if value["status"].as_str()? != "ok" {
+        return None;
+    }
+    let text = value["text"].as_str()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some((
+        value["sequence_id"].as_u64()?,
+        text.to_string(),
+        value["provider"].as_str().map(str::to_string),
+    ))
 }
 
 /// Start recording with default devices
@@ -1157,6 +1199,35 @@ async fn stop_recording_for_session<R: Runtime>(
         translation.finish(STOP_DRAIN_TIMEOUT).await;
         if let Some(manager) = manager_for_cleanup.as_mut() {
             manager.set_translation_record(translation.used(), translation.changes());
+            // The listener has been writing translations as they arrived; settle every
+            // final outcome now so transcripts.json is complete before it is read back.
+            let provider = translation.provider();
+            for (sequence_id, outcome) in translation.outcomes() {
+                if let Some(text) = outcome {
+                    manager.set_segment_translation(sequence_id, text, Some(provider.clone()));
+                }
+            }
+        }
+    }
+    {
+        use tauri::Listener;
+        if let Some(listener_id) = TRANSLATION_LISTENER_ID.lock().unwrap().take() {
+            app.unlisten(listener_id);
+        }
+    }
+    // A meeting already saved from this folder (not the usual order: the UI saves after
+    // stop) gets the late translations by folder + start time.
+    if let (Some(manager), Some(state)) = (manager_for_cleanup.as_ref(), app.try_state::<crate::state::AppState>()) {
+        if let Some(folder) = manager.meeting_folder() {
+            let folder = folder.to_string_lossy().to_string();
+            if let Err(e) = crate::database::repositories::transcript::TranscriptsRepository::apply_translations_from_folder(
+                state.db_manager.pool(),
+                &folder,
+            )
+            .await
+            {
+                warn!("Could not store late translations: {}", e);
+            }
         }
     }
 
@@ -2694,6 +2765,20 @@ mod stop_admission_tests {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(!stopping.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn only_finished_translations_are_persisted() {
+        let ok = r#"{"sequence_id":4,"text":" مرحبا ","status":"ok","provider":"claude"}"#;
+        assert_eq!(parse_translation_update(ok), Some((4, "مرحبا".to_string(), Some("claude".to_string()))));
+        for payload in [
+            r#"{"sequence_id":4,"text":null,"status":"pending","provider":"claude"}"#,
+            r#"{"sequence_id":4,"text":null,"status":"failed","provider":"claude"}"#,
+            r#"{"sequence_id":4,"text":"  ","status":"ok","provider":"claude"}"#,
+            "not json",
+        ] {
+            assert_eq!(parse_translation_update(payload), None, "{payload}");
+        }
     }
 
     #[test]

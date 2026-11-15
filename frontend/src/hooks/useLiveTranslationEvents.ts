@@ -54,7 +54,9 @@ export function useLiveTranslationEvents() {
       toast.error(translationErrorTitle(payload?.kind), { description: payload?.message });
     });
     on<FallbackWarning>('transcription-warning', (payload) => {
-      if (payload?.kind === 'fallback' && payload.message) toast.info(payload.message);
+      if (!payload?.message) return;
+      if (payload.kind === 'fallback') toast.info(payload.message);
+      else if (payload.kind === 'fallback_unavailable') toast.warning(payload.message);
     });
     on<TranscriptGap>('transcript-gap', (gap) => {
       if (typeof gap?.audio_start_time !== 'number' || typeof gap?.audio_end_time !== 'number') return;

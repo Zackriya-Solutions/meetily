@@ -11,7 +11,7 @@ import Analytics from '@/lib/analytics';
 import { invoke } from '@tauri-apps/api/core';
 import { useConfig } from '@/contexts/ConfigContext';
 import { getEngineSettings, takeLiveSelectionAtStop, type EngineSelection } from '@/lib/engine-settings';
-import { FINISHING_TRANSLATIONS_MESSAGE, takeTranslationAtStop } from '@/lib/translation';
+import { attachTranslations, FINISHING_TRANSLATIONS_MESSAGE, takeTranslationAtStop } from '@/lib/translation';
 import {
   clearAutoTranscribeMeeting,
   markAutoTranscribeMeeting,
@@ -76,6 +76,7 @@ export function useRecordingStop(
 
   const {
     transcriptsRef,
+    translationsRef,
     flushBuffer,
     clearTranscripts,
     meetingTitle,
@@ -332,7 +333,9 @@ export function useRecordingStop(
         setStatus(RecordingStatus.SAVING, skipTranscriptionWait ? 'Saving recording...' : 'Saving meeting to database...');
 
         // Get fresh transcript state (ALL transcripts including late ones)
-        const freshTranscripts = [...transcriptsRef.current];
+        // Translations received so far are saved with their lines; the native side fills in
+        // any the UI never saw from the recording folder.
+        const freshTranscripts = attachTranslations([...transcriptsRef.current], translationsRef?.current ?? {});
 
         // Without a live wait we save right away, so this recording's recording-stopped event may
         // not have arrived yet (waiting for live transcription takes seconds, which hides the race).

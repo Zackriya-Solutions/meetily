@@ -24,6 +24,11 @@ pub struct TranscriptSegment {
     pub display_time: String,   // Formatted time for display like "[02:15]"
     pub confidence: f32,
     pub sequence_id: u64,
+    /// Arabic translation (live translation); absent until translated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation_provider: Option<String>,
 }
 
 /// Meeting metadata structure
@@ -72,6 +77,8 @@ pub struct RecordingSaver {
     translation_used: bool,
     translation_changes: Vec<TranslationChange>,
     transcript_segments: Arc<Mutex<Vec<TranscriptSegment>>>,
+    /// Translations that arrived before their segment: sequence_id -> (text, provider).
+    pending_translations: Arc<Mutex<std::collections::HashMap<u64, (String, Option<String>)>>>,
     is_saving: Arc<Mutex<bool>>,
 }
 
@@ -87,6 +94,7 @@ impl RecordingSaver {
             translation_used: false,
             translation_changes: Vec::new(),
             transcript_segments: Arc::new(Mutex::new(Vec::new())),
+            pending_translations: Arc::new(Mutex::new(std::collections::HashMap::new())),
             is_saving: Arc::new(Mutex::new(false)),
         }
     }
@@ -141,15 +149,31 @@ impl RecordingSaver {
 
     /// Add or update a structured transcript segment (upserts based on sequence_id)
     /// Also saves incrementally to disk
-    pub fn add_transcript_segment(&self, segment: TranscriptSegment) {
+    pub fn add_transcript_segment(&self, mut segment: TranscriptSegment) {
         if let Ok(mut segments) = self.transcript_segments.lock() {
             // Check if segment with same sequence_id exists (update it)
             if let Some(existing) = segments.iter_mut().find(|s| s.sequence_id == segment.sequence_id) {
+                // The upsert comes from the transcript, which knows nothing of translations.
+                if segment.translation.is_none() {
+                    segment.translation = existing.translation.take();
+                    segment.translation_provider = existing.translation_provider.take();
+                }
                 *existing = segment.clone();
                 info!("Updated transcript segment {} (seq: {}) - total segments: {}",
                       segment.id, segment.sequence_id, segments.len());
             } else {
-                // New segment, add it
+                // New segment, add it (with a translation that beat it here)
+                if segment.translation.is_none() {
+                    if let Some((text, provider)) = self
+                        .pending_translations
+                        .lock()
+                        .ok()
+                        .and_then(|mut p| p.remove(&segment.sequence_id))
+                    {
+                        segment.translation = Some(text);
+                        segment.translation_provider = provider;
+                    }
+                }
                 segments.push(segment.clone());
                 info!("Added new transcript segment {} (seq: {}) - total segments: {}",
                       segment.id, segment.sequence_id, segments.len());
@@ -166,6 +190,37 @@ impl RecordingSaver {
         }
     }
 
+    /// Attach a translation to the segment with this sequence id and rewrite
+    /// transcripts.json. A translation that arrives before its segment is kept
+    /// and attached when the segment is added.
+    pub fn set_segment_translation(&self, sequence_id: u64, text: String, provider: Option<String>) {
+        let attached = match self.transcript_segments.lock() {
+            Ok(mut segments) => match segments.iter_mut().find(|s| s.sequence_id == sequence_id) {
+                Some(segment) => {
+                    segment.translation = Some(text.clone());
+                    segment.translation_provider = provider.clone();
+                    true
+                }
+                None => false,
+            },
+            Err(_) => {
+                error!("Failed to lock transcript segments for a translation");
+                return;
+            }
+        };
+        if !attached {
+            if let Ok(mut pending) = self.pending_translations.lock() {
+                pending.insert(sequence_id, (text, provider));
+            }
+            return;
+        }
+        if let Some(folder) = &self.meeting_folder {
+            if self.write_transcripts_json(folder).is_err() {
+                warn!("Failed to write transcript translation update");
+            }
+        }
+    }
+
     /// Legacy method for backward compatibility - converts text to basic segment
     pub fn add_transcript_chunk(&self, text: String) {
         let segment = TranscriptSegment {
@@ -177,6 +232,8 @@ impl RecordingSaver {
             display_time: "[00:00]".to_string(),
             confidence: 1.0,
             sequence_id: 0,
+            translation: None,
+            translation_provider: None,
         };
         self.add_transcript_segment(segment);
     }
@@ -578,6 +635,60 @@ mod metadata_live_tests {
         let back: MeetingMetadata = serde_json::from_value(value).unwrap();
         assert_eq!(back.live_engine_changes, m.live_engine_changes);
         assert_eq!(back.untranscribed_ranges, m.untranscribed_ranges);
+    }
+
+    fn seg(seq: u64, start: f64) -> TranscriptSegment {
+        TranscriptSegment {
+            id: format!("seg_{seq}"),
+            text: "Let us review the numbers".to_string(),
+            audio_start_time: start,
+            audio_end_time: start + 2.0,
+            duration: 2.0,
+            display_time: "[00:00]".to_string(),
+            confidence: 0.9,
+            sequence_id: seq,
+            translation: None,
+            translation_provider: None,
+        }
+    }
+
+    fn written(dir: &std::path::Path) -> serde_json::Value {
+        let text = std::fs::read_to_string(dir.join("transcripts.json")).unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn segment_translation_written_to_transcripts_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut saver = RecordingSaver::new();
+        saver.meeting_folder = Some(dir.path().to_path_buf());
+
+        saver.add_transcript_segment(seg(1, 0.0));
+        saver.add_transcript_segment(seg(2, 3.0));
+        assert!(written(dir.path())["segments"][0].get("translation").is_none());
+
+        saver.set_segment_translation(2, "لنراجع الأرقام".to_string(), Some("claude".to_string()));
+        let json = written(dir.path());
+        assert_eq!(json["segments"][1]["translation"], "لنراجع الأرقام");
+        assert_eq!(json["segments"][1]["translation_provider"], "claude");
+        assert!(json["segments"][0].get("translation").is_none());
+
+        // A transcript upsert for the same line keeps its translation.
+        saver.add_transcript_segment(seg(2, 3.0));
+        assert_eq!(written(dir.path())["segments"][1]["translation"], "لنراجع الأرقام");
+
+        // A translation that beats its segment is attached when the segment arrives.
+        saver.set_segment_translation(3, "ثالث".to_string(), None);
+        saver.add_transcript_segment(seg(3, 6.0));
+        let json = written(dir.path());
+        assert_eq!(json["segments"][2]["translation"], "ثالث");
+
+        // Older files without the field still load.
+        let old: TranscriptSegment = serde_json::from_value(serde_json::json!({
+            "id": "a", "text": "t", "audio_start_time": 0.0, "audio_end_time": 1.0,
+            "duration": 1.0, "display_time": "[00:00]", "confidence": 1.0, "sequence_id": 0
+        })).unwrap();
+        assert!(old.translation.is_none());
     }
 
     #[test]

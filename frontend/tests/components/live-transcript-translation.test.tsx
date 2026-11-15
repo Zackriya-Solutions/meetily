@@ -29,13 +29,14 @@ const invokeMock = mock(async (cmd: string, args?: any) => {
 const handlers = new Map<string, (e: { payload: any }) => void>();
 const toastError = mock((_m: string, _o?: any) => {});
 const toastInfo = mock((_m: string, _o?: any) => {});
+const toastWarning = mock((_m: string, _o?: any) => {});
 const clipboard: string[] = [];
 
 mock.module('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 mock.module('@tauri-apps/api/event', () => ({
   listen: async (name: string, cb: any) => { handlers.set(name, cb); return () => handlers.delete(name); },
 }));
-mock.module('sonner', () => ({ toast: { error: toastError, info: toastInfo, success: () => {}, warning: () => {} } }));
+mock.module('sonner', () => ({ toast: { error: toastError, info: toastInfo, success: () => {}, warning: toastWarning } }));
 mock.module('../../src/contexts/RecordingStateContext', () => ({
   useRecordingState: () => ({ isRecording: true, isPaused: false }),
 }));
@@ -193,6 +194,15 @@ describe('transcription events', () => {
     expect(toastInfo.mock.calls[0][0]).toBe('Deepgram failed; using local Whisper');
     await emit('transcription-warning', { kind: 'other', message: 'x' });
     expect(toastInfo).toHaveBeenCalledTimes(1);
+  });
+
+  test('fallback_unavailable warning shows its message as a warning toast', async () => {
+    toastWarning.mockClear();
+    toastInfo.mockClear();
+    await emit('transcription-warning', { kind: 'fallback_unavailable', message: 'No local model to fall back to' });
+    expect(toastWarning).toHaveBeenCalledTimes(1);
+    expect(toastWarning.mock.calls[0][0]).toBe('No local model to fall back to');
+    expect(toastInfo).not.toHaveBeenCalled();
   });
 
   test('a gap shows a muted line at its position in the transcript', async () => {

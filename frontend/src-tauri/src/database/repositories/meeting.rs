@@ -92,6 +92,8 @@ impl MeetingsRepository {
                     audio_start_time: t.audio_start_time,
                     audio_end_time: t.audio_end_time,
                     duration: t.duration,
+                    translation: t.translation,
+                    translation_provider: t.translation_provider,
                 })
                 .collect::<Vec<_>>();
 
