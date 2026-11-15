@@ -8,6 +8,10 @@ import { ConsentDialog } from '@/components/ConsentDialog';
 import { useTranscriptionModels } from '@/hooks/useTranscriptionModels';
 import {
   CLAUDE_TRANSLATION_CONSENT_TEXT,
+  CLOUD_PROVIDER_LABELS,
+  cloudConsentText,
+  cloudKeyPresence,
+  isCloudProvider,
   CLAUDE_TRANSLATION_CONSENT_TITLE,
   DEFAULT_WHISPER_MODEL,
   LANGUAGE_LABELS,
@@ -72,11 +76,20 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
   const [translateOn, setTranslateOn] = useState(false);
   const [translatePending, setTranslatePending] = useState(false);
   const [consentOpen, setConsentOpen] = useState(false);
+  const [keys, setKeys] = useState<Record<string, boolean>>({});
+  const [pendingCloud, setPendingCloud] = useState<EngineSelection | null>(null);
   const { availableModels, fetchModels } = useTranscriptionModels(undefined);
   const isRecordingRef = useRef(isRecording);
   isRecordingRef.current = isRecording;
 
   useEffect(() => { void fetchModels(); }, [fetchModels]);
+
+  // Which cloud keys exist (presence only; the key never reaches the webview).
+  useEffect(() => {
+    let cancelled = false;
+    cloudKeyPresence().then((presence) => { if (!cancelled) setKeys(presence); });
+    return () => { cancelled = true; };
+  }, [isRecording]);
 
   // Load on mount and again whenever a recording starts or ends, so mid-meeting toggles
   // never leak into the defaults shown for the next recording.
@@ -139,7 +152,7 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
   }), [availableModels]);
 
   const choicesFor = useCallback((language: TranscriptLanguage) =>
-    engineChoices(language, {}, models), [models]);
+    engineChoices(language, keys, models), [keys, models]);
 
   const options = useMemo(() => {
     if (!selection) return [];
@@ -232,8 +245,13 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
     }
   };
 
-  const applySelection = async (next: EngineSelection) => {
+  const applySelection = async (next: EngineSelection, consentChecked = false) => {
     if (!selection || pending || disabled || sameSelection(selection, next)) return;
+    // Audio goes to the cloud only with the user's consent: ask first, change nothing until they accept.
+    if (!consentChecked && isCloudProvider(next.provider) && !(await hasCloudConsent(next.provider))) {
+      setPendingCloud(next);
+      return;
+    }
     if (isRecordingRef.current && enabled && !(await switchRunning(next))) return;
     setSelection(next);
     try {
@@ -241,6 +259,31 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
     } catch (error) {
       console.error('Failed to save live engine:', error);
     }
+  };
+
+  const hasCloudConsent = async (provider: string) => {
+    try {
+      return (await getEngineSettings()).cloudConsent?.[provider] === true;
+    } catch (error) {
+      console.error('Failed to read cloud consent:', error);
+      return false;
+    }
+  };
+
+  const acceptCloudConsent = async () => {
+    const next = pendingCloud;
+    if (!next) return;
+    try {
+      const current = await getEngineSettings();
+      await updateEngineSettings({
+        cloudConsent: { ...(current.cloudConsent ?? {}), [next.provider]: true },
+      });
+    } catch (error) {
+      toast.error('Could not save your choice', { description: errorText(error) });
+      return;
+    }
+    setPendingCloud(null);
+    await applySelection(next, true);
   };
 
   const handleLanguage = (language: TranscriptLanguage) => {
@@ -314,6 +357,13 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
         />
         <span>Translate</span>
       </label>
+      <ConsentDialog
+        open={pendingCloud !== null}
+        title={`Send audio to ${pendingCloud ? (CLOUD_PROVIDER_LABELS[pendingCloud.provider] ?? pendingCloud.provider) : ''}?`}
+        description={pendingCloud ? cloudConsentText(pendingCloud.provider) : ''}
+        onAccept={() => void acceptCloudConsent()}
+        onCancel={() => setPendingCloud(null)}
+      />
       <ConsentDialog
         open={consentOpen}
         title={CLAUDE_TRANSLATION_CONSENT_TITLE}

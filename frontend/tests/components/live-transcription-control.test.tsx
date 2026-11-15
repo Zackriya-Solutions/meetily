@@ -18,6 +18,7 @@ const settings: any = {
   liveStartsEnabled: true, autoTranscribeAfterStop: true, autoSummarizeAfterStop: true, cloudConsent: {},
 };
 let liveState: any = null;
+let presence: Record<string, boolean> = {};
 let setLiveError: string | null = null;
 let setTranslationError: string | null = null;
 let translationState = false;
@@ -26,7 +27,9 @@ const calls: Array<[string, any]> = [];
 const invokeMock = mock(async (cmd: string, args?: any) => {
   calls.push([cmd, args]);
   if (cmd === 'get_engine_settings') return structuredClone(settings);
+  if (cmd === 'save_engine_settings') { Object.assign(settings, structuredClone(args.settings)); return undefined; }
   if (cmd === 'get_live_transcription_state') return liveState;
+  if (cmd === 'get_transcript_api_key_presence') return { deepgram: false, openai: false, speechmatics: false, ...presence };
   if (cmd === 'whisper_get_available_models') return [{ name: 'base', size_mb: 1, status: 'Available' }, { name: 'small', size_mb: 2, status: 'Available' }];
   if (cmd === 'parakeet_get_available_models') return [{ name: 'p', size_mb: 1, status: 'Available' }];
   if (cmd === 'set_live_transcription' && setLiveError) throw setLiveError;
@@ -60,7 +63,7 @@ const sent = (cmd: string) => calls.filter(c => c[0] === cmd);
 
 beforeEach(() => {
   calls.length = 0; handlers.clear(); toastError.mockClear();
-  liveState = null; setLiveError = null; setTranslationError = null; translationState = false;
+  presence = {}; liveState = null; setLiveError = null; setTranslationError = null; translationState = false;
   translationSettings.translationStartsEnabled = false;
   settings.liveStartsEnabled = true;
   settings.cloudConsent = { 'claude-translation': true };
@@ -265,5 +268,62 @@ describe('translation consent', () => {
     await act(async () => { await translateSwitch().props.onCheckedChange(false); });
     expect(dialogOpen()).toBe(false);
     expect(sent('set_live_translation')[0][1]).toEqual({ enabled: false });
+  });
+});
+
+describe('cloud engine in the live picker', () => {
+  const engineSelect = () => renderer!.root.findAll(n => n.type === 'select' && n.props['aria-label'] === 'Engine')[0];
+  const values = () => engineSelect().findAllByType('option').map(o => o.props.value);
+  const pick = (v: string) => act(async () => { await engineSelect().props.onChange({ target: { value: v } }); });
+  const allowShown = () => renderer!.root.findAllByType('button').some(b => b.props.children === 'Allow');
+  const consentText = 'Meeting audio will be sent to Deepgram for transcription.';
+
+  test('live picker offers Deepgram when key present', async () => {
+    presence = { deepgram: true };
+    await render(false);
+    expect(values()).toContain('deepgram:nova-3');
+    expect(sent('api_get_transcript_api_key')).toHaveLength(0);
+  });
+
+  test('live picker hides Deepgram without a key', async () => {
+    await render(false);
+    expect(values()).not.toContain('deepgram:nova-3');
+  });
+
+  test('selecting Deepgram without consent shows consent dialog and reverts on cancel', async () => {
+    presence = { deepgram: true };
+    await render(true);
+    await pick('deepgram:nova-3');
+    expect(text()).toContain(consentText);
+    expect(sent('set_live_transcription')).toHaveLength(0);
+    expect(sent('save_engine_settings')).toHaveLength(0);
+    const cancel = renderer!.root.findAllByType('button').find(b => b.props.children === 'Cancel')!;
+    await act(async () => { await cancel.props.onClick(); });
+    expect(allowShown()).toBe(false);
+    expect(engineSelect().props.value).toBe('localWhisper:base');
+    expect(sent('set_live_transcription')).toHaveLength(0);
+  });
+
+  test('accepting consent saves it, then applies the selection mid-recording', async () => {
+    presence = { deepgram: true };
+    liveState = { provider: 'localWhisper', model: 'base', language: 'en' };
+    await render(true);
+    await pick('deepgram:nova-3');
+    const allow = renderer!.root.findAllByType('button').find(b => b.props.children === 'Allow')!;
+    await act(async () => { await allow.props.onClick(); });
+    expect(settings.cloudConsent.deepgram).toBe(true);
+    const order = calls.map(c => c[0]);
+    expect(order.indexOf('save_engine_settings')).toBeLessThan(order.lastIndexOf('set_live_transcription'));
+    expect(sent('set_live_transcription')[0][1].selection).toMatchObject({ provider: 'deepgram', model: 'nova-3' });
+    expect(engineSelect().props.value).toBe('deepgram:nova-3');
+  });
+
+  test('Deepgram with consent is applied without asking', async () => {
+    presence = { deepgram: true };
+    settings.cloudConsent = { deepgram: true };
+    await render(false);
+    await pick('deepgram:nova-3');
+    expect(allowShown()).toBe(false);
+    expect(engineSelect().props.value).toBe('deepgram:nova-3');
   });
 });
