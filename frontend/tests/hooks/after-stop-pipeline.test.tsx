@@ -28,11 +28,12 @@ Object.defineProperty(globalThis, 'window', { configurable: true, value: { sessi
 const POST = { provider: 'deepgram', model: 'nova-3', language: 'ar' as const };
 let settings: any;
 let ranges: Array<[number, number]> = [];
+let liveChanges: Array<{ audio_time: number; selection: any }> = [];
 const calls: Array<[string, any]> = [];
 const invoke = mock(async (cmd: string, args?: any) => {
   calls.push([cmd, args]);
   if (cmd === 'get_engine_settings') return settings;
-  if (cmd === 'get_recording_metadata') return { untranscribed_ranges: ranges, live_engine_changes: [] };
+  if (cmd === 'get_recording_metadata') return { untranscribed_ranges: ranges, live_engine_changes: liveChanges };
   return undefined;
 });
 const handlers = new Map<string, (event: { payload: any }) => unknown>();
@@ -52,7 +53,7 @@ const settle = () => act(async () => { await new Promise(r => setTimeout(r, 5));
 const started = () => calls.some(c => c[0] === 'start_retranscription_command');
 
 beforeEach(() => {
-  sessionStore.clear(); localStore.clear(); handlers.clear(); calls.length = 0; ranges = [];
+  sessionStore.clear(); localStore.clear(); handlers.clear(); calls.length = 0; ranges = []; liveChanges = [];
   settings = { autoTranscribeAfterStop: true, autoSummarizeAfterStop: true, postMeetingEngine: POST };
 });
 
@@ -68,6 +69,8 @@ describe('decideAfterStop', () => {
     expect(decideAfterStop({ ...base, settings: { ...base.settings, autoSummarizeAfterStop: false } })).toBe('none');
     expect(decideAfterStop({ ...base, hasFolder: false, transcriptCount: 0 })).toBe('none');
     expect(decideAfterStop({ ...base, settings: null })).toBe('none');
+    expect(decideAfterStop({ ...base, liveUsedOtherEngine: true })).toBe('transcribe');
+    expect(decideAfterStop({ ...base, liveUsedOtherEngine: true, settings: { ...base.settings, autoTranscribeAfterStop: false } })).toBe('summarize');
   });
 });
 
@@ -88,6 +91,31 @@ describe('runAfterStopPipeline', () => {
     expect(action).toBe('summarize');
     expect(started()).toBe(false);
     expect(bg.isAutoSummaryMeeting('m1')).toBe(true);
+  });
+
+  test('live ran on a different engine: transcribes again with postMeetingEngine', async () => {
+    liveChanges = [{ audio_time: 0, selection: { provider: 'parakeet', model: 'parakeet-tdt-0.6b-v3-int8', language: 'en' } }];
+    expect(await runAfterStopPipeline({ meetingId: 'm1', folderPath: '/rec/f', transcriptCount: 12 })).toBe('transcribe');
+    await settle();
+    const call = calls.find(c => c[0] === 'start_retranscription_command');
+    expect(call?.[1]?.selection).toEqual(POST);
+  });
+
+  test('live on the same engine but another language: transcribes again', async () => {
+    liveChanges = [{ audio_time: 0, selection: { ...POST, language: 'en' } }];
+    expect(await runAfterStopPipeline({ meetingId: 'm1', folderPath: '/rec/f', transcriptCount: 12 })).toBe('transcribe');
+  });
+
+  test('live on the post-meeting engine (and switched off for a while): no second pass', async () => {
+    liveChanges = [{ audio_time: 0, selection: { ...POST } }, { audio_time: 30, selection: null }, { audio_time: 40, selection: { ...POST } }];
+    expect(await runAfterStopPipeline({ meetingId: 'm1', folderPath: '/rec/f', transcriptCount: 12 })).toBe('summarize');
+    await settle();
+    expect(started()).toBe(false);
+  });
+
+  test('switched mid-meeting from the post-meeting engine to another: transcribes again', async () => {
+    liveChanges = [{ audio_time: 0, selection: { ...POST } }, { audio_time: 60, selection: { provider: 'localWhisper', model: 'large-v3', language: 'ar' } }];
+    expect(await runAfterStopPipeline({ meetingId: 'm1', folderPath: '/rec/f', transcriptCount: 12 })).toBe('transcribe');
   });
 
   test('gaps in live coverage: transcribes the whole meeting', async () => {

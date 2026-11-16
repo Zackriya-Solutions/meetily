@@ -1,6 +1,6 @@
 /**
  * What happens to a meeting right after it is saved: transcribe it with the post-meeting
- * engine when live did not cover it, then summarize it. Used by the stop flow (button, tray
+ * engine when live did not cover it or ran on another engine/language, then summarize it. Used by the stop flow (button, tray
  * and Google Meet auto-stop all end in `useRecordingStop`) and by crash recovery.
  */
 
@@ -19,7 +19,19 @@ export type AfterStopAction = 'transcribe' | 'summarize' | 'none';
 
 export interface RecordingMetadataInfo {
   untranscribed_ranges: Array<[number, number]>;
-  live_engine_changes: unknown[];
+  /** Each live engine switch; `selection` is null while live transcription was off. */
+  live_engine_changes: Array<{ audio_time?: number; selection?: EngineSelection | null }>;
+}
+
+/** True when any part of the live transcript came from an engine (or language) other than `post`. */
+export function liveUsedOtherEngine(
+  changes: RecordingMetadataInfo['live_engine_changes'] | undefined,
+  post: EngineSelection,
+): boolean {
+  return (changes ?? []).some(({ selection }) =>
+    !!selection &&
+    (selection.provider !== post.provider || selection.model !== post.model || selection.language !== post.language),
+  );
 }
 
 export function decideAfterStop(input: {
@@ -30,10 +42,13 @@ export function decideAfterStop(input: {
   hasUntranscribedRanges: boolean;
   /** A crash-recovered meeting: its coverage was never written, so it counts as untranscribed. */
   recovered?: boolean;
+  /** Live ran on another engine or language, so the post-meeting engine should redo it. */
+  liveUsedOtherEngine?: boolean;
 }): AfterStopAction {
   const { settings, transcriptCount, hasFolder } = input;
   if (!settings) return 'none';
-  const needsTranscription = transcriptCount === 0 || input.hasUntranscribedRanges || input.recovered === true;
+  const needsTranscription =
+    transcriptCount === 0 || input.hasUntranscribedRanges || input.recovered === true || input.liveUsedOtherEngine === true;
   if (settings.autoTranscribeAfterStop === true && hasFolder && settings.postMeetingEngine && needsTranscription) {
     return 'transcribe';
   }
@@ -71,9 +86,11 @@ export async function runAfterStopPipeline(input: {
 
   // Coverage only matters when there is a transcript and a folder to read it from.
   let hasUntranscribedRanges = false;
+  let otherEngine = false;
   if (settings?.autoTranscribeAfterStop && folderPath && transcriptCount > 0 && !input.recovered) {
     const info = await readMetadata(folderPath);
     hasUntranscribedRanges = (info?.untranscribed_ranges?.length ?? 0) > 0;
+    otherEngine = !!settings.postMeetingEngine && liveUsedOtherEngine(info?.live_engine_changes, settings.postMeetingEngine as EngineSelection);
   }
 
   const action = decideAfterStop({
@@ -82,6 +99,7 @@ export async function runAfterStopPipeline(input: {
     hasFolder: !!folderPath,
     hasUntranscribedRanges,
     recovered: input.recovered,
+    liveUsedOtherEngine: otherEngine,
   });
 
   if (action === 'none') return action;
