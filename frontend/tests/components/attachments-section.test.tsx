@@ -1,0 +1,90 @@
+import React from 'react';
+import { beforeEach, describe, expect, mock, test } from 'bun:test';
+import { act, create } from 'react-test-renderer';
+import { AttachmentsSection } from '../../src/components/MeetingDetails/AttachmentsSection';
+
+const shot = (id: string, t: number) => ({ id, kind: 'screenshot', file: `${id}.png`, audio_time: t, created_at: 'x' });
+const sum = (id: string, t: number) => ({ id, kind: 'interim_summary', file: `${id}.md`, audio_time: t, covers_until: t, created_at: 'x' });
+const items = [sum('sum-0001', 1394), shot('shot-0002', 760), shot('shot-0001', 65)];
+
+const flush = () => act(async () => { await new Promise(res => setTimeout(res, 0)); });
+const text = (r: any) => JSON.stringify(r.toJSON());
+const revoked: string[] = [];
+(globalThis as any).URL.revokeObjectURL = (u: string) => { revoked.push(u); };
+
+function setup(list: any[] = items) {
+  const onSeek = mock((_t: number) => {});
+  const remove = mock(async (_m: string, _id: string) => {});
+  const props = {
+    meetingId: 'm1',
+    onSeek,
+    load: async () => list as any,
+    readImage: async (_m: string, id: string) => `blob:${id}`,
+    readText: async () => new TextEncoder().encode('## Key points\n- a'),
+    remove,
+  };
+  let r: any;
+  act(() => { r = create(<AttachmentsSection {...props} />); });
+  const btn = (label: string) => r.root.findAll((n: any) => n.type === 'button' && (n.props['aria-label'] === label || n.children.join('') === label))[0];
+  return { r, onSeek, remove, btn };
+}
+
+beforeEach(() => { revoked.length = 0; });
+
+describe('attachments section', () => {
+  test('lists screenshots and summaries ordered by time', async () => {
+    const { r } = setup();
+    await flush();
+    const t = text(r);
+    expect(t.indexOf('1:05')).toBeGreaterThan(-1);
+    expect(t.indexOf('1:05')).toBeLessThan(t.indexOf('12:40'));
+    expect(t).toContain('Summary up to 23:14');
+    const imgs = r.root.findAllByType('img').map((i: any) => i.props.src);
+    expect(imgs).toEqual(['blob:shot-0001', 'blob:shot-0002']);
+  });
+
+  test('go to moment seeks the player', async () => {
+    const { r, onSeek, btn } = setup();
+    await flush();
+    act(() => { btn('Open screenshot at 12:40').props.onClick(); });
+    act(() => { btn('Go to this moment').props.onClick(); });
+    expect(onSeek).toHaveBeenCalledWith(760);
+    expect(text(r)).not.toContain('Go to this moment');
+  });
+
+  test('delete asks for confirmation then removes', async () => {
+    const { r, remove, btn } = setup();
+    await flush();
+    act(() => { btn('Open screenshot at 1:05').props.onClick(); });
+    act(() => { btn('Delete').props.onClick(); });
+    expect(remove).not.toHaveBeenCalled();
+    expect(text(r)).toContain('Delete this screenshot?');
+    await act(async () => { btn('Confirm delete').props.onClick(); });
+    await flush();
+    expect(remove).toHaveBeenCalledWith('m1', 'shot-0001');
+    expect(r.root.findAllByType('img').map((i: any) => i.props.src)).toEqual(['blob:shot-0002']);
+    expect(revoked).toContain('blob:shot-0001');
+  });
+
+  test('hidden when empty', async () => {
+    const { r } = setup([]);
+    await flush();
+    expect(r.toJSON()).toBeNull();
+  });
+
+  test('revokes blob urls on unmount', async () => {
+    const { r } = setup();
+    await flush();
+    act(() => { r.unmount(); });
+    expect(revoked.sort()).toEqual(['blob:shot-0001', 'blob:shot-0002']);
+  });
+
+  test('expanding a summary shows its text with auto direction', async () => {
+    const { r, btn } = setup();
+    await flush();
+    await act(async () => { btn('Summary up to 23:14').props.onClick(); });
+    await flush();
+    expect(r.root.findAll((n: any) => n.props?.dir === 'auto').length).toBeGreaterThan(0);
+    expect(text(r)).toContain('Key points');
+  });
+});

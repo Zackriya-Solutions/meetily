@@ -11,6 +11,7 @@ import { SummaryPanel } from '@/components/MeetingDetails/SummaryPanel';
 import { MeetingDetailsSplitView, type MeetingDetailsTab } from '@/components/MeetingDetails/MeetingDetailsSplitView';
 import { ModelConfig } from '@/components/ModelSettingsModal';
 import { TranscribeNowCard, shouldShowTranscribeNow } from '@/components/MeetingDetails/TranscribeNowCard';
+import { AttachmentsSection } from '@/components/MeetingDetails/AttachmentsSection';
 import { RecordingPlayer } from '@/components/MeetingDetails/RecordingPlayer';
 import { findActiveSegmentIndex, type TimedSegment } from '@/lib/playback';
 import { MeetingTranslationBar, type TranslationLine } from '@/components/MeetingDetails/MeetingTranslationBar';
@@ -287,6 +288,10 @@ export default function PageContent({
                 onTimeUpdate={setPlaybackTime}
               />
             )}
+            <AttachmentsSection
+              meetingId={meeting.id}
+              onSeek={(timeSec) => setSeekTo((prev) => ({ timeSec, nonce: (prev?.nonce ?? 0) + 1 }))}
+            />
             <TranscriptGapNotice
               meetingId={meeting.id}
               folderPath={meeting.folder_path}
