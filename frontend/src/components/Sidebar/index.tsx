@@ -514,11 +514,8 @@ const Sidebar: React.FC = () => {
           <Tooltip>
             <TooltipTrigger asChild>
               <button
-                onClick={() => {
-                  if (isCollapsed) toggleCollapse();
-                  toggleFolder('meetings');
-                }}
-                className={`p-2 rounded-lg transition-colors duration-150 ${isMeetingPage ? 'bg-gray-100' : 'hover:bg-gray-100'
+                onClick={() => router.push('/recordings')}
+                className={`p-2 rounded-lg transition-colors duration-150 ${isMeetingPage || pathname === '/recordings' ? 'bg-gray-100' : 'hover:bg-gray-100'
                   }`}
               >
                 <NotebookPen className="w-5 h-5 text-gray-600" />
@@ -758,6 +755,13 @@ const Sidebar: React.FC = () => {
                     >
                       <NotebookPen className="w-4 h-4 mr-2 text-gray-600" />
                       <span className="text-gray-700">{item.title}</span>
+                      <button
+                        type="button"
+                        onClick={() => router.push('/recordings')}
+                        className="ml-auto text-xs font-medium text-blue-600 hover:underline"
+                      >
+                        View all
+                      </button>
                       {searchQuery && item.id === 'meetings' && isSearching && (
                         <span className="ml-2 text-xs text-blue-500 animate-pulse">Searching...</span>
                       )}
