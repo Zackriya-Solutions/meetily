@@ -15,7 +15,8 @@ pub const ERR_NO_RECORDING: &str = "Start a recording to take screenshots";
 pub const ERR_NO_PERMISSION: &str =
     "Allow Meetily to record the screen in System Settings → Privacy & Security → Screen Recording";
 pub const ERR_MACOS_ONLY: &str = "Screenshots are available on macOS only";
-pub const NOTE_MINIMIZED: &str = "Meet window is minimized; captured the full screen";
+/// Minimized, on another Space or in native fullscreen: not on this screen.
+pub const NOTE_MINIMIZED: &str = "Meet window is not visible; captured the full screen";
 
 /// Window and full-screen captures finish at once.
 pub const CAPTURE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -87,6 +88,26 @@ fn source_of(target: &CaptureTarget) -> &'static str {
     }
 }
 
+/// Why running `screencapture` failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunError {
+    TimedOut,
+    /// The binary could not be started.
+    Spawn(String),
+    /// It ran and exited unsuccessfully (also what Esc may do in region mode).
+    Failed,
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunError::TimedOut => write!(f, "The screenshot timed out"),
+            RunError::Spawn(e) => write!(f, "Failed to run screencapture: {e}"),
+            RunError::Failed => write!(f, "The screenshot failed"),
+        }
+    }
+}
+
 /// Everything `capture` needs from the outside world, so tests use a fake.
 #[async_trait::async_trait]
 pub trait CaptureEnv: Send + Sync {
@@ -97,7 +118,7 @@ pub trait CaptureEnv: Send + Sync {
     async fn windows(&self) -> Result<Vec<WindowInfo>, String>;
     async fn detected_code(&self) -> Option<String>;
     /// Runs `screencapture` with `args`; Ok when it exits successfully.
-    async fn run_screencapture(&self, args: Vec<String>, timeout: Duration) -> Result<(), String>;
+    async fn run_screencapture(&self, args: Vec<String>, timeout: Duration) -> Result<(), RunError>;
 }
 
 /// Takes a screenshot of the current recording. `Ok(None)`: the user cancelled
@@ -111,7 +132,8 @@ pub async fn capture(env: &dyn CaptureEnv, mode: CaptureMode) -> Result<Option<A
     let (folder, audio_time) = env.current_recording().ok_or_else(|| ERR_NO_RECORDING.to_string())?;
 
     let target = if matches!(mode, CaptureMode::Auto | CaptureMode::MeetWindow) {
-        let windows = env.windows().await?;
+        // A failed window list only costs the window match: Auto degrades to full screen.
+        let windows = env.windows().await.unwrap_or_default();
         let code = env.detected_code().await;
         choose_target(mode, &windows, code.as_deref())
     } else {
@@ -126,13 +148,23 @@ pub async fn capture(env: &dyn CaptureEnv, mode: CaptureMode) -> Result<Option<A
     let result = env.run_screencapture(screencapture_args(&target, &tmp), timeout).await;
     let bytes = std::fs::read(&tmp);
     let _ = std::fs::remove_file(&tmp);
-    result?;
+    if target == CaptureTarget::Region {
+        // Esc leaves no (or an empty) file, and depending on the macOS version
+        // `screencapture -i` exits 0 or non-zero. Only a timeout or a failure to
+        // start the binary is reported; everything else without a file is a cancel.
+        if let Err(e @ (RunError::TimedOut | RunError::Spawn(_))) = &result {
+            return Err(e.to_string());
+        }
+        match &bytes {
+            Ok(b) if b.is_empty() => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            _ => {}
+        }
+    } else {
+        result.map_err(|e| e.to_string())?;
+    }
     let bytes = match bytes {
         Ok(b) if !b.is_empty() => b,
-        // `screencapture -i` cancelled with Esc exits 0 without a file.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && target == CaptureTarget::Region => {
-            return Ok(None)
-        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err("The screenshot was not created. Check the Screen Recording permission.".into())
         }
@@ -179,17 +211,17 @@ impl CaptureEnv for RealEnv {
     async fn detected_code(&self) -> Option<String> {
         self.service.current_meeting_code().await
     }
-    async fn run_screencapture(&self, args: Vec<String>, timeout: Duration) -> Result<(), String> {
+    async fn run_screencapture(&self, args: Vec<String>, timeout: Duration) -> Result<(), RunError> {
         let mut cmd = tokio::process::Command::new("/usr/sbin/screencapture");
         cmd.args(&args).kill_on_drop(true);
         let status = tokio::time::timeout(timeout, cmd.status())
             .await
-            .map_err(|_| "The screenshot timed out".to_string())?
-            .map_err(|e| format!("Failed to run screencapture: {e}"))?;
+            .map_err(|_| RunError::TimedOut)?
+            .map_err(|e| RunError::Spawn(e.to_string()))?;
         if status.success() {
             Ok(())
         } else {
-            Err("The screenshot failed".to_string())
+            Err(RunError::Failed)
         }
     }
 }
@@ -243,7 +275,7 @@ mod tests {
     fn minimized_meet_falls_back_to_full_screen_with_note() {
         let windows = vec![win("Docs - Google Chrome", 1, true), win(MEET_A, 2, false)];
         let expected = CaptureTarget::FullScreen {
-            note: Some("Meet window is minimized; captured the full screen".into()),
+            note: Some("Meet window is not visible; captured the full screen".into()),
         };
         assert_eq!(choose_target(CaptureMode::Auto, &windows, None), expected);
         assert_eq!(choose_target(CaptureMode::MeetWindow, &windows, None), expected);
@@ -309,6 +341,10 @@ mod tests {
         code: Option<String>,
         /// Whether the fake screencapture writes the output file.
         writes_file: bool,
+        /// What the fake screencapture returns.
+        run_result: Result<(), RunError>,
+        /// Whether listing windows fails.
+        windows_fail: bool,
         runs: Mutex<Vec<(Vec<String>, Duration)>>,
     }
 
@@ -321,6 +357,8 @@ mod tests {
                 windows: vec![win(MEET_A, 7, true)],
                 code: Some("abc-defg-hij".into()),
                 writes_file: true,
+                run_result: Ok(()),
+                windows_fail: false,
                 runs: Mutex::new(vec![]),
             }
         }
@@ -335,17 +373,20 @@ mod tests {
             self.permission
         }
         async fn windows(&self) -> Result<Vec<WindowInfo>, String> {
+            if self.windows_fail {
+                return Err("window list failed".into());
+            }
             Ok(self.windows.clone())
         }
         async fn detected_code(&self) -> Option<String> {
             self.code.clone()
         }
-        async fn run_screencapture(&self, args: Vec<String>, timeout: Duration) -> Result<(), String> {
+        async fn run_screencapture(&self, args: Vec<String>, timeout: Duration) -> Result<(), RunError> {
             if self.writes_file {
                 std::fs::write(args.last().unwrap(), b"\x89PNG fake").unwrap();
             }
             self.runs.lock().unwrap().push((args, timeout));
-            Ok(())
+            self.run_result.clone()
         }
     }
 
@@ -385,7 +426,7 @@ mod tests {
         assert_eq!(item.source.as_deref(), Some("full_screen"));
         assert_eq!(
             item.note.as_deref(),
-            Some("Meet window is minimized; captured the full screen")
+            Some("Meet window is not visible; captured the full screen")
         );
     }
 
@@ -401,7 +442,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn audio_time_excludes_pauses() {
+    async fn cancelled_region_with_failed_exit_is_silent() {
+        // `screencapture -i` may exit non-zero on Esc; no file means "cancelled".
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = FakeEnv::new(dir.path());
+        env.writes_file = false;
+        env.run_result = Err(RunError::Failed);
+        assert_eq!(capture(&env, CaptureMode::Region).await.unwrap(), None);
+        assert!(crate::attachments::store::list(dir.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn region_timeout_is_still_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = FakeEnv::new(dir.path());
+        env.writes_file = false;
+        env.run_result = Err(RunError::TimedOut);
+        assert_eq!(
+            capture(&env, CaptureMode::Region).await.unwrap_err(),
+            "The screenshot timed out"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_window_capture_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = FakeEnv::new(dir.path());
+        env.writes_file = false;
+        env.run_result = Err(RunError::Failed);
+        assert_eq!(capture(&env, CaptureMode::Auto).await.unwrap_err(), "The screenshot failed");
+    }
+
+    #[tokio::test]
+    async fn auto_falls_back_to_full_screen_when_window_list_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = FakeEnv::new(dir.path());
+        env.windows_fail = true;
+        let item = capture(&env, CaptureMode::Auto).await.unwrap().unwrap();
+        assert_eq!(item.source.as_deref(), Some("full_screen"));
+    }
+
+    #[tokio::test]
+    async fn item_takes_the_recording_active_duration() {
         let dir = tempfile::tempdir().unwrap();
         let mut env = FakeEnv::new(dir.path());
         env.active = 73.25; // active duration reported by the recording manager
