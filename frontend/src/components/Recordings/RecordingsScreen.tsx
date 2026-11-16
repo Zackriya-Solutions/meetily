@@ -17,6 +17,7 @@ export interface RecordingsScreenProps {
 export function RecordingsScreen({ loadRecordings, searchTranscripts, onOpen }: RecordingsScreenProps) {
   const [cards, setCards] = useState<RecordingCardData[]>([]);
   const [loaded, setLoaded] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [query, setQuery] = useState('');
   const [debounced, setDebounced] = useState('');
   const [transcriptIds, setTranscriptIds] = useState<Set<string>>(new Set());
@@ -25,7 +26,7 @@ export function RecordingsScreen({ loadRecordings, searchTranscripts, onOpen }: 
     let cancelled = false;
     loadRecordings()
       .then(list => { if (!cancelled) setCards(list); })
-      .catch(err => console.error('Failed to load recordings:', err))
+      .catch(err => { console.error('Failed to load recordings:', err); if (!cancelled) setLoadFailed(true); })
       .finally(() => { if (!cancelled) setLoaded(true); });
     return () => { cancelled = true; };
   }, []);
@@ -61,7 +62,9 @@ export function RecordingsScreen({ loadRecordings, searchTranscripts, onOpen }: 
           />
         </div>
       </div>
-      {loaded && cards.length === 0 ? (
+      {loadFailed ? (
+        <div role="alert" className="flex flex-1 items-center justify-center text-red-600">Could not load recordings</div>
+      ) : loaded && cards.length === 0 ? (
         <div className="flex flex-1 items-center justify-center text-gray-500">No recordings yet — start a recording</div>
       ) : (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">

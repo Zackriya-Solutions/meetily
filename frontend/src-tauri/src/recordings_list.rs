@@ -19,6 +19,8 @@ pub struct RecordingCard {
     pub summary_status: String,
     pub quick_summary: Option<String>,
     pub attachment_count: usize,
+    /// Screenshots only (`attachment_count` also counts interim summaries).
+    pub screenshot_count: usize,
 }
 
 enum Block {
@@ -31,10 +33,25 @@ fn clean_inline(s: &str) -> String {
     stripped.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Arabic diacritics (tashkeel, superscript alef) and tatweel.
+fn is_arabic_mark(c: char) -> bool {
+    matches!(c, '\u{064B}'..='\u{065F}' | '\u{0670}' | '\u{0640}')
+}
+
+/// "Summary", "Executive Summary", "Meeting summary", «ملخص», «الملخّص»,
+/// «ملخص الاجتماع», «الملخص التنفيذي» … (short headings only).
 fn is_summary_heading(text: &str) -> bool {
-    let t = clean_inline(text);
-    let t = t.trim_matches(|c: char| c == ':' || c == '：' || c.is_whitespace());
-    t.eq_ignore_ascii_case("summary") || t == "الملخص"
+    let t: String = clean_inline(text).chars().filter(|c| !is_arabic_mark(*c)).collect();
+    let t = t
+        .trim_matches(|c: char| matches!(c, ':' | '：' | '-' | '–') || c.is_whitespace())
+        .to_lowercase();
+    let words: Vec<&str> = t.split_whitespace().collect();
+    if words.is_empty() || words.len() > 3 {
+        return false;
+    }
+    let english = words.last() == Some(&"summary");
+    let arabic = matches!(words[0], "ملخص" | "الملخص");
+    english || arabic
 }
 
 fn parse_blocks(markdown: &str) -> Vec<Block> {
@@ -105,43 +122,47 @@ pub fn extract_quick_summary(markdown: &str, max_chars: usize) -> Option<String>
     Some(cut(chosen, max_chars))
 }
 
-/// (status, quick summary) from the stored `summary_processes` row.
+/// What a stored summary `result` holds: `None` when it has no content,
+/// `Some(excerpt)` when it has (the excerpt is absent for legacy block summaries).
+fn stored_summary(result: Option<&str>) -> Option<Option<String>> {
+    let value: serde_json::Value = serde_json::from_str(result?).ok()?;
+    let obj = value.as_object()?;
+    let markdown = match obj.get("markdown") {
+        Some(m) => m.as_str(),
+        None => obj
+            .get("english_cache")
+            .and_then(|c| c.get("markdown"))
+            .and_then(|m| m.as_str()),
+    }
+    .map(str::trim)
+    .filter(|m| !m.is_empty());
+    if let Some(md) = markdown {
+        return Some(extract_quick_summary(md, QUICK_SUMMARY_MAX_CHARS));
+    }
+    // Legacy block-based summaries carry content under other keys.
+    let legacy = obj.get("markdown").is_none()
+        && obj.iter().any(|(k, v)| {
+            !matches!(
+                k.as_str(),
+                "english_cache" | "normalization_fallback" | "reasoning_stripped" | "MeetingName" | "_section_order"
+            ) && !v.is_null()
+        });
+    legacy.then_some(None)
+}
+
+/// (status, quick summary) from the stored `summary_processes` row. A failed or
+/// cancelled regeneration restores the previous `result`, which is still shown.
 pub fn summarize_row(status: Option<&str>, result: Option<&str>) -> (String, Option<String>) {
     let Some(status) = status else {
         return ("none".into(), None);
     };
     match status.to_ascii_lowercase().as_str() {
         "pending" | "processing" => ("processing".into(), None),
-        "error" | "failed" => ("failed".into(), None),
-        "completed" => {
-            let value: Option<serde_json::Value> = result.and_then(|r| serde_json::from_str(r).ok());
-            let Some(obj) = value.as_ref().and_then(|v| v.as_object()) else {
-                return ("none".into(), None);
-            };
-            let markdown = match obj.get("markdown") {
-                Some(m) => m.as_str(),
-                None => obj
-                    .get("english_cache")
-                    .and_then(|c| c.get("markdown"))
-                    .and_then(|m| m.as_str()),
-            }
-            .map(str::trim)
-            .filter(|m| !m.is_empty());
-            match markdown {
-                Some(md) => ("completed".into(), extract_quick_summary(md, QUICK_SUMMARY_MAX_CHARS)),
-                None => {
-                    // Legacy block-based summaries carry content under other keys.
-                    let legacy = obj.get("markdown").is_none()
-                        && obj.iter().any(|(k, v)| {
-                            !matches!(
-                                k.as_str(),
-                                "english_cache" | "normalization_fallback" | "reasoning_stripped" | "MeetingName" | "_section_order"
-                            ) && !v.is_null()
-                        });
-                    (if legacy { "completed" } else { "none" }.into(), None)
-                }
-            }
-        }
+        "error" | "failed" => ("failed".into(), stored_summary(result).flatten()),
+        "completed" | "cancelled" => match stored_summary(result) {
+            Some(excerpt) => ("completed".into(), excerpt),
+            None => ("none".into(), None),
+        },
         _ => ("none".into(), None),
     }
 }
@@ -175,11 +196,16 @@ pub async fn list_cards(pool: &SqlitePool) -> Result<Vec<RecordingCard>, sqlx::E
                 r.transcript_end.filter(|e| e.is_finite() && *e > 0.0),
             );
             let (summary_status, quick_summary) = summarize_row(r.status.as_deref(), r.result.as_deref());
-            let attachment_count = r
+            let attachments = r
                 .folder_path
                 .as_deref()
-                .map(|p| store::count(Path::new(p)))
-                .unwrap_or(0);
+                .map(|p| store::list(Path::new(p)))
+                .unwrap_or_default();
+            let attachment_count = attachments.len();
+            let screenshot_count = attachments
+                .iter()
+                .filter(|a| a.kind == store::AttachmentKind::Screenshot)
+                .count();
             RecordingCard {
                 id: r.id,
                 title: r.title,
@@ -188,6 +214,7 @@ pub async fn list_cards(pool: &SqlitePool) -> Result<Vec<RecordingCard>, sqlx::E
                 summary_status,
                 quick_summary,
                 attachment_count,
+                screenshot_count,
             }
         })
         .collect())
@@ -234,6 +261,40 @@ mod tests {
         assert_eq!(extract_quick_summary(md, 300).as_deref(), Some("ناقش الاجتماع خطة الإطلاق والميزانية."));
         let md2 = "# اجتماع\n\nمقدمة.\n\n## الملخص\n\nنص الملخص.\n";
         assert_eq!(extract_quick_summary(md2, 300).as_deref(), Some("نص الملخص."));
+    }
+
+    #[test]
+    fn quick_summary_arabic_heading_variants() {
+        for heading in [
+            "## ملخص",
+            "## ملخص الاجتماع",
+            "## الملخّص",
+            "**ملخص الاجتماع:**",
+            "### الملخص التنفيذي",
+            "## Executive Summary",
+            "## Meeting summary",
+        ] {
+            let md = format!("# عنوان\n\n## التاريخ\n\n16 نوفمبر 2026\n\n{heading}\n\nنص الملخص.\n");
+            assert_eq!(extract_quick_summary(&md, 300).as_deref(), Some("نص الملخص."), "{heading}");
+        }
+        // Headings that only mention a summary in passing do not match.
+        let md = "# T\n\nFirst prose.\n\n## Summary of risks not covered\n\nOther.\n";
+        assert_eq!(extract_quick_summary(md, 300).as_deref(), Some("First prose."));
+    }
+
+    #[test]
+    fn cancelled_or_failed_regeneration_keeps_previous_summary() {
+        let md = r##"{"markdown":"# T\n\n**Summary**\n\nPrevious summary."}"##;
+        assert_eq!(
+            summarize_row(Some("cancelled"), Some(md)),
+            ("completed".into(), Some("Previous summary.".into()))
+        );
+        assert_eq!(
+            summarize_row(Some("failed"), Some(md)),
+            ("failed".into(), Some("Previous summary.".into()))
+        );
+        assert_eq!(summarize_row(Some("cancelled"), None), ("none".into(), None));
+        assert_eq!(summarize_row(Some("failed"), None), ("failed".into(), None));
     }
 
     #[test]
@@ -292,6 +353,22 @@ mod tests {
             b"png",
         )
         .unwrap();
+        store::add(
+            dir.path(),
+            AttachmentItem {
+                id: store::next_id(dir.path(), AttachmentKind::InterimSummary),
+                kind: AttachmentKind::InterimSummary,
+                file: "sum-0001.md".into(),
+                audio_time: 2.0,
+                created_at: "2026-01-01T00:00:00Z".into(),
+                source: None,
+                covers_until: Some(2.0),
+                untranscribed_seconds: None,
+                note: None,
+            },
+            b"# s",
+        )
+        .unwrap();
         let folder = dir.path().to_str().unwrap();
         for (id, title, at, f) in [
             ("m1", "Old", "2026-01-01T10:00:00Z", Some(folder)),
@@ -320,7 +397,8 @@ mod tests {
         assert_eq!(cards[1].duration_seconds, Some(42.0));
         assert_eq!(cards[2].summary_status, "completed");
         assert_eq!(cards[2].quick_summary.as_deref(), Some("What happened."));
-        assert_eq!(cards[2].attachment_count, 1);
+        assert_eq!(cards[2].attachment_count, 2);
+        assert_eq!(cards[2].screenshot_count, 1);
         assert_eq!(cards[2].duration_seconds, Some(90.5));
     }
 }

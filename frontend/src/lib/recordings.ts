@@ -9,7 +9,9 @@ export interface RecordingCardData {
   duration_seconds: number | null;
   summary_status: SummaryStatus;
   quick_summary: string | null;
+  /** Screenshots plus interim summaries. */
   attachment_count: number;
+  screenshot_count: number;
 }
 
 export function listRecordings(): Promise<RecordingCardData[]> {

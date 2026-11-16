@@ -13,6 +13,8 @@ const STATUS_CHIPS: Partial<Record<RecordingCardData['summary_status'], { label:
 export function RecordingCard({ card, onOpen }: { card: RecordingCardData; onOpen: (card: RecordingCardData) => void }) {
   const duration = formatRecordingDuration(card.duration_seconds);
   const chip = STATUS_CHIPS[card.summary_status];
+  const screenshots = card.screenshot_count ?? 0;
+  const summaries = Math.max(0, card.attachment_count - screenshots);
   return (
     <button
       type="button"
@@ -24,7 +26,8 @@ export function RecordingCard({ card, onOpen }: { card: RecordingCardData; onOpe
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-500">
         <span dir="auto">{formatRecordingDateAr(card.created_at)}</span>
         {duration && <span>{duration}</span>}
-        {card.attachment_count > 0 && <span>{`📷 ${card.attachment_count}`}</span>}
+        {screenshots > 0 && <span title="Screenshots">{`📷 ${screenshots}`}</span>}
+        {summaries > 0 && <span title="Summaries so far">{`✨ ${summaries}`}</span>}
       </div>
       {card.quick_summary && (
         <p data-testid="quick-summary" dir="auto" className="line-clamp-2 text-sm text-gray-700">

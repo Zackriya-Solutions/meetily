@@ -10,13 +10,13 @@ const onOpen = mock((_: any) => {});
 
 const card = (o: any) => ({
   id: 'm1', title: 'Weekly sync', created_at: '2026-11-16T09:17:00Z', duration_seconds: 348,
-  summary_status: 'completed', quick_summary: 'ملخص قصير', attachment_count: 0, ...o,
+  summary_status: 'completed', quick_summary: 'ملخص قصير', attachment_count: 0, screenshot_count: 0, ...o,
 });
 const text = (r: any) => JSON.stringify(r.toJSON());
 
-async function mount() {
+async function mount(loadRecordings: () => Promise<any[]> = async () => cards) {
   let r: any;
-  await act(async () => { r = create(<RecordingsScreen loadRecordings={async () => cards} searchTranscripts={searchTranscripts} onOpen={onOpen} />); });
+  await act(async () => { r = create(<RecordingsScreen loadRecordings={loadRecordings} searchTranscripts={searchTranscripts} onOpen={onOpen} />); });
   await act(async () => { await Promise.resolve(); });
   return r;
 }
@@ -25,7 +25,7 @@ beforeEach(() => { cards = []; searchIds = []; searchTranscripts.mockClear(); on
 
 describe('recordings page', () => {
   test('cards render duration, count and quick summary', async () => {
-    cards = [card({ attachment_count: 3 })];
+    cards = [card({ attachment_count: 3, screenshot_count: 3 })];
     const r = await mount();
     const t = text(r);
     expect(t).toContain('Weekly sync');
@@ -39,6 +39,36 @@ describe('recordings page', () => {
   test('no camera chip when there are no attachments', async () => {
     cards = [card({})];
     expect(text(await mount())).not.toContain('📷');
+  });
+
+  test('camera chip counts screenshots only; summaries get their own chip', async () => {
+    cards = [card({ attachment_count: 2, screenshot_count: 0 })];
+    let t = text(await mount());
+    expect(t).not.toContain('📷');
+    expect(t).toContain('✨ 2');
+    cards = [card({ attachment_count: 3, screenshot_count: 1 })];
+    t = text(await mount());
+    expect(t).toContain('📷 1');
+    expect(t).toContain('✨ 2');
+  });
+
+  test('a failed regeneration still shows the previous summary', async () => {
+    cards = [card({ summary_status: 'failed', quick_summary: 'الملخص السابق' })];
+    const t = text(await mount());
+    expect(t).toContain('الملخص السابق');
+    expect(t).toContain('Summary failed');
+  });
+
+  test('a load failure is not shown as an empty list', async () => {
+    const original = console.error;
+    console.error = () => {};
+    try {
+      const t = text(await mount(async () => { throw new Error('db'); }));
+      expect(t).toContain('Could not load recordings');
+      expect(t).not.toContain('No recordings yet');
+    } finally {
+      console.error = original;
+    }
   });
 
   test('status chips per summary_status', async () => {
