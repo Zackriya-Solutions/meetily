@@ -149,8 +149,12 @@ fn clean(raw: &str) -> Result<String, String> {
 }
 
 /// Summarizes `lines` through `llm(system, user)` (chunking long input) and
-/// saves the markdown as an interim-summary attachment in `folder`.
+/// saves the markdown as an interim-summary attachment in `folder`. `flight`
+/// allows one run at a time ([`RUNNING`] in the app); a second call while one
+/// runs gets [`ERR_BUSY`].
+#[allow(clippy::too_many_arguments)]
 pub async fn summarize_lines<F, Fut>(
+    flight: &AtomicBool,
     folder: &Path,
     audio_time: f64,
     untranscribed: &[(f64, f64)],
@@ -166,6 +170,7 @@ where
     if lines.iter().all(|l| l.text.trim().is_empty()) {
         return Err(ERR_NO_LINES.to_string());
     }
+    let _flight = SingleFlight::try_acquire(flight)?;
     let (system, user) = build_interim_prompt(lines, language);
     let text = render_lines(lines);
 
@@ -245,7 +250,6 @@ pub async fn run_with_settings(
         (key, config.model.clone(), None)
     };
 
-    let _flight = SingleFlight::try_acquire(&RUNNING)?;
     let client = reqwest::Client::new();
     let llm = |system: String, user: String| {
         let (client, provider, model, api_key, endpoint) =
@@ -261,7 +265,8 @@ pub async fn run_with_settings(
             }
         }
     };
-    summarize_lines(folder, audio_time, untranscribed, lines, language, llm, CLOUD_TOKEN_THRESHOLD).await
+    summarize_lines(&RUNNING, folder, audio_time, untranscribed, lines, language, llm, CLOUD_TOKEN_THRESHOLD)
+        .await
 }
 
 #[cfg(test)]
@@ -314,30 +319,70 @@ mod tests {
     async fn empty_lines_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let llm = |_s: String, _u: String| async { Ok::<_, String>("x".to_string()) };
-        let err = summarize_lines(dir.path(), 10.0, &[], &[], "ar", llm, 1000).await.unwrap_err();
+        let err = summarize_lines(&AtomicBool::new(false), dir.path(), 10.0, &[], &[], "ar", llm, 1000).await.unwrap_err();
         assert_eq!(err, "There is no live transcript yet. Turn on live transcription first.");
     }
 
     #[tokio::test]
     async fn second_call_while_running_is_rejected() {
-        let flag = Arc::new(AtomicBool::new(false));
+        // Two real `summarize_lines` runs share one flag; the first LLM call stays
+        // pending until released.
+        let dir = tempfile::tempdir().unwrap();
+        let flag: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let f2 = flag.clone();
-        let running = tokio::spawn(async move {
-            let _g = SingleFlight::try_acquire(&f2).unwrap();
-            let _ = rx.await; // pending until released
-        });
-        tokio::task::yield_now().await;
-        while !flag.load(Ordering::SeqCst) {
+        let rx = Arc::new(Mutex::new(Some(rx)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let (rx, calls) = (rx.clone(), calls.clone());
+            move |_s: String, _u: String| {
+                let (rx, calls) = (rx.clone(), calls.clone());
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    // Take it out first: no lock is held while waiting.
+                    let first = rx.lock().unwrap().take();
+                    if let Some(rx) = first {
+                        let _ = rx.await;
+                    }
+                    Ok::<_, String>("## Key points\n- a".to_string())
+                }
+            }
+        };
+        let folder = dir.path().to_path_buf();
+        let first = {
+            let (folder, llm) = (folder.clone(), llm.clone());
+            tokio::spawn(async move {
+                summarize_lines(flag, &folder, 10.0, &[], &[line("hi", 0.0, 1.0)], "en", llm, 1000).await
+            })
+        };
+        while calls.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
         }
-        assert_eq!(
-            SingleFlight::try_acquire(&flag).err().unwrap(),
-            "A summary is already being prepared"
-        );
+        let err = summarize_lines(flag, &folder, 11.0, &[], &[line("hi", 0.0, 1.0)], "en", llm.clone(), 1000)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "A summary is already being prepared");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the rejected call must not reach the LLM");
+
         tx.send(()).unwrap();
-        running.await.unwrap();
-        assert!(SingleFlight::try_acquire(&flag).is_ok());
+        first.await.unwrap().unwrap();
+        // Released after the first run: a new one goes through.
+        summarize_lines(flag, &folder, 12.0, &[], &[line("hi", 0.0, 1.0)], "en", llm, 1000)
+            .await
+            .unwrap();
+        assert_eq!(store::list(dir.path()).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn guard_is_released_when_the_llm_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let flag = AtomicBool::new(false);
+        let llm = |_s: String, _u: String| async { Err::<String, _>("boom".to_string()) };
+        let lines = [line("hi", 0.0, 1.0)];
+        assert_eq!(
+            summarize_lines(&flag, dir.path(), 5.0, &[], &lines, "en", llm, 1000).await.unwrap_err(),
+            "boom"
+        );
+        assert!(!flag.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
@@ -345,6 +390,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let llm = |_s: String, _u: String| async { Ok::<_, String>("## Key points\n- a".to_string()) };
         let item = summarize_lines(
+            &AtomicBool::new(false),
             dir.path(),
             83.5,
             &[(10.0, 20.0), (15.0, 30.0)],
@@ -382,7 +428,7 @@ mod tests {
         };
         let lines: Vec<InterimLine> =
             (0..40).map(|i| line(&"word ".repeat(20), i as f64, i as f64 + 1.0)).collect();
-        summarize_lines(dir.path(), 50.0, &[], &lines, "en", llm, 100).await.unwrap();
+        summarize_lines(&AtomicBool::new(false), dir.path(), 50.0, &[], &lines, "en", llm, 100).await.unwrap();
         let n = calls.load(Ordering::SeqCst);
         assert!(n >= 3, "expected several chunks plus a combine call, got {n}");
     }
@@ -391,7 +437,7 @@ mod tests {
     async fn blank_llm_output_is_an_error_and_saves_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let llm = |_s: String, _u: String| async { Ok::<_, String>("   ".to_string()) };
-        let err = summarize_lines(dir.path(), 5.0, &[], &[line("hi", 0.0, 1.0)], "en", llm, 1000)
+        let err = summarize_lines(&AtomicBool::new(false), dir.path(), 5.0, &[], &[line("hi", 0.0, 1.0)], "en", llm, 1000)
             .await
             .unwrap_err();
         assert!(err.contains("empty"), "{err}");
