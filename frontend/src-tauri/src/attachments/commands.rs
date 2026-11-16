@@ -17,6 +17,15 @@ async fn meeting_folder(
         .map(PathBuf::from))
 }
 
+/// Reads an attachment off the async runtime and returns it as raw binary
+/// (an `ArrayBuffer` in the webview, not a JSON number array).
+async fn read_raw(folder: PathBuf, id: String) -> Result<tauri::ipc::Response, String> {
+    let bytes = tokio::task::spawn_blocking(move || store::read_bytes(&folder, &id))
+        .await
+        .map_err(|_| "Failed to read the attachment".to_string())??;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 #[tauri::command]
 pub async fn list_meeting_attachments(
     meeting_id: String,
@@ -33,11 +42,11 @@ pub async fn read_meeting_attachment(
     meeting_id: String,
     id: String,
     state: tauri::State<'_, AppState>,
-) -> Result<Vec<u8>, String> {
+) -> Result<tauri::ipc::Response, String> {
     let folder = meeting_folder(&state, &meeting_id)
         .await?
         .ok_or_else(|| "This meeting has no saved folder".to_string())?;
-    store::read_bytes(&folder, &id)
+    read_raw(folder, id).await
 }
 
 #[tauri::command]
@@ -54,11 +63,11 @@ pub async fn delete_meeting_attachment(
 
 /// Bytes of an attachment of the recording in progress (the meeting has no DB row yet).
 #[tauri::command]
-pub async fn read_current_recording_attachment(id: String) -> Result<Vec<u8>, String> {
+pub async fn read_current_recording_attachment(id: String) -> Result<tauri::ipc::Response, String> {
     let folder = crate::audio::recording_commands::get_meeting_folder_path()
         .await?
         .ok_or_else(|| "No recording in progress".to_string())?;
-    store::read_bytes(&PathBuf::from(folder), &id)
+    read_raw(PathBuf::from(folder), id).await
 }
 
 #[tauri::command]

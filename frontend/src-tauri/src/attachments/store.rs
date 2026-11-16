@@ -60,13 +60,78 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
     INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Missing or corrupt index yields an empty list.
+/// Reads the index; call with the lock held. A missing index yields an empty
+/// list. An unreadable one is kept as `index.json.corrupt-<ts>` and rebuilt from
+/// the attachment files on disk, so the next write does not drop them.
 fn read_index(folder: &Path) -> Vec<AttachmentItem> {
-    fs::read_to_string(index_path(folder))
-        .ok()
-        .and_then(|s| serde_json::from_str::<IndexFile>(&s).ok())
-        .map(|f| f.items)
-        .unwrap_or_default()
+    let path = index_path(folder);
+    let Ok(raw) = fs::read(&path) else {
+        return Vec::new();
+    };
+    if let Ok(file) = serde_json::from_slice::<IndexFile>(&raw) {
+        return file.items;
+    }
+    let items = rebuild_from_files(folder);
+    let backup = dir(folder).join(format!(
+        "{INDEX_NAME}.corrupt-{}",
+        chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ")
+    ));
+    if fs::rename(&path, &backup).is_ok() {
+        if let Err(e) = write_index(folder, &items) {
+            log::warn!("Attachments index was unreadable and could not be rebuilt: {e}");
+        } else {
+            log::warn!("Attachments index was unreadable; rebuilt {} entries from files", items.len());
+        }
+    }
+    items
+}
+
+/// `shot-NNNN.png` / `sum-NNNN.md` only (no temp or other files).
+fn kind_of_file(name: &str) -> Option<AttachmentKind> {
+    for (kind, ext) in [(AttachmentKind::Screenshot, "png"), (AttachmentKind::InterimSummary, "md")] {
+        let Some(rest) = name.strip_prefix(kind.prefix()).and_then(|r| r.strip_prefix('-')) else {
+            continue;
+        };
+        if let Some(digits) = rest.strip_suffix(ext).and_then(|r| r.strip_suffix('.')) {
+            if digits.len() >= 4 && digits.chars().all(|c| c.is_ascii_digit()) {
+                return Some(kind);
+            }
+        }
+    }
+    None
+}
+
+/// Entries for the attachment files on disk. The recording time is unknown, so
+/// `audio_time` is 0; `created_at` is the file's modification time.
+fn rebuild_from_files(folder: &Path) -> Vec<AttachmentItem> {
+    let Ok(entries) = fs::read_dir(dir(folder)) else {
+        return Vec::new();
+    };
+    let mut items: Vec<AttachmentItem> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_string();
+            let kind = kind_of_file(&name)?;
+            let created_at = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
+                .unwrap_or_default();
+            Some(AttachmentItem {
+                id: name.rsplit_once('.').map(|(stem, _)| stem.to_string())?,
+                kind,
+                file: name,
+                audio_time: 0.0,
+                created_at,
+                source: None,
+                covers_until: None,
+                untranscribed_seconds: None,
+                note: None,
+            })
+        })
+        .collect();
+    items.sort_by(|a, b| a.id.cmp(&b.id));
+    items
 }
 
 fn write_index(folder: &Path, items: &[AttachmentItem]) -> Result<(), String> {
@@ -191,16 +256,25 @@ pub fn remove(folder: &Path, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn read_bytes(folder: &Path, id: &str) -> Result<Vec<u8>, String> {
-    let _g = lock();
-    let item = read_index(folder)
-        .into_iter()
-        .find(|i| i.id == id)
-        .ok_or_else(|| "Attachment not found".to_string())?;
+/// Path of an attachment listed in the index (only plain file names inside the
+/// attachments folder). Holds the lock only for the index read.
+pub fn file_path(folder: &Path, id: &str) -> Result<PathBuf, String> {
+    let item = {
+        let _g = lock();
+        read_index(folder).into_iter().find(|i| i.id == id)
+    }
+    .ok_or_else(|| "Attachment not found".to_string())?;
     if !is_plain_file_name(&item.file) {
         return Err("Attachment not found".to_string());
     }
-    fs::read(dir(folder).join(&item.file)).map_err(|_| "Attachment file is missing".to_string())
+    Ok(dir(folder).join(&item.file))
+}
+
+/// Bytes of an attachment listed in the index. The file is read after the lock
+/// is released, so large images do not stall other attachment operations.
+pub fn read_bytes(folder: &Path, id: &str) -> Result<Vec<u8>, String> {
+    let path = file_path(folder, id)?;
+    fs::read(path).map_err(|_| "Attachment file is missing".to_string())
 }
 
 #[cfg(test)]
@@ -253,14 +327,45 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_index_lists_empty_and_add_recovers() {
+    fn corrupt_index_is_rebuilt_from_files_and_kept_as_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = dir(tmp.path());
+        fs::create_dir_all(&d).unwrap();
+        fs::write(index_path(tmp.path()), b"{ not json").unwrap();
+        fs::write(d.join("shot-0001.png"), b"png").unwrap();
+        fs::write(d.join("sum-0002.md"), b"# hi").unwrap();
+        // Temp files and unrelated names are not attachments.
+        fs::write(d.join(".capture-abc.png"), b"x").unwrap();
+        fs::write(d.join(".index.json.tmp"), b"x").unwrap();
+        fs::write(d.join("shot-0003.png.bak"), b"x").unwrap();
+        fs::write(d.join("notes.txt"), b"x").unwrap();
+
+        let listed = list(tmp.path());
+        let ids: Vec<_> = listed.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["shot-0001", "sum-0002"]);
+        assert_eq!(listed[0].kind, AttachmentKind::Screenshot);
+        assert_eq!(listed[1].kind, AttachmentKind::InterimSummary);
+        assert_eq!(read_bytes(tmp.path(), "sum-0002").unwrap(), b"# hi");
+        let backups = fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("index.json.corrupt-"))
+            .count();
+        assert_eq!(backups, 1);
+
+        // The next add keeps the earlier attachments.
+        let id = next_id(tmp.path(), AttachmentKind::InterimSummary);
+        assert_eq!(id, "sum-0003");
+        add(tmp.path(), item(&id, AttachmentKind::InterimSummary, "sum-0003.md"), b"# 3").unwrap();
+        assert_eq!(list(tmp.path()).len(), 3);
+    }
+
+    #[test]
+    fn missing_index_lists_empty() {
         let tmp = tempfile::tempdir().unwrap();
         fs::create_dir_all(dir(tmp.path())).unwrap();
-        fs::write(index_path(tmp.path()), b"{ not json").unwrap();
+        fs::write(dir(tmp.path()).join("shot-0001.png"), b"png").unwrap();
         assert!(list(tmp.path()).is_empty());
-        let id = next_id(tmp.path(), AttachmentKind::InterimSummary);
-        add(tmp.path(), item(&id, AttachmentKind::InterimSummary, "sum-0001.md"), b"# hi").unwrap();
-        assert_eq!(list(tmp.path()).len(), 1);
     }
 
     #[test]

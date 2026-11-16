@@ -1,5 +1,5 @@
 import React from 'react';
-import { beforeEach, describe, expect, mock, test } from 'bun:test';
+import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { act, create } from 'react-test-renderer';
 import { AttachmentsSection } from '../../src/components/MeetingDetails/AttachmentsSection';
 
@@ -10,9 +10,11 @@ const items = [sum('sum-0001', 1394), shot('shot-0002', 760), shot('shot-0001', 
 const flush = () => act(async () => { await new Promise(res => setTimeout(res, 0)); });
 const text = (r: any) => JSON.stringify(r.toJSON());
 const revoked: string[] = [];
+const originalRevoke = URL.revokeObjectURL;
 (globalThis as any).URL.revokeObjectURL = (u: string) => { revoked.push(u); };
+afterAll(() => { (globalThis as any).URL.revokeObjectURL = originalRevoke; });
 
-function setup(list: any[] = items) {
+function setup(list: any[] = items, extra: Record<string, any> = {}) {
   const onSeek = mock((_t: number) => {});
   const remove = mock(async (_m: string, _id: string) => {});
   const props = {
@@ -22,6 +24,7 @@ function setup(list: any[] = items) {
     readImage: async (_m: string, id: string) => `blob:${id}`,
     readText: async () => new TextEncoder().encode('## Key points\n- a'),
     remove,
+    ...extra,
   };
   let r: any;
   act(() => { r = create(<AttachmentsSection {...props} />); });
@@ -86,5 +89,75 @@ describe('attachments section', () => {
     await flush();
     expect(r.root.findAll((n: any) => n.props?.dir === 'auto').length).toBeGreaterThan(0);
     expect(text(r)).toContain('Key points');
+  });
+
+  describe('lazy image loading', () => {
+    /** Visibility is driven by the test; nothing is visible until `show(id)`. */
+    function lazy(list: any[] = items) {
+      const visible = new Map<string, () => void>();
+      const reads: string[] = [];
+      const resolvers = new Map<string, (url: string) => void>();
+      const readImage = mock((_m: string, id: string) => {
+        reads.push(id);
+        return new Promise<string>(res => resolvers.set(id, res));
+      });
+      const observeVisible = (target: { id: string }, onVisible: () => void) => {
+        visible.set(target.id, onVisible);
+        return () => { visible.delete(target.id); };
+      };
+      const s = setup(list, { readImage, observeVisible });
+      const show = (id: string) => act(() => { visible.get(id)?.(); });
+      const resolve = (id: string) => act(async () => { resolvers.get(id)?.(`blob:${id}`); await Promise.resolve(); });
+      return { ...s, reads, show, resolve };
+    }
+    const srcs = (r: any) => r.root.findAllByType('img').map((i: any) => i.props.src);
+
+    test('no image is read until its thumbnail is visible', async () => {
+      const { r, reads, show, resolve } = lazy();
+      await flush();
+      expect(reads).toEqual([]);
+      expect(text(r)).toContain('1:05'); // the thumbnail tile is still there
+      show('shot-0002');
+      await flush();
+      expect(reads).toEqual(['shot-0002']);
+      await resolve('shot-0002');
+      expect(srcs(r)).toEqual(['blob:shot-0002']);
+      show('shot-0002'); // seen again: not read twice
+      await flush();
+      expect(reads).toEqual(['shot-0002']);
+    });
+
+    test('opening a screenshot loads the full image on demand', async () => {
+      const { r, reads, resolve, btn } = lazy();
+      await flush();
+      act(() => { btn('Open screenshot at 12:40').props.onClick(); });
+      await flush();
+      expect(reads).toEqual(['shot-0002']);
+      await resolve('shot-0002');
+      const dialog = r.root.findAll((n: any) => n.props.role === 'dialog')[0];
+      expect(dialog.findAllByType('img').map((i: any) => i.props.src)).toEqual(['blob:shot-0002']);
+    });
+
+    test('reads at most three images at a time', async () => {
+      const many = Array.from({ length: 6 }, (_, i) => shot(`shot-000${i + 1}`, i * 10));
+      const { reads, show, resolve } = lazy(many);
+      await flush();
+      for (const s of many) show(s.id);
+      await flush();
+      expect(reads.length).toBe(3);
+      await resolve(reads[0]);
+      await flush();
+      expect(reads.length).toBe(4);
+    });
+
+    test('an image that arrives after unmount is revoked', async () => {
+      const { r, show, resolve } = lazy();
+      await flush();
+      show('shot-0001');
+      await flush();
+      act(() => { r.unmount(); });
+      await resolve('shot-0001');
+      expect(revoked).toContain('blob:shot-0001');
+    });
   });
 });

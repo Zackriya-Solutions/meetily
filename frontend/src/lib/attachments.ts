@@ -38,15 +38,22 @@ export function listCurrentRecordingAttachments(): Promise<AttachmentItem[]> {
   return invoke<AttachmentItem[]>('list_current_recording_attachments');
 }
 
+type RawBytes = ArrayBuffer | Uint8Array | number[];
+
+/** The read commands return raw binary (`ArrayBuffer`); arrays are accepted too. */
+export function attachmentBytes(raw: RawBytes): Uint8Array {
+  if (raw instanceof Uint8Array) return raw;
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+  return new Uint8Array(raw);
+}
+
 export async function readMeetingAttachmentBytes(meetingId: string, id: string): Promise<Uint8Array> {
-  const bytes = await invoke<number[] | Uint8Array>('read_meeting_attachment', { meetingId, id });
-  return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  return attachmentBytes(await invoke<RawBytes>('read_meeting_attachment', { meetingId, id }));
 }
 
 /** Same, for the recording in progress (no meeting row yet). */
 export async function readCurrentRecordingAttachmentBytes(id: string): Promise<Uint8Array> {
-  const bytes = await invoke<number[] | Uint8Array>('read_current_recording_attachment', { id });
-  return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  return attachmentBytes(await invoke<RawBytes>('read_current_recording_attachment', { id }));
 }
 
 /** Blob URL for an image attachment; the caller revokes it with `URL.revokeObjectURL`. */
