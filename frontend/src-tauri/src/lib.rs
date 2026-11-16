@@ -38,6 +38,7 @@ pub(crate) use perf_trace;
 // Declare audio module
 pub mod analytics;
 pub mod api;
+pub mod attachments;
 pub mod audio;
 pub mod config;
 pub mod console_utils;
@@ -869,6 +870,10 @@ pub fn run() {
             audio::recording_commands::is_recording_paused,
             audio::recording_commands::get_recording_state,
             audio::recording_commands::get_meeting_folder_path,
+            attachments::commands::list_meeting_attachments,
+            attachments::commands::read_meeting_attachment,
+            attachments::commands::delete_meeting_attachment,
+            attachments::commands::list_current_recording_attachments,
             audio::recording_commands::get_recording_metadata,
             // Reload sync commands (retrieve transcript history and meeting name)
             audio::recording_commands::get_transcript_history,

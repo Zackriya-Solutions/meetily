@@ -1,0 +1,63 @@
+use super::store::{self, AttachmentItem};
+use crate::database::repositories::meeting::MeetingsRepository;
+use crate::state::AppState;
+use std::path::PathBuf;
+
+async fn meeting_folder(
+    state: &tauri::State<'_, AppState>,
+    meeting_id: &str,
+) -> Result<Option<PathBuf>, String> {
+    let meeting = MeetingsRepository::get_meeting_metadata(state.db_manager.pool(), meeting_id)
+        .await
+        .map_err(|e| format!("Failed to look up meeting: {e}"))?
+        .ok_or_else(|| "Meeting not found".to_string())?;
+    Ok(meeting
+        .folder_path
+        .filter(|p| !p.trim().is_empty())
+        .map(PathBuf::from))
+}
+
+#[tauri::command]
+pub async fn list_meeting_attachments(
+    meeting_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<AttachmentItem>, String> {
+    match meeting_folder(&state, &meeting_id).await? {
+        Some(folder) => Ok(store::list(&folder)),
+        None => Ok(Vec::new()),
+    }
+}
+
+#[tauri::command]
+pub async fn read_meeting_attachment(
+    meeting_id: String,
+    id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<u8>, String> {
+    let folder = meeting_folder(&state, &meeting_id)
+        .await?
+        .ok_or_else(|| "This meeting has no saved folder".to_string())?;
+    store::read_bytes(&folder, &id)
+}
+
+#[tauri::command]
+pub async fn delete_meeting_attachment(
+    meeting_id: String,
+    id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let folder = meeting_folder(&state, &meeting_id)
+        .await?
+        .ok_or_else(|| "This meeting has no saved folder".to_string())?;
+    store::remove(&folder, &id)
+}
+
+#[tauri::command]
+pub async fn list_current_recording_attachments() -> Result<Vec<AttachmentItem>, String> {
+    // Resolve the folder without holding the recording manager lock across awaits.
+    let folder = crate::audio::recording_commands::get_meeting_folder_path().await?;
+    match folder {
+        Some(f) => Ok(store::list(&PathBuf::from(f))),
+        None => Ok(Vec::new()),
+    }
+}
