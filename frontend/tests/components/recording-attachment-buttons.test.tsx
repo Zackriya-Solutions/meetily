@@ -196,6 +196,19 @@ describe('recording attachment buttons', () => {
     expect(f.calls.length).toBe(2);
   });
 
+  test('reopening after a result was seen asks for a new summary up to now', async () => {
+    const f = fakeSummary();
+    const { byLabel } = render(true, { summarize: f.summarize, readText: f.readText });
+    await act(async () => { byLabel('Summary so far').props.onClick(); });
+    await act(async () => { f.resolvers[0](sumItem); });
+    await flush();
+    expect(panelProps.state.item.id).toBe('sum-0001'); // seen in the open panel
+    act(() => { panelProps.onClose(); });
+    await act(async () => { byLabel('Summary so far').props.onClick(); });
+    expect(f.calls.length).toBe(2);
+    expect(panelProps.state.running).toBe(true);
+  });
+
   test('stopping the recording forgets the summary', async () => {
     const f = fakeSummary();
     const { byLabel, rerender } = render(true, { summarize: f.summarize, readText: f.readText });

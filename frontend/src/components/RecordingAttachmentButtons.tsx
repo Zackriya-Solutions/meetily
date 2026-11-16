@@ -46,6 +46,10 @@ export const RecordingAttachmentButtons: React.FC<Props> = ({
   const summaryRunning = useRef(false);
   /** Bumped when the recording ends; results of older requests are dropped. */
   const generation = useRef(0);
+  const panelOpenRef = useRef(false);
+  panelOpenRef.current = panelOpen;
+  /** A result that arrived while the panel was closed and has not been shown yet. */
+  const unseen = useRef(false);
 
   // Original text only; translations live in a separate map and are never sent.
   const lines = useMemo<InterimLine[]>(
@@ -66,9 +70,15 @@ export const RecordingAttachmentButtons: React.FC<Props> = ({
     try {
       const item = await summarize(linesRef.current, readPinnedSummaryLanguageDefault());
       const markdown = new TextDecoder().decode(await readText(item.id));
-      if (gen === generation.current) setSummary({ running: false, item, markdown, error: null });
+      if (gen === generation.current) {
+        unseen.current = !panelOpenRef.current;
+        setSummary({ running: false, item, markdown, error: null });
+      }
     } catch (e) {
-      if (gen === generation.current) setSummary(s => ({ ...s, running: false, error: errorText(e) }));
+      if (gen === generation.current) {
+        unseen.current = !panelOpenRef.current;
+        setSummary(s => ({ ...s, running: false, error: errorText(e) }));
+      }
     } finally {
       if (gen === generation.current) summaryRunning.current = false;
     }
@@ -78,14 +88,18 @@ export const RecordingAttachmentButtons: React.FC<Props> = ({
     if (isRecording) return;
     generation.current += 1;
     summaryRunning.current = false;
+    unseen.current = false;
     setSummary(IDLE_INTERIM_SUMMARY);
     setPanelOpen(false);
   }, [isRecording]);
 
   const openSummary = () => {
     setPanelOpen(true);
-    // A request in flight or an earlier result is shown; the first open starts one.
-    if (!summaryRunning.current && !summary.item) void runSummary();
+    // A request in flight, or a result (or error) that landed while the panel was
+    // closed, is shown as is; otherwise the press summarizes up to now.
+    if (summaryRunning.current) return;
+    if (unseen.current) { unseen.current = false; return; }
+    void runSummary();
   };
 
   if (!isRecording) return null;

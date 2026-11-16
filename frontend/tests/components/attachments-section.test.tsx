@@ -150,6 +150,15 @@ describe('attachments section', () => {
       expect(reads.length).toBe(4);
     });
 
+    test('a failed read shows an error in the dialog instead of loading forever', async () => {
+      const { r, btn } = setup(items, { readImage: async () => { throw 'Attachment file is missing'; } });
+      await flush();
+      act(() => { btn('Open screenshot at 12:40').props.onClick(); });
+      await flush();
+      expect(text(r)).toContain('Could not load the screenshot');
+      expect(text(r)).not.toContain('Loading the screenshot');
+    });
+
     test('an image that arrives after unmount is revoked', async () => {
       const { r, show, resolve } = lazy();
       await flush();

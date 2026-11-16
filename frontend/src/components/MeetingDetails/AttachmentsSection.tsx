@@ -70,6 +70,7 @@ export function AttachmentsSection({
   const [confirming, setConfirming] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [texts, setTexts] = useState<Record<string, string>>({});
+  const [failed, setFailed] = useState<Set<string>>(new Set());
   /** Blob URLs this component created and must revoke. */
   const owned = useRef(new Map<string, string>());
   const alive = useRef(true);
@@ -108,7 +109,10 @@ export function AttachmentsSection({
           owned.current.set(id, url);
           setUrls(u => ({ ...u, [id]: url }));
         })
-        .catch(() => { requested.current.delete(id); }) // retried when shown or opened again
+        .catch(() => { // retried when shown or opened again
+          requested.current.delete(id);
+          if (alive.current) setFailed(f => new Set(f).add(id));
+        })
         .finally(() => { active.current -= 1; if (alive.current) pump(); });
     }
   }, [meetingId, readImage]);
@@ -121,6 +125,7 @@ export function AttachmentsSection({
       return;
     }
     requested.current.add(id);
+    setFailed(f => { if (!f.has(id)) return f; const next = new Set(f); next.delete(id); return next; });
     if (first) queue.current.unshift(id); else queue.current.push(id);
     pump();
   }, [pump]);
@@ -220,7 +225,9 @@ export function AttachmentsSection({
           <div className="flex max-h-full max-w-4xl flex-col gap-3 rounded-lg bg-white p-4">
             {urls[open.id]
               ? <img src={urls[open.id]} alt={`Screenshot at ${formatAudioTime(open.audio_time)}`} className="min-h-0 max-h-[70vh] object-contain" />
-              : <div role="status" className="px-6 py-10 text-sm text-gray-500">Loading the screenshot…</div>}
+              : failed.has(open.id)
+                ? <div role="alert" className="px-6 py-10 text-sm text-red-600">Could not load the screenshot</div>
+                : <div role="status" className="px-6 py-10 text-sm text-gray-500">Loading the screenshot…</div>}
             {confirming ? (
               <div className="flex items-center gap-2">
                 <span className="text-sm">Delete this screenshot?</span>
