@@ -67,3 +67,70 @@ pub fn parse_batch_output(raw: &str, expected: usize) -> Result<Vec<String>, Tra
     }
     Ok(parsed.translations.into_iter().map(|t| t.trim().to_string()).collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(seq: u64, text: &str) -> LineToTranslate {
+        LineToTranslate { sequence_id: seq, text: text.to_string(), audio_start_time: seq as f64 }
+    }
+
+    #[test]
+    fn single_line_prompt_is_plain_and_has_no_numbering() {
+        let p = build_user_prompt(&[line(1, "Please review the budget")], &[]);
+        assert!(p.ends_with("Please review the budget"), "{p}");
+        assert!(!p.contains("1. "), "{p}");
+        assert!(!p.contains("Earlier lines"), "{p}");
+    }
+
+    #[test]
+    fn batch_prompt_numbers_every_line_in_order_and_labels_context_as_reference() {
+        let lines = [line(7, "First point"), line(8, "Second point"), line(9, "Third point")];
+        let context = vec![("Hello team".to_string(), "مرحبا بالفريق".to_string())];
+        let p = build_user_prompt(&lines, &context);
+
+        let ctx_at = p.find("Earlier lines (reference only, do not translate)").expect("context header");
+        let first = p.find("1. First point").expect("line 1");
+        let second = p.find("2. Second point").expect("line 2");
+        let third = p.find("3. Third point").expect("line 3");
+        // Context comes before the lines to translate, and the numbering follows the input order
+        // (numbering is by position, never by sequence_id).
+        assert!(ctx_at < first && first < second && second < third, "{p}");
+        assert!(p.contains("EN: Hello team\nAR: مرحبا بالفريق\n"), "{p}");
+        assert!(!p.contains("7. "), "{p}");
+    }
+
+    #[test]
+    fn batch_output_parses_plain_fenced_and_prose_wrapped_json() {
+        let expected = vec!["أولا".to_string(), "ثانيا".to_string()];
+        let plain = r#"{"translations": ["أولا", "ثانيا"]}"#;
+        assert_eq!(parse_batch_output(plain, 2).unwrap(), expected);
+
+        let fenced = "```json\n{\"translations\": [\" أولا \", \"ثانيا\"]}\n```";
+        assert_eq!(parse_batch_output(fenced, 2).unwrap(), expected, "fence and padding are stripped");
+
+        let prose = "Here you go:\n{\"translations\": [\"أولا\", \"ثانيا\"]}\nHope that helps.";
+        assert_eq!(parse_batch_output(prose, 2).unwrap(), expected);
+    }
+
+    #[test]
+    fn batch_output_with_wrong_count_is_rejected_so_lines_never_shift() {
+        // One translation too few or too many would attach Arabic to the wrong English line.
+        let short = r#"{"translations": ["أولا"]}"#;
+        assert_eq!(parse_batch_output(short, 2), Err(TranslateError::BadShape));
+        let long = r#"{"translations": ["أولا", "ثانيا", "ثالثا"]}"#;
+        assert_eq!(parse_batch_output(long, 2), Err(TranslateError::BadShape));
+    }
+
+    #[test]
+    fn batch_output_with_an_empty_entry_or_bad_json_is_rejected() {
+        assert_eq!(
+            parse_batch_output(r#"{"translations": ["أولا", "  "]}"#, 2),
+            Err(TranslateError::BadShape)
+        );
+        assert_eq!(parse_batch_output("أولا\nثانيا", 2), Err(TranslateError::BadShape));
+        assert_eq!(parse_batch_output(r#"{"text": ["أولا", "ثانيا"]}"#, 2), Err(TranslateError::BadShape));
+        assert_eq!(parse_batch_output("", 1), Err(TranslateError::BadShape));
+    }
+}

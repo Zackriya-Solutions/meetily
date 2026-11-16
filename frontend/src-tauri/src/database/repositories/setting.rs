@@ -384,3 +384,93 @@ impl SettingsRepository {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    async fn pool() -> SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn each_transcription_provider_reads_back_only_its_own_key() {
+        let pool = pool().await;
+        let providers = ["deepgram", "openai", "speechmatics", "custom-openai", "groq"];
+        for p in providers {
+            SettingsRepository::save_transcript_api_key(&pool, p, &format!("synthetic-{p}")).await.unwrap();
+        }
+        for p in providers {
+            assert_eq!(
+                SettingsRepository::get_transcript_api_key(&pool, p).await.unwrap().as_deref(),
+                Some(format!("synthetic-{p}").as_str()),
+                "{p}"
+            );
+        }
+        // Parakeet is local: it never stores or returns a key.
+        SettingsRepository::save_transcript_api_key(&pool, "parakeet", "ignored").await.unwrap();
+        assert_eq!(SettingsRepository::get_transcript_api_key(&pool, "parakeet").await.unwrap(), None);
+        // An unknown provider is refused instead of writing to some other column.
+        assert!(SettingsRepository::save_transcript_api_key(&pool, "nope", "k").await.is_err());
+        assert!(SettingsRepository::get_transcript_api_key(&pool, "nope").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn transcription_keys_and_summary_keys_never_share_storage() {
+        let pool = pool().await;
+        // Same provider id on both sides: OpenAI for transcription and for summaries.
+        SettingsRepository::save_transcript_api_key(&pool, "openai", "stt-openai").await.unwrap();
+        SettingsRepository::save_api_key(&pool, "openai", "sum-openai").await.unwrap();
+        assert_eq!(SettingsRepository::get_transcript_api_key(&pool, "openai").await.unwrap().as_deref(), Some("stt-openai"));
+        assert_eq!(SettingsRepository::get_api_key(&pool, "openai").await.unwrap().as_deref(), Some("sum-openai"));
+
+        // custom-openai: the transcription key is not the summary endpoint's key.
+        SettingsRepository::save_transcript_api_key(&pool, "custom-openai", "stt-custom").await.unwrap();
+        assert_eq!(SettingsRepository::get_api_key(&pool, "custom-openai").await.unwrap(), None);
+
+        // Deleting the summary key leaves the transcription key.
+        SettingsRepository::delete_api_key(&pool, "openai").await.unwrap();
+        // A cleared (NULL) column reads back as Some("") here; every caller treats an empty key
+        // as missing, so only "no usable key" is asserted.
+        let summary_key = SettingsRepository::get_api_key(&pool, "openai").await.unwrap();
+        assert!(summary_key.map_or(true, |k| k.trim().is_empty()));
+        assert_eq!(SettingsRepository::get_transcript_api_key(&pool, "openai").await.unwrap().as_deref(), Some("stt-openai"));
+    }
+
+    #[tokio::test]
+    async fn saving_the_custom_endpoint_keeps_the_chosen_engine_and_its_key() {
+        let pool = pool().await;
+        assert_eq!(SettingsRepository::get_custom_stt_settings(&pool).await.unwrap(), (None, None));
+
+        SettingsRepository::save_transcript_config(&pool, "deepgram", "nova-3").await.unwrap();
+        SettingsRepository::save_transcript_api_key(&pool, "custom-openai", "stt-custom").await.unwrap();
+        SettingsRepository::save_custom_stt_settings(&pool, Some("https://stt.example.test/v1"), Some("m1"))
+            .await
+            .unwrap();
+
+        let cfg = SettingsRepository::get_transcript_config(&pool).await.unwrap().unwrap();
+        assert_eq!((cfg.provider.as_str(), cfg.model.as_str()), ("deepgram", "nova-3"));
+        assert_eq!(
+            SettingsRepository::get_transcript_api_key(&pool, "custom-openai").await.unwrap().as_deref(),
+            Some("stt-custom")
+        );
+        assert_eq!(
+            SettingsRepository::get_custom_stt_settings(&pool).await.unwrap(),
+            (Some("https://stt.example.test/v1".to_string()), Some("m1".to_string()))
+        );
+
+        // A later key save does not clear the endpoint.
+        SettingsRepository::save_transcript_api_key(&pool, "custom-openai", "stt-custom-2").await.unwrap();
+        assert_eq!(
+            SettingsRepository::get_custom_stt_settings(&pool).await.unwrap().0.as_deref(),
+            Some("https://stt.example.test/v1")
+        );
+    }
+}

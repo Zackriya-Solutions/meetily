@@ -55,3 +55,36 @@ pub fn parse_response(body: &[u8]) -> Option<(String, Option<f32>)> {
     let alt = r.results.channels.into_iter().next()?.alternatives.into_iter().next()?;
     Some((alt.transcript, alt.confidence))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_arabic_english_uses_multi_with_both_hints() {
+        let q = query_params("nova-3", TranscriptLanguage::ArEn);
+        let values = |k: &str| q.iter().filter(|(key, _)| *key == k).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
+        assert_eq!(values("language"), vec!["multi"]);
+        assert_eq!(values("language_hint"), vec!["ar", "en"]);
+        assert_eq!(values("model"), vec!["nova-3"]);
+    }
+
+    #[test]
+    fn parse_takes_the_first_alternative_and_tolerates_missing_confidence() {
+        let body = r#"{"results":{"channels":[{"alternatives":[
+            {"transcript":"مرحبا team","confidence":0.91},
+            {"transcript":"other","confidence":0.2}]}]}}"#;
+        assert_eq!(parse_response(body.as_bytes()), Some(("مرحبا team".to_string(), Some(0.91))));
+
+        let no_conf = br#"{"results":{"channels":[{"alternatives":[{"transcript":"hi"}]}]}}"#;
+        assert_eq!(parse_response(no_conf), Some(("hi".to_string(), None)));
+    }
+
+    #[test]
+    fn parse_returns_none_instead_of_panicking_on_empty_or_odd_bodies() {
+        assert_eq!(parse_response(br#"{"results":{"channels":[]}}"#), None);
+        assert_eq!(parse_response(br#"{"results":{"channels":[{"alternatives":[]}]}}"#), None);
+        assert_eq!(parse_response(br#"{"err_code":"INVALID_AUTH"}"#), None);
+        assert_eq!(parse_response(b"not json"), None);
+    }
+}
