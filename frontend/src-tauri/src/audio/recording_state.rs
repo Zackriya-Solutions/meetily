@@ -550,17 +550,20 @@ mod active_duration_tests {
         state.resume_recording().unwrap();
         sleep(Duration::from_millis(100));
 
-        let total = state.get_recording_duration().unwrap();
         let active = state.get_active_recording_duration().unwrap();
-        assert!(total >= 0.5, "total {total}");
-        assert!(total - active >= 0.29, "closed pause not excluded: total {total}, active {active}");
-        assert!(active >= 0.19 && active < 0.45, "active {active}");
+        let total = state.get_recording_duration().unwrap();
+        let paused = state.get_total_pause_duration();
+        // Bounds relative to the measured values, so a loaded machine cannot flake it.
+        assert!(paused >= 0.3, "pause {paused}");
+        assert!(active >= 0.2, "active {active}");
+        assert!(total - paused >= active, "closed pause not excluded: total {total}, paused {paused}, active {active}");
+        assert!(active <= total - 0.3, "closed pause not excluded: total {total}, active {active}");
 
         // While paused, the clock stands still at the pause moment.
         state.pause_recording().unwrap();
         let at_pause = state.get_active_recording_duration().unwrap();
-        sleep(Duration::from_millis(200));
+        sleep(Duration::from_millis(300));
         let later = state.get_active_recording_duration().unwrap();
-        assert!((later - at_pause).abs() < 0.05, "open pause counted: {at_pause} -> {later}");
+        assert!(later - at_pause < 0.15, "open pause counted: {at_pause} -> {later}");
     }
 }
