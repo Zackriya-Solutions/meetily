@@ -134,8 +134,9 @@ export function TranscriptPanel({
         </div>
       )}
 
-      {/* Transcript content */}
-      <div className="pb-20">
+      {/* Transcript content. While recording, the floating recording bar and live controls
+          cover the bottom of the panel, so leave enough room for the latest line to sit above them. */}
+      <div className={isRecording ? 'pb-72' : 'pb-28'}>
         <div className="flex justify-center">
           <div className="w-2/3 max-w-[750px]">
             <VirtualizedTranscriptView
