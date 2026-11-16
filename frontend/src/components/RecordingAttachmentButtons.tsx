@@ -1,14 +1,18 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { useTranscripts } from '@/contexts/TranscriptContext';
 import { useConfig } from '@/contexts/ConfigContext';
 import { readPinnedSummaryLanguageDefault } from '@/lib/summary-language-preferences';
-import { captureScreenshot, errorText, formatAudioTime, type InterimLine, type ScreenshotMode } from '@/lib/attachments';
-import { InterimSummaryPanel } from '@/components/InterimSummaryPanel';
+import {
+  captureScreenshot, errorText, formatAudioTime, readCurrentRecordingAttachmentBytes, summarizeSoFar,
+  type AttachmentItem, type InterimLine, type ScreenshotMode,
+} from '@/lib/attachments';
+import { IDLE_INTERIM_SUMMARY, InterimSummaryPanel, type InterimSummaryState } from '@/components/InterimSummaryPanel';
 
-export const LOCAL_SUMMARY_PROVIDERS = ['ollama', 'builtin-ai'];
+/** Same list as `is_cloud_provider` in Rust; anything else (local or unknown) is refused there. */
+export const CLOUD_SUMMARY_PROVIDERS = ['claude', 'openai', 'groq', 'openrouter', 'custom-openai'];
 const LOCAL_PROVIDER_TIP = 'The live summary needs a cloud summary provider so recording is not slowed down';
 const NO_TRANSCRIPT_TIP = 'Turn on live transcription first';
 
@@ -20,12 +24,28 @@ const MENU: Array<[string, ScreenshotMode]> = [
 
 const btnClass = 'h-10 min-w-10 px-2 flex items-center justify-center bg-white border-2 border-gray-300 text-gray-600 hover:border-gray-400 hover:bg-gray-50 rounded-full transition-colors disabled:opacity-40 disabled:cursor-not-allowed';
 
-export const RecordingAttachmentButtons: React.FC<{ isRecording: boolean }> = ({ isRecording }) => {
+interface Props {
+  isRecording: boolean;
+  summarize?: (lines: InterimLine[], language: string | null) => Promise<AttachmentItem>;
+  readText?: (id: string) => Promise<Uint8Array>;
+}
+
+export const RecordingAttachmentButtons: React.FC<Props> = ({
+  isRecording,
+  summarize = summarizeSoFar,
+  readText = readCurrentRecordingAttachmentBytes,
+}) => {
   const { transcripts } = useTranscripts();
   const { modelConfig } = useConfig();
   const [menuOpen, setMenuOpen] = useState(false);
   const [capturing, setCapturing] = useState(false);
   const [panelOpen, setPanelOpen] = useState(false);
+  // The request lives here, not in the panel, so closing and reopening the
+  // panel shows the running request or its result instead of a second request.
+  const [summary, setSummary] = useState<InterimSummaryState>(IDLE_INTERIM_SUMMARY);
+  const summaryRunning = useRef(false);
+  /** Bumped when the recording ends; results of older requests are dropped. */
+  const generation = useRef(0);
 
   // Original text only; translations live in a separate map and are never sent.
   const lines = useMemo<InterimLine[]>(
@@ -35,9 +55,43 @@ export const RecordingAttachmentButtons: React.FC<{ isRecording: boolean }> = ({
     [transcripts],
   );
 
+  const linesRef = useRef(lines);
+  linesRef.current = lines;
+
+  const runSummary = useCallback(async () => {
+    if (summaryRunning.current) return;
+    summaryRunning.current = true;
+    const gen = generation.current;
+    setSummary(s => ({ ...s, running: true, error: null }));
+    try {
+      const item = await summarize(linesRef.current, readPinnedSummaryLanguageDefault());
+      const markdown = new TextDecoder().decode(await readText(item.id));
+      if (gen === generation.current) setSummary({ running: false, item, markdown, error: null });
+    } catch (e) {
+      if (gen === generation.current) setSummary(s => ({ ...s, running: false, error: errorText(e) }));
+    } finally {
+      if (gen === generation.current) summaryRunning.current = false;
+    }
+  }, [summarize, readText]);
+
+  useEffect(() => {
+    if (isRecording) return;
+    generation.current += 1;
+    summaryRunning.current = false;
+    setSummary(IDLE_INTERIM_SUMMARY);
+    setPanelOpen(false);
+  }, [isRecording]);
+
+  const openSummary = () => {
+    setPanelOpen(true);
+    // A request in flight or an earlier result is shown; the first open starts one.
+    if (!summaryRunning.current && !summary.item) void runSummary();
+  };
+
   if (!isRecording) return null;
 
-  const localProvider = LOCAL_SUMMARY_PROVIDERS.includes(modelConfig?.provider);
+  const provider = String(modelConfig?.provider ?? '').toLowerCase();
+  const localProvider = !CLOUD_SUMMARY_PROVIDERS.includes(provider);
   const summaryTip = localProvider ? LOCAL_PROVIDER_TIP : lines.length === 0 ? NO_TRANSCRIPT_TIP : 'Summary so far';
 
   const capture = async (mode: ScreenshotMode) => {
@@ -73,10 +127,14 @@ export const RecordingAttachmentButtons: React.FC<{ isRecording: boolean }> = ({
           </div>
         )}
       </div>
-      <button type="button" aria-label="Summary so far" title={summaryTip}
-        disabled={localProvider || lines.length === 0} onClick={() => setPanelOpen(true)} className={btnClass}>✨</button>
+      {/* A disabled button gets no hover in WebKit, so the tooltip sits on a wrapper. */}
+      <span title={summaryTip} className="inline-flex">
+        <button type="button" aria-label="Summary so far" title={summaryTip}
+          disabled={localProvider || lines.length === 0} onClick={openSummary}
+          className={`${btnClass} disabled:pointer-events-none`}>✨</button>
+      </span>
       {panelOpen && (
-        <InterimSummaryPanel lines={lines} language={readPinnedSummaryLanguageDefault()} onClose={() => setPanelOpen(false)} />
+        <InterimSummaryPanel state={summary} onRefresh={() => void runSummary()} onClose={() => setPanelOpen(false)} />
       )}
     </>
   );

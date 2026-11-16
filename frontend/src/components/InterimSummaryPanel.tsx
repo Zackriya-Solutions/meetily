@@ -1,48 +1,30 @@
 'use client';
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React from 'react';
 import ReactMarkdown from 'react-markdown';
 import { toast } from 'sonner';
-import {
-  errorText, formatAudioTime, readCurrentRecordingAttachmentBytes, summarizeSoFar,
-  type AttachmentItem, type InterimLine,
-} from '@/lib/attachments';
+import { formatAudioTime, type AttachmentItem } from '@/lib/attachments';
+
+/** The latest "summary so far" request of the running recording. */
+export interface InterimSummaryState {
+  running: boolean;
+  item: AttachmentItem | null;
+  markdown: string;
+  error: string | null;
+}
+
+export const IDLE_INTERIM_SUMMARY: InterimSummaryState = { running: false, item: null, markdown: '', error: null };
 
 interface Props {
-  lines: InterimLine[];
-  language: string | null;
+  /** Owned by the recording buttons, so a request survives closing the panel. */
+  state: InterimSummaryState;
+  onRefresh: () => void;
   onClose: () => void;
 }
 
 /** Large overlay over the transcript area showing "the summary so far" of the running recording. */
-export const InterimSummaryPanel: React.FC<Props> = ({ lines, language, onClose }) => {
-  const [running, setRunning] = useState(false);
-  const [item, setItem] = useState<AttachmentItem | null>(null);
-  const [markdown, setMarkdown] = useState('');
-  const [error, setError] = useState<string | null>(null);
-  const inFlight = useRef(false);
-  const linesRef = useRef(lines);
-  linesRef.current = lines;
-
-  const run = useCallback(async () => {
-    if (inFlight.current) return;
-    inFlight.current = true;
-    setRunning(true);
-    setError(null);
-    try {
-      const result = await summarizeSoFar(linesRef.current, language);
-      const bytes = await readCurrentRecordingAttachmentBytes(result.id);
-      setMarkdown(new TextDecoder().decode(bytes));
-      setItem(result);
-    } catch (e) {
-      setError(errorText(e));
-    } finally {
-      inFlight.current = false;
-      setRunning(false);
-    }
-  }, [language]);
-
-  useEffect(() => { void run(); }, [run]);
+export const InterimSummaryPanel: React.FC<Props> = ({ state, onRefresh, onClose }) => {
+  const { running, item, markdown, error } = state;
 
   const copy = async () => {
     try {
@@ -61,7 +43,7 @@ export const InterimSummaryPanel: React.FC<Props> = ({ lines, language, onClose 
       <div className="flex items-center justify-between border-b px-4 py-3">
         <h2 className="text-base font-semibold text-gray-900">{title}</h2>
         <div className="flex items-center gap-2">
-          <button type="button" onClick={() => void run()} disabled={running}
+          <button type="button" onClick={onRefresh} disabled={running}
             className="rounded border px-3 py-1 text-sm hover:bg-gray-50 disabled:opacity-50">Refresh</button>
           <button type="button" onClick={() => void copy()} disabled={running || !markdown}
             className="rounded border px-3 py-1 text-sm hover:bg-gray-50 disabled:opacity-50">Copy</button>

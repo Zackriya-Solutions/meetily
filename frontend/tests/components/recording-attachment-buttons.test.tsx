@@ -32,24 +32,39 @@ mock.module('sonner', () => ({
 }));
 mock.module('../../src/contexts/TranscriptContext', () => ({ useTranscripts: () => ({ transcripts }) }));
 mock.module('../../src/contexts/ConfigContext', () => ({ useConfig: () => ({ modelConfig: { provider } }) }));
+let panelProps: any = null;
 mock.module('../../src/components/InterimSummaryPanel', () => ({
-  InterimSummaryPanel: () => <div data-testid="panel" />,
+  InterimSummaryPanel: (p: any) => { panelProps = p; return <div data-testid="panel" />; },
 }));
 
 const { RecordingAttachmentButtons } = await import('../../src/components/RecordingAttachmentButtons');
 
-function render(isRecording = true) {
+function render(isRecording = true, props: Record<string, any> = {}) {
   let r: any;
-  act(() => { r = create(<RecordingAttachmentButtons isRecording={isRecording} />); });
+  act(() => { r = create(<RecordingAttachmentButtons isRecording={isRecording} {...props} />); });
   const byLabel = (l: string) => r.root.findAll((n: any) => n.type === 'button' && n.props['aria-label'] === l)[0];
-  return { r, byLabel };
+  const rerender = (rec: boolean) => act(() => { r.update(<RecordingAttachmentButtons isRecording={rec} {...props} />); });
+  return { r, byLabel, rerender };
 }
+
+/** Injected summarize: each call stays pending until resolved by the test. */
+function fakeSummary() {
+  const calls: Array<[any[], string | null]> = [];
+  const resolvers: Array<(item: any) => void> = [];
+  const summarize = mock((lines: any[], language: string | null) => {
+    calls.push([lines, language]);
+    return new Promise<any>(res => resolvers.push(res));
+  });
+  const readText = mock(async (_id: string) => new TextEncoder().encode('## Key points\n- a'));
+  return { calls, resolvers, summarize, readText };
+}
+const sumItem = { id: 'sum-0001', kind: 'interim_summary', file: 'sum-0001.md', audio_time: 90, covers_until: 90, created_at: 'x' };
 const flush = () => act(async () => { await new Promise(res => setTimeout(res, 0)); });
 
 beforeEach(() => {
   transcripts = [{ id: '1', text: 'hello', audio_start_time: 1, audio_end_time: 2 }];
   provider = 'claude';
-  calls.length = 0; toasts.length = 0; shotResult = null; shotError = null;
+  calls.length = 0; toasts.length = 0; shotResult = null; shotError = null; panelProps = null;
 });
 
 describe('recording attachment buttons', () => {
@@ -106,13 +121,92 @@ describe('recording attachment buttons', () => {
   });
 
   test('summary button disabled for a local provider', () => {
-    for (const p of ['ollama', 'builtin-ai']) {
-      provider = p;
+    for (const p of ['ollama', 'builtin-ai', 'local-llama', 'localllama', 'something-new', undefined]) {
+      provider = p as any;
       const { byLabel } = render();
       expect(byLabel('Summary so far').props.disabled).toBe(true);
       expect(byLabel('Summary so far').props.title)
         .toBe('The live summary needs a cloud summary provider so recording is not slowed down');
     }
+  });
+
+  test('every cloud provider enables the summary button', () => {
+    for (const p of ['claude', 'openai', 'groq', 'openrouter', 'custom-openai']) {
+      provider = p;
+      expect(render().byLabel('Summary so far').props.disabled).toBe(false);
+    }
+  });
+
+  test('the tooltip of a disabled summary button sits on a wrapper that gets hover', () => {
+    transcripts = [];
+    const { r, byLabel } = render();
+    const button = byLabel('Summary so far');
+    expect(button.props.className).toContain('disabled:pointer-events-none');
+    const wrapper = r.root.findAll((n: any) => n.type === 'span' && n.props.title === 'Turn on live transcription first');
+    expect(wrapper.length).toBe(1);
+    expect(wrapper[0].findAll((n: any) => n === button).length).toBe(1);
+  });
+
+  test('only the original text is sent, never translations', async () => {
+    transcripts = [
+      { id: '1', text: 'مرحبا', translation: 'Hello', translated_text: 'Hello', audio_start_time: 1, audio_end_time: 2 },
+      { id: '2', text: '  ', translation: 'blank' },
+      { id: '3', text: 'next', translations: { en: 'x' }, audio_start_time: 3 },
+    ];
+    const f = fakeSummary();
+    const { byLabel } = render(true, { summarize: f.summarize, readText: f.readText });
+    await act(async () => { byLabel('Summary so far').props.onClick(); });
+    expect(f.calls.length).toBe(1);
+    expect(f.calls[0][0]).toStrictEqual([
+      { text: 'مرحبا', start: 1, end: 2 },
+      { text: 'next', start: 3, end: 3 },
+    ]);
+  });
+
+  test('closing and reopening while generating shows the running summary, then its result', async () => {
+    const f = fakeSummary();
+    const { r, byLabel } = render(true, { summarize: f.summarize, readText: f.readText });
+    await act(async () => { byLabel('Summary so far').props.onClick(); });
+    expect(panelProps.state.running).toBe(true);
+    act(() => { panelProps.onClose(); });
+    expect(r.root.findAll((n: any) => n.props['data-testid'] === 'panel').length).toBe(0);
+    await act(async () => { byLabel('Summary so far').props.onClick(); });
+    expect(f.calls.length).toBe(1); // no second request
+    expect(panelProps.state.running).toBe(true);
+    expect(panelProps.state.error).toBeNull();
+    await act(async () => { f.resolvers[0](sumItem); });
+    await flush();
+    expect(panelProps.state.running).toBe(false);
+    expect(panelProps.state.item.id).toBe('sum-0001');
+    expect(panelProps.state.markdown).toBe('## Key points\n- a');
+  });
+
+  test('a result that lands while the panel is closed is shown on reopen without a new request', async () => {
+    const f = fakeSummary();
+    const { byLabel } = render(true, { summarize: f.summarize, readText: f.readText });
+    await act(async () => { byLabel('Summary so far').props.onClick(); });
+    act(() => { panelProps.onClose(); });
+    await act(async () => { f.resolvers[0](sumItem); });
+    await flush();
+    await act(async () => { byLabel('Summary so far').props.onClick(); });
+    expect(panelProps.state.item.id).toBe('sum-0001');
+    expect(f.calls.length).toBe(1);
+    // Refresh asks for a new one.
+    await act(async () => { panelProps.onRefresh(); });
+    expect(f.calls.length).toBe(2);
+  });
+
+  test('stopping the recording forgets the summary', async () => {
+    const f = fakeSummary();
+    const { byLabel, rerender } = render(true, { summarize: f.summarize, readText: f.readText });
+    await act(async () => { byLabel('Summary so far').props.onClick(); });
+    await act(async () => { f.resolvers[0](sumItem); });
+    await flush();
+    rerender(false);
+    rerender(true);
+    await act(async () => { byLabel('Summary so far').props.onClick(); });
+    expect(f.calls.length).toBe(2);
+    expect(panelProps.state.item).toBeNull();
   });
 
   test('summary button opens the panel when enabled', () => {
