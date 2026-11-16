@@ -39,6 +39,7 @@ pub(crate) use perf_trace;
 pub mod analytics;
 pub mod api;
 pub mod attachments;
+pub mod recordings_list;
 pub mod audio;
 pub mod config;
 pub mod console_utils;
@@ -898,6 +899,7 @@ pub fn run() {
             anthropic::anthropic::list_anthropic_models,
             groq::groq::get_groq_models,
             api::api_get_meetings,
+            recordings_list::api_list_recordings,
             api::api_search_transcripts,
             api::api_get_profile,
             api::api_save_profile,
