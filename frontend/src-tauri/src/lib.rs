@@ -875,6 +875,7 @@ pub fn run() {
             attachments::commands::delete_meeting_attachment,
             attachments::commands::list_current_recording_attachments,
             attachments::commands::capture_screenshot,
+            attachments::commands::summarize_so_far,
             audio::recording_commands::get_recording_metadata,
             // Reload sync commands (retrieve transcript history and meeting name)
             audio::recording_commands::get_transcript_history,

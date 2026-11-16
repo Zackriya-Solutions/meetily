@@ -1886,6 +1886,16 @@ pub fn current_recording_folder_and_time() -> Option<(std::path::PathBuf, f64)> 
     Some((folder, manager.get_active_recording_duration().unwrap_or(0.0)))
 }
 
+/// Ranges of the current recording that were never transcribed live (chunks
+/// dropped while live transcription was off or failing), clamped to `end`.
+pub fn current_untranscribed_ranges(end_audio_time: f64) -> Vec<(f64, f64)> {
+    let guard = RECORDING_MANAGER.lock().unwrap();
+    guard
+        .as_ref()
+        .map(|m| m.live_slot().untranscribed_ranges(end_audio_time))
+        .unwrap_or_default()
+}
+
 /// Get accumulated transcript segments from current recording session
 /// Used for syncing frontend state after page reload during active recording
 #[tauri::command]

@@ -80,3 +80,25 @@ pub async fn capture_screenshot(
         super::screenshot::capture(&env, mode).await
     }
 }
+
+/// Summarizes the live transcript so far and saves it as an attachment of the
+/// current recording. `language` is the pinned summary language (default "ar").
+#[tauri::command]
+pub async fn summarize_so_far(
+    lines: Vec<super::interim_summary::InterimLine>,
+    language: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<AttachmentItem, String> {
+    use super::interim_summary as is;
+    if lines.iter().all(|l| l.text.trim().is_empty()) {
+        return Err(is::ERR_NO_LINES.to_string());
+    }
+    let (folder, audio_time) = crate::audio::recording_commands::current_recording_folder_and_time()
+        .ok_or_else(|| is::ERR_NOT_RECORDING.to_string())?;
+    let ranges = crate::audio::recording_commands::current_untranscribed_ranges(audio_time);
+    let language = language
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| "ar".to_string());
+    is::run_with_settings(state.db_manager.pool(), &folder, audio_time, &ranges, &lines, &language).await
+}
