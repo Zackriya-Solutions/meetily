@@ -288,6 +288,12 @@ impl Service {
         }
     }
 
+    /// Meeting code of the meeting the detector is recording, if known
+    /// (read-only; does not affect detection).
+    pub async fn current_meeting_code(&self) -> Option<String> {
+        self.inner.lock().await.current.as_ref().and_then(|m| m.code.clone())
+    }
+
     /// "Record" on an ask-first prompt: starts the recording for that meeting.
     pub async fn confirm(&self, code: Option<String>) -> Result<(), String> {
         let mut inner = self.inner.lock().await;
@@ -558,7 +564,7 @@ mod tests {
         }
         fn set_meeting(&self, on: bool) {
             *self.windows.lock().unwrap() = if on {
-                vec![WindowInfo { bundle_id: CHROME.into(), title: MEET.into() }]
+                vec![WindowInfo { bundle_id: CHROME.into(), title: MEET.into(), window_id: 1, on_screen: true }]
             } else {
                 vec![]
             };

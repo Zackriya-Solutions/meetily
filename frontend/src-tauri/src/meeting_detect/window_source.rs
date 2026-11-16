@@ -13,6 +13,10 @@ pub struct RawWindow {
     pub pid: i32,
     pub layer: i64,
     pub title: String,
+    /// `kCGWindowNumber`: id usable with `screencapture -l`.
+    pub window_id: u32,
+    /// `kCGWindowIsOnscreen` (absent for minimized / other-space windows).
+    pub on_screen: bool,
 }
 
 /// True when `bundle_id` is one of the known browsers (exact match: helper
@@ -37,7 +41,12 @@ pub fn filter_browser_windows(
         let bundle = cache.entry(w.pid).or_insert_with(|| bundle_of(w.pid));
         if let Some(b) = bundle.as_deref() {
             if is_browser_bundle(b) {
-                out.push(WindowInfo { bundle_id: b.to_string(), title: w.title });
+                out.push(WindowInfo {
+                    bundle_id: b.to_string(),
+                    title: w.title,
+                    window_id: w.window_id,
+                    on_screen: w.on_screen,
+                });
             }
         }
     }
@@ -49,12 +58,14 @@ pub fn filter_browser_windows(
 #[cfg(target_os = "macos")]
 pub fn raw_windows() -> Result<Vec<RawWindow>, String> {
     use core_foundation::base::{CFType, TCFType};
+    use core_foundation::boolean::CFBoolean;
     use core_foundation::dictionary::CFDictionary;
     use core_foundation::number::CFNumber;
     use core_foundation::string::CFString;
     use core_graphics::window::{
         copy_window_info, kCGNullWindowID, kCGWindowLayer, kCGWindowListExcludeDesktopElements,
-        kCGWindowListOptionAll, kCGWindowName, kCGWindowOwnerPID,
+        kCGWindowIsOnscreen, kCGWindowListOptionAll, kCGWindowName, kCGWindowNumber,
+        kCGWindowOwnerPID,
     };
 
     // Create rule: `copy_window_info` wraps the +1 array, released on drop.
@@ -65,11 +76,13 @@ pub fn raw_windows() -> Result<Vec<RawWindow>, String> {
     .ok_or_else(|| "window list unavailable".to_string())?;
 
     // The key statics are CoreGraphics constants: wrap under the get rule (no release).
-    let (k_pid, k_layer, k_name) = unsafe {
+    let (k_pid, k_layer, k_name, k_number, k_onscreen) = unsafe {
         (
             CFString::wrap_under_get_rule(kCGWindowOwnerPID),
             CFString::wrap_under_get_rule(kCGWindowLayer),
             CFString::wrap_under_get_rule(kCGWindowName),
+            CFString::wrap_under_get_rule(kCGWindowNumber),
+            CFString::wrap_under_get_rule(kCGWindowIsOnscreen),
         )
     };
 
@@ -95,7 +108,13 @@ pub fn raw_windows() -> Result<Vec<RawWindow>, String> {
             .and_then(|v| v.downcast::<CFString>())
             .map(|s| s.to_string())
             .unwrap_or_default();
-        out.push(RawWindow { pid: pid as i32, layer, title });
+        let window_id = number(&k_number).unwrap_or(0).max(0) as u32;
+        let on_screen = dict
+            .find(&k_onscreen)
+            .and_then(|v| v.downcast::<CFBoolean>())
+            .map(bool::from)
+            .unwrap_or(false);
+        out.push(RawWindow { pid: pid as i32, layer, title, window_id, on_screen });
     }
     Ok(out)
 }
@@ -144,7 +163,7 @@ mod tests {
     const CHROME: &str = "com.google.Chrome";
 
     fn raw(pid: i32, layer: i64, title: &str) -> RawWindow {
-        RawWindow { pid, layer, title: title.into() }
+        RawWindow { pid, layer, title: title.into(), window_id: pid as u32 * 100, on_screen: true }
     }
 
     fn owners(pid: i32) -> Option<String> {
@@ -166,8 +185,18 @@ mod tests {
         assert_eq!(
             out,
             vec![
-                WindowInfo { bundle_id: CHROME.into(), title: "Meet - abc-defg-hij".into() },
-                WindowInfo { bundle_id: "com.apple.Safari".into(), title: "Start Page".into() },
+                WindowInfo {
+                    bundle_id: CHROME.into(),
+                    title: "Meet - abc-defg-hij".into(),
+                    window_id: 100,
+                    on_screen: true,
+                },
+                WindowInfo {
+                    bundle_id: "com.apple.Safari".into(),
+                    title: "Start Page".into(),
+                    window_id: 200,
+                    on_screen: true,
+                },
             ]
         );
     }

@@ -14,6 +14,10 @@ pub const END_AFTER: Duration = Duration::from_secs(30);
 pub struct WindowInfo {
     pub bundle_id: String,
     pub title: String,
+    /// `kCGWindowNumber` (for `screencapture -l`).
+    pub window_id: u32,
+    /// Window is on screen (not minimized / on another space).
+    pub on_screen: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -299,7 +303,7 @@ mod tests {
             at: Duration::from_secs(secs),
             windows: g
                 .window
-                .map(|t| vec![WindowInfo { bundle_id: CHROME.into(), title: t.into() }])
+                .map(|t| vec![WindowInfo { bundle_id: CHROME.into(), title: t.into(), window_id: 1, on_screen: true }])
                 .unwrap_or_default(),
             browser_mic_bundle_ids: if g.mic { vec![format!("{CHROME}.helper")] } else { vec![] },
             manual_recording: g.manual,

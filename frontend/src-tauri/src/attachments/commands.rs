@@ -61,3 +61,22 @@ pub async fn list_current_recording_attachments() -> Result<Vec<AttachmentItem>,
         None => Ok(Vec::new()),
     }
 }
+
+/// Takes a screenshot into the current recording's attachments. `None` means
+/// the region selection was cancelled.
+#[tauri::command]
+pub async fn capture_screenshot(
+    mode: super::screenshot::CaptureMode,
+    service: tauri::State<'_, std::sync::Arc<crate::meeting_detect::service::Service>>,
+) -> Result<Option<AttachmentItem>, String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (mode, service);
+        Err(super::screenshot::ERR_MACOS_ONLY.to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let env = super::screenshot::RealEnv { service: service.inner().clone() };
+        super::screenshot::capture(&env, mode).await
+    }
+}

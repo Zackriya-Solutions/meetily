@@ -1877,6 +1877,15 @@ pub async fn get_meeting_folder_path() -> Result<Option<String>, String> {
     }
 }
 
+/// Meeting folder and active recording seconds (pauses excluded) of the current
+/// recording, or None. Holds `RECORDING_MANAGER` only for this synchronous read.
+pub fn current_recording_folder_and_time() -> Option<(std::path::PathBuf, f64)> {
+    let guard = RECORDING_MANAGER.lock().unwrap();
+    let manager = guard.as_ref()?;
+    let folder = manager.get_meeting_folder()?;
+    Some((folder, manager.get_active_recording_duration().unwrap_or(0.0)))
+}
+
 /// Get accumulated transcript segments from current recording session
 /// Used for syncing frontend state after page reload during active recording
 #[tauri::command]
