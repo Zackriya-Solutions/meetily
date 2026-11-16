@@ -13,7 +13,8 @@ pub const ERR_BUSY: &str = "A summary is already being prepared";
 pub const ERR_LOCAL_PROVIDER: &str =
     "The live summary needs a cloud summary provider so recording is not slowed down";
 pub const ERR_NOT_RECORDING: &str = "Start a recording to use the live summary";
-/// Max output tokens for each request.
+/// Max output tokens for each request, applied to every allowed provider
+/// (on reasoning/thinking models this budget also covers reasoning tokens).
 pub const MAX_OUTPUT_TOKENS: u32 = 2048;
 /// Same limit the final summary uses for cloud providers (summary/service.rs).
 pub const CLOUD_TOKEN_THRESHOLD: usize = 100_000;
@@ -214,7 +215,7 @@ pub async fn run_with_settings(
     language: &str,
 ) -> Result<AttachmentItem, String> {
     use crate::database::repositories::setting::SettingsRepository;
-    use crate::summary::llm_client::{generate_summary, LLMProvider};
+    use crate::summary::llm_client::{generate_summary_capped, LLMProvider};
 
     if lines.iter().all(|l| l.text.trim().is_empty()) {
         return Err(ERR_NO_LINES.to_string());
@@ -250,9 +251,9 @@ pub async fn run_with_settings(
         let (client, provider, model, api_key, endpoint) =
             (client.clone(), provider.clone(), model.clone(), api_key.clone(), endpoint.clone());
         async move {
-            let call = generate_summary(
+            let call = generate_summary_capped(
                 &client, &provider, &model, &api_key, &system, &user, None,
-                endpoint.as_deref(), Some(MAX_OUTPUT_TOKENS), None, None, None, None,
+                endpoint.as_deref(), None, None, None, None, None, Some(MAX_OUTPUT_TOKENS),
             );
             match tokio::time::timeout(std::time::Duration::from_secs(REQUEST_TIMEOUT_SECS), call).await {
                 Ok(r) => r.map(|c| c.content),

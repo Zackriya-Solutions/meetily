@@ -38,6 +38,8 @@ pub struct ChatRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_completion_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f32>,
@@ -74,6 +76,7 @@ pub fn build_openai_compat_chat_body(
             }
         ],
         max_tokens: max_tokens_val,
+        max_completion_tokens: None,
         temperature: temperature_val,
         top_p: top_p_val,
         reasoning_effort: (*provider == LLMProvider::Ollama).then_some("none"),
@@ -238,6 +241,64 @@ impl LLMProvider {
     }
 }
 
+/// Default Claude output budget for the final summary.
+const CLAUDE_DEFAULT_MAX_TOKENS: u32 = 8192;
+
+/// Request body for an HTTP provider. `output_cap` limits the output tokens for
+/// every provider (used by the interim summary); `None` keeps the final
+/// summary's request exactly as before.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_request_body(
+    provider: &LLMProvider,
+    model_name: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: Option<u32>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    output_cap: Option<u32>,
+) -> serde_json::Value {
+    if provider != &LLMProvider::Claude {
+        let mut body = build_openai_compat_chat_body(
+            provider,
+            model_name,
+            system_prompt,
+            user_prompt,
+            max_tokens,
+            temperature,
+            top_p,
+        );
+        if let (Some(cap), Some(obj)) = (output_cap, body.as_object_mut()) {
+            match provider {
+                // Newer OpenAI models reject `max_tokens`; Groq accepts both.
+                LLMProvider::OpenAI | LLMProvider::Groq => {
+                    obj.insert("max_completion_tokens".into(), cap.into());
+                }
+                LLMProvider::CustomOpenAI => {
+                    let limit = max_tokens.map_or(cap, |m| m.min(cap));
+                    obj.insert("max_tokens".into(), limit.into());
+                }
+                _ => {
+                    obj.insert("max_tokens".into(), cap.into());
+                }
+            }
+        }
+        body
+    } else {
+        serde_json::json!(ClaudeRequest {
+            system: system_prompt.to_string(),
+            model: model_name.to_string(),
+            // Shared budget: on models with thinking enabled by default this
+            // covers thinking tokens as well as the answer.
+            max_tokens: output_cap.unwrap_or(CLAUDE_DEFAULT_MAX_TOKENS),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: user_prompt.to_string(),
+            }]
+        })
+    }
+}
+
 /// Generates a summary using the specified LLM provider
 ///
 /// # Arguments
@@ -270,6 +331,44 @@ pub(crate) async fn generate_summary(
     top_p: Option<f32>,
     app_data_dir: Option<&PathBuf>,
     cancellation_token: Option<&CancellationToken>,
+) -> Result<LlmCompletion, String> {
+    generate_summary_capped(
+        client,
+        provider,
+        model_name,
+        api_key,
+        system_prompt,
+        user_prompt,
+        ollama_endpoint,
+        custom_openai_endpoint,
+        max_tokens,
+        temperature,
+        top_p,
+        app_data_dir,
+        cancellation_token,
+        None,
+    )
+    .await
+}
+
+/// Same as [`generate_summary`], with an output-token cap applied to every HTTP
+/// provider (see [`build_request_body`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn generate_summary_capped(
+    client: &Client,
+    provider: &LLMProvider,
+    model_name: &str,
+    api_key: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    ollama_endpoint: Option<&str>,
+    custom_openai_endpoint: Option<&str>,
+    max_tokens: Option<u32>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    app_data_dir: Option<&PathBuf>,
+    cancellation_token: Option<&CancellationToken>,
+    output_cap: Option<u32>,
 ) -> Result<LlmCompletion, String> {
     // Check if cancelled before starting
     if let Some(token) = cancellation_token {
@@ -367,29 +466,16 @@ pub(crate) async fn generate_summary(
     );
 
     // Build request body based on provider
-    let request_body = if provider != &LLMProvider::Claude {
-        build_openai_compat_chat_body(
-            provider,
-            model_name,
-            system_prompt,
-            user_prompt,
-            max_tokens,
-            temperature,
-            top_p,
-        )
-    } else {
-        serde_json::json!(ClaudeRequest {
-            system: system_prompt.to_string(),
-            model: model_name.to_string(),
-            // Shared budget: on models with thinking enabled by default this
-            // covers thinking tokens as well as the answer.
-            max_tokens: 8192,
-            messages: vec![ChatMessage {
-                role: "user".to_string(),
-                content: user_prompt.to_string(),
-            }]
-        })
-    };
+    let request_body = build_request_body(
+        provider,
+        model_name,
+        system_prompt,
+        user_prompt,
+        max_tokens,
+        temperature,
+        top_p,
+        output_cap,
+    );
 
     info!("🐞 LLM Request to {}: model={}", provider_name(provider), model_name);
 
@@ -601,6 +687,44 @@ mod tests {
         assert_eq!(custom["max_tokens"], 12);
         assert_eq!(custom["temperature"].as_f64(), Some(0.3_f32 as f64));
         assert_eq!(custom["top_p"].as_f64(), Some(0.8_f32 as f64));
+    }
+
+    #[test]
+    fn output_cap_applies_to_every_http_provider() {
+        let body = |p: LLMProvider, max: Option<u32>, cap: Option<u32>| {
+            build_request_body(&p, "m", "sys", "user", max, None, None, cap)
+        };
+        // Claude: the cap replaces the default budget.
+        assert_eq!(body(LLMProvider::Claude, None, Some(2048))["max_tokens"], 2048);
+        // OpenAI and Groq: `max_completion_tokens` (newer OpenAI models reject `max_tokens`).
+        for p in [LLMProvider::OpenAI, LLMProvider::Groq] {
+            let b = body(p.clone(), None, Some(2048));
+            assert_eq!(b["max_completion_tokens"], 2048, "{p:?}");
+            assert!(b.get("max_tokens").is_none(), "{p:?}");
+        }
+        assert_eq!(body(LLMProvider::OpenRouter, None, Some(2048))["max_tokens"], 2048);
+        // Custom OpenAI: the smaller of the user's limit and the cap.
+        assert_eq!(body(LLMProvider::CustomOpenAI, None, Some(2048))["max_tokens"], 2048);
+        assert_eq!(body(LLMProvider::CustomOpenAI, Some(9000), Some(2048))["max_tokens"], 2048);
+        assert_eq!(body(LLMProvider::CustomOpenAI, Some(500), Some(2048))["max_tokens"], 500);
+    }
+
+    #[test]
+    fn no_output_cap_keeps_final_summary_requests_unchanged() {
+        let body = |p: LLMProvider, max: Option<u32>| {
+            build_request_body(&p, "m", "sys", "user", max, Some(0.3), Some(0.8), None)
+        };
+        assert_eq!(body(LLMProvider::Claude, Some(12))["max_tokens"], 8192);
+        for p in [LLMProvider::OpenAI, LLMProvider::Groq, LLMProvider::OpenRouter, LLMProvider::Ollama] {
+            let b = body(p.clone(), Some(12));
+            assert_eq!(
+                b,
+                build_openai_compat_chat_body(&p, "m", "sys", "user", Some(12), Some(0.3), Some(0.8)),
+                "{p:?}"
+            );
+            assert!(b.get("max_tokens").is_none() && b.get("max_completion_tokens").is_none(), "{p:?}");
+        }
+        assert_eq!(body(LLMProvider::CustomOpenAI, Some(12))["max_tokens"], 12);
     }
 
     #[test]
