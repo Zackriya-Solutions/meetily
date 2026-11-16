@@ -142,7 +142,7 @@ pub async fn capture(env: &dyn CaptureEnv, mode: CaptureMode) -> Result<Option<A
 
     let dir = folder.join("attachments");
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to prepare attachments folder: {e}"))?;
-    let tmp = dir.join(format!(".capture-{}.png", uuid::Uuid::new_v4()));
+    let tmp = capture_temp_path(&dir);
     let timeout = if target == CaptureTarget::Region { REGION_TIMEOUT } else { CAPTURE_TIMEOUT };
 
     let result = env.run_screencapture(screencapture_args(&target, &tmp), timeout).await;
@@ -237,6 +237,13 @@ impl CaptureEnv for RealEnv {
     }
 }
 
+/// Temporary file `screencapture` writes into before the image joins the index.
+/// Not hidden: `screencapture` refuses names starting with a dot ("cannot write file
+/// to intended destination"). Not `shot-`/`sum-`, so an index rebuild never lists it.
+pub(crate) fn capture_temp_path(dir: &Path) -> std::path::PathBuf {
+    dir.join(format!("capture-{}.png", uuid::Uuid::new_v4()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,6 +263,20 @@ mod tests {
 
     const MEET_A: &str = "Meet - abc-defg-hij - Google Chrome";
     const MEET_B: &str = "Meet - xyz-wxyz-wxy - Google Chrome";
+
+    #[test]
+    fn temp_capture_file_is_visible_and_never_listed_as_attachment() {
+        let dir = tempfile::tempdir().unwrap();
+        let att = dir.path().join("attachments");
+        std::fs::create_dir_all(&att).unwrap();
+        let tmp = capture_temp_path(&att);
+        let name = tmp.file_name().unwrap().to_str().unwrap();
+        assert!(!name.starts_with('.'), "screencapture rejects hidden names: {name}");
+        assert!(name.ends_with(".png"));
+        std::fs::write(&tmp, b"png").unwrap();
+        assert!(crate::attachments::store::list(dir.path()).is_empty());
+        assert_eq!(crate::attachments::store::next_id(dir.path(), crate::attachments::store::AttachmentKind::Screenshot), "shot-0001");
+    }
 
     #[test]
     fn picks_frontmost_onscreen_meet_window_matching_code() {
