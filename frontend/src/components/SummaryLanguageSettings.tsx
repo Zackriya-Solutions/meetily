@@ -27,7 +27,7 @@ export function SummaryLanguageSettings() {
       </p>
 
       <div className="flex flex-wrap items-center gap-2">
-        {recents.map((code) => {
+        {(pinned && !recents.includes(pinned) ? [pinned, ...recents] : recents).map((code) => {
           const isPinned = pinned === code;
           return (
             <span

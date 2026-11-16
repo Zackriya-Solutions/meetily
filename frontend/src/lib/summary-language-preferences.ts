@@ -30,10 +30,17 @@ export interface SummaryLanguageDetectionResult {
   reason: SummaryLanguageDetectionReason;
 }
 
+/** Summary language for new meetings until the user pins another one or unpins it. */
+export const BUILTIN_SUMMARY_LANGUAGE_DEFAULT = 'ar';
+/** Stored when the user unpins, so new meetings use Auto rather than the built-in default. */
+const SUMMARY_LANGUAGE_UNPINNED = 'auto';
+
 export function readPinnedSummaryLanguageDefault(): string | null {
   if (typeof window === 'undefined') return null;
   try {
-    return normaliseLanguageCode(window.localStorage.getItem(SUMMARY_LANGUAGE_DEFAULT_KEY));
+    const stored = window.localStorage.getItem(SUMMARY_LANGUAGE_DEFAULT_KEY);
+    if (stored === null) return BUILTIN_SUMMARY_LANGUAGE_DEFAULT;
+    return normaliseLanguageCode(stored);
   } catch {
     return null;
   }
@@ -43,7 +50,7 @@ export function writePinnedSummaryLanguageDefault(value: string | null): void {
   if (typeof window === 'undefined') return;
   try {
     if (value) window.localStorage.setItem(SUMMARY_LANGUAGE_DEFAULT_KEY, value);
-    else window.localStorage.removeItem(SUMMARY_LANGUAGE_DEFAULT_KEY);
+    else window.localStorage.setItem(SUMMARY_LANGUAGE_DEFAULT_KEY, SUMMARY_LANGUAGE_UNPINNED);
   } catch {
     // Preference writes are non-critical; meeting-specific persistence happens separately.
   }

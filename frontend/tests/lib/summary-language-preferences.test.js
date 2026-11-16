@@ -128,3 +128,37 @@ describe("summary language local fallback", () => {
     ).rejects.toThrow("Failed to save summary language on this device");
   });
 });
+
+describe("pinned summary language default", () => {
+  let storageValues;
+
+  beforeEach(() => {
+    invokeMock.mockReset();
+    storageValues = installLocalStorage();
+  });
+
+  test("defaults to Arabic when the user never chose a default", async () => {
+    const prefs = await import("../../src/lib/summary-language-preferences");
+    expect(prefs.readPinnedSummaryLanguageDefault()).toBe("ar");
+  });
+
+  test("a pinned language replaces the Arabic default", async () => {
+    const prefs = await import("../../src/lib/summary-language-preferences");
+    prefs.writePinnedSummaryLanguageDefault("fr");
+    expect(prefs.readPinnedSummaryLanguageDefault()).toBe("fr");
+  });
+
+  test("unpinning keeps Auto instead of falling back to Arabic", async () => {
+    const prefs = await import("../../src/lib/summary-language-preferences");
+    prefs.writePinnedSummaryLanguageDefault("fr");
+    prefs.writePinnedSummaryLanguageDefault(null);
+    expect(prefs.readPinnedSummaryLanguageDefault()).toBeNull();
+    expect(storageValues.has("summaryLanguageDefault")).toBe(true);
+  });
+
+  test("new meetings get the Arabic default applied", async () => {
+    const prefs = await import("../../src/lib/summary-language-preferences");
+    invokeMock.mockResolvedValue(null);
+    expect(await prefs.applyPinnedSummaryLanguageToMeeting("meeting-new")).toBe("ar");
+  });
+});
