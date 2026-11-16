@@ -31,6 +31,20 @@ pub struct ApiResponse<T> {
 pub struct Meeting {
     pub id: String,
     pub title: String,
+    /// Recording length, from the folder's metadata.json or, failing that, the transcript.
+    #[serde(default)]
+    pub duration_seconds: Option<f64>,
+}
+
+/// `duration_seconds` from a recording folder's metadata.json, if present and positive.
+pub(crate) fn recording_duration_from_folder(folder_path: Option<&str>) -> Option<f64> {
+    let path = std::path::Path::new(folder_path?).join("metadata.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value
+        .get("duration_seconds")
+        .and_then(|d| d.as_f64())
+        .filter(|d| d.is_finite() && *d > 0.0)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -395,11 +409,27 @@ pub async fn api_get_meetings<R: Runtime>(
         Ok(meeting_models) => {
             log_info!("Successfully got {} meetings", meeting_models.len());
 
+            // Fallback for meetings without metadata (e.g. imported): end of the last transcript line.
+            let transcript_ends: std::collections::HashMap<String, f64> = sqlx::query_as::<_, (String, Option<f64>)>(
+                "SELECT meeting_id, MAX(audio_end_time) FROM transcripts GROUP BY meeting_id",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(id, end)| end.filter(|e| e.is_finite() && *e > 0.0).map(|e| (id, e)))
+            .collect();
+
             let result: Vec<Meeting> = meeting_models
                 .into_iter()
-                .map(|m| Meeting {
-                    id: m.id,
-                    title: m.title,
+                .map(|m| {
+                    let duration_seconds = recording_duration_from_folder(m.folder_path.as_deref())
+                        .or_else(|| transcript_ends.get(&m.id).copied());
+                    Meeting {
+                        id: m.id,
+                        title: m.title,
+                        duration_seconds,
+                    }
                 })
                 .collect();
             Ok(result)
@@ -1444,5 +1474,30 @@ mod external_url_tests {
         ] {
             assert!(parse_external_url(raw).is_err(), "accepted {raw:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod recording_duration_tests {
+    use super::recording_duration_from_folder;
+
+    #[test]
+    fn reads_duration_from_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("metadata.json"), r#"{"duration_seconds": 348.13}"#).unwrap();
+        assert_eq!(recording_duration_from_folder(dir.path().to_str()), Some(348.13));
+    }
+
+    #[test]
+    fn missing_or_invalid_duration_is_none() {
+        assert_eq!(recording_duration_from_folder(None), None);
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(recording_duration_from_folder(dir.path().to_str()), None);
+        std::fs::write(dir.path().join("metadata.json"), r#"{"duration_seconds": null}"#).unwrap();
+        assert_eq!(recording_duration_from_folder(dir.path().to_str()), None);
+        std::fs::write(dir.path().join("metadata.json"), r#"{"duration_seconds": 0}"#).unwrap();
+        assert_eq!(recording_duration_from_folder(dir.path().to_str()), None);
+        std::fs::write(dir.path().join("metadata.json"), "not json").unwrap();
+        assert_eq!(recording_duration_from_folder(dir.path().to_str()), None);
     }
 }

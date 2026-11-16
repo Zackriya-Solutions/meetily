@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import { formatRecordingDuration } from '@/lib/recording-duration';
 import { ChevronDown, ChevronRight, File, Settings, ChevronLeftCircle, ChevronRightCircle, Calendar, StickyNote, Home, Trash2, Mic, Square, Plus, Search, Pencil, NotebookPen, SearchIcon, X, Upload } from 'lucide-react';
 import { useRouter, usePathname } from 'next/navigation';
 import { useSidebar } from './SidebarProvider';
@@ -35,6 +36,7 @@ import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '
 interface SidebarItem {
   id: string;
   title: string;
+  durationSeconds?: number;
   type: 'folder' | 'file';
   children?: SidebarItem[];
 }
@@ -618,7 +620,14 @@ const Sidebar: React.FC = () => {
                     <Plus className="w-3.5 h-3.5 text-blue-600" />
                   </div>
                 )}
-                <span className="flex-1 break-words">{item.title}</span>
+                <span className="flex-1 min-w-0 flex flex-col">
+                  <span className="break-words">{item.title}</span>
+                  {isMeetingItem && formatRecordingDuration(item.durationSeconds) && (
+                    <span className="text-xs text-gray-500 tabular-nums" title="Recording length">
+                      {formatRecordingDuration(item.durationSeconds)}
+                    </span>
+                  )}
+                </span>
                 {isMeetingItem && (
                   <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity duration-150">
                     <button

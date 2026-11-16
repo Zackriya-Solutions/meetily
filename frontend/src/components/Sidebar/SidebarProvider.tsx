@@ -12,6 +12,7 @@ import type { SummaryProcessResponse } from '@/types';
 interface SidebarItem {
   id: string;
   title: string;
+  durationSeconds?: number;
   type: 'folder' | 'file';
   children?: SidebarItem[];
 }
@@ -19,6 +20,8 @@ interface SidebarItem {
 export interface CurrentMeeting {
   id: string;
   title: string;
+  /** Recording length in seconds, when known. */
+  durationSeconds?: number;
 }
 
 // Search result type for transcript search
@@ -114,10 +117,11 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
   const fetchMeetings = React.useCallback(async () => {
     if (serverAddress) {
       try {
-        const meetings = await invoke('api_get_meetings') as Array<{ id: string, title: string }>;
-        const transformedMeetings = meetings.map((meeting: any) => ({
+        const meetings = await invoke('api_get_meetings') as Array<{ id: string, title: string, duration_seconds?: number | null }>;
+        const transformedMeetings = meetings.map((meeting) => ({
           id: meeting.id,
-          title: meeting.title
+          title: meeting.title,
+          durationSeconds: meeting.duration_seconds ?? undefined,
         }));
         setMeetings(transformedMeetings);
         Analytics.trackBackendConnection(true);
@@ -147,7 +151,7 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
       title: 'Meeting Notes',
       type: 'folder' as const,
       children: [
-        ...meetings.map(meeting => ({ id: meeting.id, title: meeting.title, type: 'file' as const }))
+        ...meetings.map(meeting => ({ id: meeting.id, title: meeting.title, durationSeconds: meeting.durationSeconds, type: 'file' as const }))
       ]
     },
   ];
