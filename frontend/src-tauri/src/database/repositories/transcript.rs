@@ -182,27 +182,45 @@ impl TranscriptsRepository {
     }
 
     /// Helper function to extract a snippet of text around the first match of a query.
+    /// Up to 100 characters either side of the first case-insensitive match of `query`.
+    /// Works in characters, not bytes: Arabic letters are multi-byte, and lowercasing may
+    /// change a character's byte length, so offsets are mapped back to the original text.
     fn get_match_context(transcript: &str, query: &str) -> String {
-        let transcript_lower = transcript.to_lowercase();
+        const CONTEXT_CHARS: usize = 100;
         let query_lower = query.to_lowercase();
 
-        match transcript_lower.find(&query_lower) {
-            Some(match_index) => {
-                let start_index = match_index.saturating_sub(100);
-                let end_index = (match_index + query.len() + 100).min(transcript.len());
-
-                let mut context = String::new();
-                if start_index > 0 {
-                    context.push_str("...");
-                }
-                context.push_str(&transcript[start_index..end_index]);
-                if end_index < transcript.len() {
-                    context.push_str("...");
-                }
-                context
+        // Lowercased copy plus, for each of its bytes, the index of the original character.
+        let chars: Vec<(usize, char)> = transcript.char_indices().collect();
+        let mut lower = String::with_capacity(transcript.len());
+        let mut lower_to_char: Vec<usize> = Vec::with_capacity(transcript.len());
+        for (char_pos, (_, c)) in chars.iter().enumerate() {
+            for lc in c.to_lowercase() {
+                lower.push(lc);
+                lower_to_char.extend(std::iter::repeat(char_pos).take(lc.len_utf8()));
             }
-            None => transcript.chars().take(200).collect(), // Fallback to the start of the transcript
         }
+
+        let match_byte = match (!query_lower.is_empty()).then(|| lower.find(&query_lower)).flatten() {
+            Some(index) => index,
+            None => return transcript.chars().take(200).collect(), // Fallback to the start of the transcript
+        };
+        let first_char = lower_to_char[match_byte];
+        let last_char = lower_to_char[match_byte + query_lower.len() - 1];
+
+        let start_char = first_char.saturating_sub(CONTEXT_CHARS);
+        let end_char = (last_char + 1 + CONTEXT_CHARS).min(chars.len());
+        let start_byte = chars[start_char].0;
+        let end_byte = chars.get(end_char).map_or(transcript.len(), |(b, _)| *b);
+
+        let mut context = String::new();
+        if start_char > 0 {
+            context.push_str("...");
+        }
+        context.push_str(&transcript[start_byte..end_byte]);
+        if end_char < chars.len() {
+            context.push_str("...");
+        }
+        context
     }
 }
 
@@ -391,5 +409,40 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn match_context_trims_long_english_transcripts_around_the_match() {
+        let transcript = format!("{} budget review {}", "a".repeat(300), "b".repeat(300));
+        let ctx = TranscriptsRepository::get_match_context(&transcript, "BUDGET");
+        assert!(ctx.starts_with("...") && ctx.ends_with("..."), "{ctx}");
+        assert!(ctx.contains("budget review"), "{ctx}");
+        assert!(ctx.len() < transcript.len());
+        // No match: the start of the transcript, at most 200 characters.
+        assert_eq!(TranscriptsRepository::get_match_context("short text", "zzz"), "short text");
+    }
+
+    #[test]
+    fn match_context_survives_lowercasing_that_changes_length() {
+        // 'İ' lowercases to two characters, shifting byte offsets after it.
+        let text = format!("{} Budget review {}", "\u{0130}".repeat(30), "\u{062A}".repeat(150));
+        let ctx = TranscriptsRepository::get_match_context(&text, "budget");
+        assert!(ctx.contains("Budget review"), "{ctx}");
+        assert!(ctx.ends_with("..."), "{ctx}");
+        assert!(!ctx.starts_with("..."), "{ctx}");
+    }
+
+    #[test]
+    fn match_context_does_not_panic_on_arabic_text() {
+        // English word inside Arabic speech: a one-byte prefix makes `match_index - 100`
+        // land in the middle of a two-byte Arabic letter.
+        let mixed = format!("x{} budget {}", "\u{0628}".repeat(60), "\u{062A}".repeat(60));
+        let ctx = TranscriptsRepository::get_match_context(&mixed, "budget");
+        assert!(ctx.contains("budget"), "{ctx}");
+
+        // Arabic query in an Arabic transcript.
+        let arabic = format!("x{} \u{0645}\u{064A}\u{0632}\u{0627}\u{0646}\u{064A}\u{0629} {}", "\u{0628}".repeat(60), "\u{062A}".repeat(60));
+        let ctx = TranscriptsRepository::get_match_context(&arabic, "\u{0645}\u{064A}\u{0632}\u{0627}\u{0646}\u{064A}\u{0629}");
+        assert!(ctx.contains("\u{0645}\u{064A}\u{0632}\u{0627}\u{0646}\u{064A}\u{0629}"), "{ctx}");
     }
 }
