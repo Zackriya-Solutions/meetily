@@ -189,7 +189,14 @@ pub async fn list_cards(pool: &SqlitePool) -> Result<Vec<RecordingCard>, sqlx::E
     .fetch_all(pool)
     .await?;
 
-    Ok(rows
+    // Per-meeting metadata.json / attachments index reads run off the async workers.
+    tokio::task::spawn_blocking(move || cards_from_rows(rows))
+        .await
+        .map_err(|_| sqlx::Error::WorkerCrashed)
+}
+
+fn cards_from_rows(rows: Vec<Row>) -> Vec<RecordingCard> {
+    rows
         .into_iter()
         .map(|r| {
             let duration_seconds = recording_duration_from_folder(r.folder_path.as_deref()).or(
@@ -217,7 +224,7 @@ pub async fn list_cards(pool: &SqlitePool) -> Result<Vec<RecordingCard>, sqlx::E
                 screenshot_count,
             }
         })
-        .collect())
+        .collect()
 }
 
 #[tauri::command]

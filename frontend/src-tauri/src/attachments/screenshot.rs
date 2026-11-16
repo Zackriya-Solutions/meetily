@@ -146,8 +146,14 @@ pub async fn capture(env: &dyn CaptureEnv, mode: CaptureMode) -> Result<Option<A
     let timeout = if target == CaptureTarget::Region { REGION_TIMEOUT } else { CAPTURE_TIMEOUT };
 
     let result = env.run_screencapture(screencapture_args(&target, &tmp), timeout).await;
-    let bytes = std::fs::read(&tmp);
-    let _ = std::fs::remove_file(&tmp);
+    // File I/O off the async workers (a Retina PNG is several MB).
+    let bytes = tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        bytes
+    })
+    .await
+    .map_err(|_| "Failed to read the screenshot".to_string())?;
     if target == CaptureTarget::Region {
         // Esc leaves no (or an empty) file, and depending on the macOS version
         // `screencapture -i` exits 0 or non-zero. Only a timeout or a failure to
@@ -176,19 +182,24 @@ pub async fn capture(env: &dyn CaptureEnv, mode: CaptureMode) -> Result<Option<A
         CaptureTarget::FullScreen { note } => note.clone(),
         _ => None,
     };
-    let id = store::next_id(&folder, AttachmentKind::Screenshot);
-    let item = AttachmentItem {
-        file: format!("{id}.png"),
-        id, // `add` reassigns both if they collide with a concurrent save
-        kind: AttachmentKind::Screenshot,
-        audio_time,
-        created_at: chrono::Utc::now().to_rfc3339(),
-        source: Some(source_of(&target).to_string()),
-        covers_until: None,
-        untranscribed_seconds: None,
-        note,
-    };
-    store::add(&folder, item, &bytes).map(Some)
+    let source = Some(source_of(&target).to_string());
+    tokio::task::spawn_blocking(move || {
+        let id = store::next_id(&folder, AttachmentKind::Screenshot);
+        let item = AttachmentItem {
+            file: format!("{id}.png"),
+            id, // `add` reassigns both if they collide with a concurrent save
+            kind: AttachmentKind::Screenshot,
+            audio_time,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            source,
+            covers_until: None,
+            untranscribed_seconds: None,
+            note,
+        };
+        store::add(&folder, item, &bytes).map(Some)
+    })
+    .await
+    .map_err(|_| "Failed to save the screenshot".to_string())?
 }
 
 /// Real environment: recording manager, CoreGraphics window list and the
