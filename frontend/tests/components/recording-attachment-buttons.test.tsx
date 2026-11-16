@@ -1,0 +1,124 @@
+import React from 'react';
+import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { act, create } from 'react-test-renderer';
+
+const modules = [
+  '@tauri-apps/api/core', 'sonner',
+  '../../src/contexts/TranscriptContext', '../../src/contexts/ConfigContext',
+  '../../src/components/InterimSummaryPanel',
+] as const;
+const originals = await Promise.all(modules.map(async m => [m, { ...await import(m) }] as const));
+afterAll(() => { for (const [m, exports] of originals) mock.module(m, () => exports); });
+
+let transcripts: any[] = [];
+let provider = 'claude';
+const calls: Array<[string, any]> = [];
+let shotResult: any = null;
+let shotError: string | null = null;
+const toasts: Array<[string, string, any]> = [];
+mock.module('@tauri-apps/api/core', () => ({
+  invoke: mock(async (cmd: string, args?: any) => {
+    calls.push([cmd, args]);
+    if (cmd === 'capture_screenshot') { if (shotError) throw shotError; return shotResult; }
+    return undefined;
+  }),
+}));
+mock.module('sonner', () => ({
+  toast: {
+    success: (m: string, o?: any) => toasts.push(['success', m, o]),
+    error: (m: string, o?: any) => toasts.push(['error', m, o]),
+    info() {}, warning() {},
+  },
+}));
+mock.module('../../src/contexts/TranscriptContext', () => ({ useTranscripts: () => ({ transcripts }) }));
+mock.module('../../src/contexts/ConfigContext', () => ({ useConfig: () => ({ modelConfig: { provider } }) }));
+mock.module('../../src/components/InterimSummaryPanel', () => ({
+  InterimSummaryPanel: () => <div data-testid="panel" />,
+}));
+
+const { RecordingAttachmentButtons } = await import('../../src/components/RecordingAttachmentButtons');
+
+function render(isRecording = true) {
+  let r: any;
+  act(() => { r = create(<RecordingAttachmentButtons isRecording={isRecording} />); });
+  const byLabel = (l: string) => r.root.findAll((n: any) => n.type === 'button' && n.props['aria-label'] === l)[0];
+  return { r, byLabel };
+}
+const flush = () => act(async () => { await new Promise(res => setTimeout(res, 0)); });
+
+beforeEach(() => {
+  transcripts = [{ id: '1', text: 'hello', audio_start_time: 1, audio_end_time: 2 }];
+  provider = 'claude';
+  calls.length = 0; toasts.length = 0; shotResult = null; shotError = null;
+});
+
+describe('recording attachment buttons', () => {
+  test('buttons render only while recording', () => {
+    expect(render(false).r.toJSON()).toBeNull();
+    const { byLabel } = render(true);
+    expect(byLabel('Take screenshot')).toBeDefined();
+    expect(byLabel('Summary so far')).toBeDefined();
+  });
+
+  test('click captures in auto mode and toasts the time', async () => {
+    shotResult = { id: 'shot-0001', kind: 'screenshot', audio_time: 760, note: 'Shared the whole screen' };
+    const { byLabel } = render();
+    await act(async () => { byLabel('Take screenshot').props.onClick(); });
+    await flush();
+    expect(calls).toEqual([['capture_screenshot', { mode: 'auto' }]]);
+    expect(toasts[0][0]).toBe('success');
+    expect(toasts[0][1]).toBe('Screenshot saved · 12:40');
+    expect(toasts[0][2]?.description).toBe('Shared the whole screen');
+  });
+
+  test('cancelled region shows no toast', async () => {
+    shotResult = null;
+    const { byLabel } = render();
+    await act(async () => { byLabel('Take screenshot').props.onClick(); });
+    await flush();
+    expect(toasts).toEqual([]);
+  });
+
+  test('capture error shows the message', async () => {
+    shotError = 'Screenshots are available on macOS only';
+    const { byLabel } = render();
+    await act(async () => { byLabel('Take screenshot').props.onClick(); });
+    await flush();
+    expect(toasts[0][0]).toBe('error');
+    expect(toasts[0][1]).toBe('Screenshots are available on macOS only');
+  });
+
+  test('menu offers window, area and full screen modes', async () => {
+    const { r, byLabel } = render();
+    act(() => { byLabel('More screenshot options').props.onClick(); });
+    const item = (t: string) => r.root.findAll((n: any) => n.type === 'button' && n.children.join('') === t)[0];
+    await act(async () => { item('Select area…').props.onClick(); });
+    await flush();
+    expect(calls[0]).toEqual(['capture_screenshot', { mode: 'region' }]);
+    expect(item('Meet window')).toBeUndefined(); // menu closed after picking
+  });
+
+  test('summary button disabled without transcript lines', () => {
+    transcripts = [];
+    const { byLabel } = render();
+    expect(byLabel('Summary so far').props.disabled).toBe(true);
+    expect(byLabel('Summary so far').props.title).toBe('Turn on live transcription first');
+  });
+
+  test('summary button disabled for a local provider', () => {
+    for (const p of ['ollama', 'builtin-ai']) {
+      provider = p;
+      const { byLabel } = render();
+      expect(byLabel('Summary so far').props.disabled).toBe(true);
+      expect(byLabel('Summary so far').props.title)
+        .toBe('The live summary needs a cloud summary provider so recording is not slowed down');
+    }
+  });
+
+  test('summary button opens the panel when enabled', () => {
+    const { r, byLabel } = render();
+    expect(byLabel('Summary so far').props.disabled).toBe(false);
+    act(() => { byLabel('Summary so far').props.onClick(); });
+    expect(r.root.findAll((n: any) => n.props['data-testid'] === 'panel').length).toBe(1);
+  });
+});

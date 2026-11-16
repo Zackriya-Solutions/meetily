@@ -1,7 +1,7 @@
 import React from 'react';
 import { afterAll, afterEach, expect, mock, test } from 'bun:test';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
-const originals = await Promise.all(['@tauri-apps/api/core', '@tauri-apps/api/path', '@tauri-apps/api/event', '../../src/contexts/RecordingStateContext', '../../src/lib/analytics', '../../src/components/ui/tooltip'].map(async path =>
+const originals = await Promise.all(['@tauri-apps/api/core', '@tauri-apps/api/path', '@tauri-apps/api/event', '../../src/contexts/RecordingStateContext', '../../src/lib/analytics', '../../src/components/ui/tooltip', '../../src/components/RecordingAttachmentButtons'].map(async path =>
   [path, { ...await import(path) }] as const));
 afterAll(() => { for (const [path, exports] of originals) mock.module(path, () => exports); });
 
@@ -37,6 +37,7 @@ const Container = ({ children }: any) => <div>{children}</div>;
 mock.module('../../src/components/ui/tooltip', () => ({
   Tooltip: Container, TooltipTrigger: Container, TooltipContent: Container, TooltipProvider: Container,
 }));
+mock.module('../../src/components/RecordingAttachmentButtons', () => ({ RecordingAttachmentButtons: () => null }));
 const { RecordingControls } = await import('../../src/components/RecordingControls');
 let renderer: ReactTestRenderer | undefined;
 afterEach(async () => { if (renderer) await act(async () => renderer!.unmount()); });

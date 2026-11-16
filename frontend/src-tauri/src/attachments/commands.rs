@@ -52,6 +52,15 @@ pub async fn delete_meeting_attachment(
     store::remove(&folder, &id)
 }
 
+/// Bytes of an attachment of the recording in progress (the meeting has no DB row yet).
+#[tauri::command]
+pub async fn read_current_recording_attachment(id: String) -> Result<Vec<u8>, String> {
+    let folder = crate::audio::recording_commands::get_meeting_folder_path()
+        .await?
+        .ok_or_else(|| "No recording in progress".to_string())?;
+    store::read_bytes(&PathBuf::from(folder), &id)
+}
+
 #[tauri::command]
 pub async fn list_current_recording_attachments() -> Result<Vec<AttachmentItem>, String> {
     // Resolve the folder without holding the recording manager lock across awaits.

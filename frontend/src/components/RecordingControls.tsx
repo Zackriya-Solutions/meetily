@@ -14,6 +14,7 @@ import Analytics from '@/lib/analytics';
 import { RecordingStatus, useRecordingState } from '@/contexts/RecordingStateContext';
 import type { TranscriptionErrorPayload } from '@/services/transcriptService';
 import { LiveTranscriptionControl } from '@/components/LiveTranscriptionControl';
+import { RecordingAttachmentButtons } from '@/components/RecordingAttachmentButtons';
 import { getLiveTranscriptionState, rememberLiveSelection } from '@/lib/engine-settings';
 import { FINISHING_TRANSLATIONS_MESSAGE, getLiveTranslationState, rememberTranslation } from '@/lib/translation';
 
@@ -499,6 +500,8 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                           <p>Stop recording</p>
                         </TooltipContent>
                       </Tooltip>
+
+                      <RecordingAttachmentButtons isRecording={isRecording} />
                     </>
                   )}
 
