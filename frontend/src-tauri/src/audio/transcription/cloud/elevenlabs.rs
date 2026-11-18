@@ -276,10 +276,19 @@ struct Connection {
     /// (one speech, from its start); lost with the socket.
     streamed: Vec<f32>,
     streamed_speech: u64,
+    /// Open while this socket may still show partials. Closed (under its lock)
+    /// when the socket is dropped or retired, so no late partial of it can
+    /// follow the clear that replaced it.
+    partial_gate: Arc<std::sync::Mutex<bool>>,
+}
+
+fn gate_lock(gate: &std::sync::Mutex<bool>) -> std::sync::MutexGuard<'_, bool> {
+    gate.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        *gate_lock(&self.partial_gate) = false;
         self.reader.abort();
     }
 }
@@ -328,14 +337,37 @@ impl Connection {
         }
     }
 
-    /// Drop events left from earlier exchanges; false when the socket is gone.
+    /// Drop events left from earlier exchanges; false when the socket is gone,
+    /// or when the server committed streamed audio on its own (that text would
+    /// never reach the worker, so the socket must not be used for the commit).
     fn drain_stale(&mut self) -> bool {
         while let Ok(incoming) = self.events.try_recv() {
-            if matches!(incoming, Incoming::Closed) {
-                return false;
+            match incoming {
+                Incoming::Closed => return false,
+                Incoming::Event(ServerEvent::Committed(_)) if !self.streamed.is_empty() => {
+                    perf_debug!("elevenlabs live: unsolicited commit of streamed audio; new socket");
+                    return false;
+                }
+                Incoming::Event(_) => {}
             }
         }
         self.alive.load(Ordering::SeqCst)
+    }
+
+    /// Clear its partial and close this socket in the background (its
+    /// uncommitted audio is dropped).
+    fn retire(mut self, partials: &broadcast::Sender<String>) {
+        {
+            let mut open = gate_lock(&self.partial_gate);
+            *open = false;
+            let _ = partials.send(String::new());
+        }
+        // The reader stays until the close (it ends with the socket; the drop aborts it).
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = tokio::time::timeout(CLOSE_TIMEOUT, self.sink.close()).await;
+            });
+        }
     }
 }
 
@@ -406,18 +438,24 @@ impl Inner {
         let (tx, events) = mpsc::unbounded_channel();
         let alive = Arc::new(AtomicBool::new(true));
         let reader_alive = alive.clone();
-        let partials = self.partials.clone();
+        let partial_gate = Arc::new(std::sync::Mutex::new(true));
+        let gate = partial_gate.clone();
+        let sender = self.partials.clone();
+        // No receiver is fine: partials are optional.
+        let show = move |text: String| {
+            let open = gate_lock(&gate);
+            if *open {
+                let _ = sender.send(text);
+            }
+        };
         let reader = tokio::spawn(async move {
             while let Some(message) = stream.next().await {
                 match message {
                     Ok(Message::Text(text)) => match parse_server_message(text.as_str()) {
-                        // No receiver is fine: partials are optional.
-                        ServerEvent::Partial(partial) => {
-                            let _ = partials.send(partial);
-                        }
+                        ServerEvent::Partial(partial) => show(partial),
                         // The final replaces the partial: clear it, in order with the partials.
                         event @ ServerEvent::Committed(_) => {
-                            let _ = partials.send(String::new());
+                            show(String::new());
                             if tx.send(Incoming::Event(event)).is_err() {
                                 break;
                             }
@@ -434,9 +472,11 @@ impl Inner {
             }
             // Idle close (no audio for ~15 s) lands here; the next segment reconnects.
             reader_alive.store(false, Ordering::SeqCst);
+            // Streamed audio dies with the socket: no partial of it may stay on screen.
+            show(String::new());
             let _ = tx.send(Incoming::Closed);
         });
-        Ok(Connection { sink, events, alive, reader, streamed: Vec::new(), streamed_speech: 0 })
+        Ok(Connection { sink, events, alive, reader, streamed: Vec::new(), streamed_speech: 0, partial_gate })
     }
 
     /// The open connection, reconnecting when there is none or it was closed.
@@ -456,9 +496,13 @@ impl Inner {
     /// leading samples of the part are already on the open socket: only the
     /// rest is sent, and only on that same socket.
     async fn exchange(&self, slot: &mut Option<Connection>, part: &[f32], streamed: usize) -> Result<String, Failure> {
+        let mut streamed = streamed;
         if streamed > 0 && !slot.as_mut().is_some_and(|conn| conn.drain_stale()) {
-            // The socket holding the streamed audio is gone: resend the whole part.
-            return Err(Failure::Retry(network_error()));
+            // The socket holding the streamed audio is gone: resend the whole
+            // part on a new one. Not a failure, so the one retry is kept.
+            perf_debug!("elevenlabs live: streamed audio lost with its socket; resending the part");
+            *slot = None;
+            streamed = 0;
         }
         let conn = self.ready(slot).await?;
         conn.send_audio(&part[streamed..], true).await?;
@@ -510,7 +554,19 @@ impl Inner {
             }
             _ => 0,
         };
-        if offset != expected || expected + len > MAX_PUSH_SAMPLES {
+        if offset != expected {
+            return Ok(PushTarget::Skip);
+        }
+        if expected + len > MAX_PUSH_SAMPLES {
+            if expected > 0 {
+                // The speech outgrew the cap: its partial would freeze and its
+                // socket could idle-close or auto-commit before the commit. Clear
+                // the line and retire the socket now; the commit starts clean.
+                perf_debug!("elevenlabs live: speech past the streaming cap; partials stop until its final");
+                if let Some(conn) = slot.take() {
+                    conn.retire(&self.partials);
+                }
+            }
             return Ok(PushTarget::Skip);
         }
         Ok(if slot.is_some() { PushTarget::Open } else { PushTarget::Connect })
@@ -766,6 +822,11 @@ mod tests {
         Reject(u16),
         /// Like Normal, plus a `partial_transcript` "partial<k>" after each uncommitted message.
         Partials,
+        /// Like Partials, then the server closes the socket after this many uncommitted messages.
+        CloseAfterAudio(usize),
+        /// Like Normal, plus an unsolicited `committed_transcript` "auto" after this many
+        /// uncommitted messages (a server-side auto-commit of streamed audio).
+        AutoCommitAfterAudio(usize),
     }
 
     #[derive(Clone)]
@@ -833,10 +894,23 @@ mod tests {
                         let commit = v["commit"].as_bool().unwrap_or(false);
                         self.received.lock().unwrap()[idx].push(v);
                         if !commit {
-                            if let Script::Partials = script {
-                                let k = self.received.lock().unwrap()[idx].len();
-                                let p = serde_json::json!({"message_type":"partial_transcript","text":format!("partial{k}")});
-                                let _ = ws.send(Message::Text(p.to_string().into())).await;
+                            let k = self.received.lock().unwrap()[idx].len();
+                            let partial = serde_json::json!({"message_type":"partial_transcript","text":format!("partial{k}")});
+                            match script {
+                                Script::Partials => {
+                                    let _ = ws.send(Message::Text(partial.to_string().into())).await;
+                                }
+                                Script::CloseAfterAudio(n) => {
+                                    let _ = ws.send(Message::Text(partial.to_string().into())).await;
+                                    if k >= n {
+                                        let _ = ws.close(None).await;
+                                    }
+                                }
+                                Script::AutoCommitAfterAudio(n) if k == n => {
+                                    let auto = serde_json::json!({"message_type":"committed_transcript","text":"auto"});
+                                    let _ = ws.send(Message::Text(auto.to_string().into())).await;
+                                }
+                                _ => {}
                             }
                             continue;
                         }
@@ -847,7 +921,7 @@ mod tests {
                                 .to_string()
                         };
                         match script {
-                            Script::Normal | Script::Partials => {
+                            Script::Normal | Script::Partials | Script::CloseAfterAudio(_) | Script::AutoCommitAfterAudio(_) => {
                                 let _ = ws.send(Message::Text(committed().into())).await;
                             }
                             Script::CloseAfter(n) => {
@@ -1290,30 +1364,96 @@ mod tests {
         assert_eq!(mock.commit_flags(1), vec![false, true]);
     }
 
+    fn drain(partials: &mut broadcast::Receiver<String>) -> Vec<String> {
+        let mut seen = Vec::new();
+        while let Ok(p) = partials.try_recv() {
+            seen.push(p);
+        }
+        seen
+    }
+
     #[tokio::test]
-    async fn streaming_stops_before_the_server_auto_commit() {
-        let mock = Mock::start(vec![Script::Normal], "seg").await;
+    async fn speech_past_the_cap_clears_the_partial_and_commits_clean() {
+        let mock = Mock::start(vec![Script::Partials, Script::Normal], "seg").await;
         let s = session(&mock);
+        let mut partials = s.subscribe_partials();
         let seg = ramp(1, 30 * SAMPLE_RATE);
         let mut offset = 0;
-        for frame in seg.chunks(SAMPLE_RATE) {
+        let mut seen = Vec::new();
+        for (i, frame) in seg.chunks(SAMPLE_RATE).enumerate() {
             s.push_frames(1, offset, frame).await.unwrap();
             offset += frame.len();
+            if i == 0 {
+                // A partial is on screen before the speech reaches the cap.
+                let first = tokio::time::timeout(Duration::from_secs(5), partials.recv()).await.unwrap().unwrap();
+                assert_eq!(first, "partial1");
+            }
         }
         settle().await;
         let streamed = decoded_total(&mock, 0) / 2;
         assert!(streamed <= MAX_PUSH_SAMPLES, "{streamed}");
+        // At the cap the partial line is cleared (no frozen words for the rest of
+        // the speech) and the socket holding the uncommitted audio is retired.
+        seen.extend(drain(&mut partials));
+        assert_eq!(seen.last().map(String::as_str), Some(""), "{seen:?}");
+        mock.wait_client_close(0).await;
+
+        // The commit starts clean: the whole speech on a new socket, no retry used.
         assert_eq!(s.transcribe_segment(&seg).await.unwrap(), "seg1 seg2");
-        assert_eq!(decoded_total(&mock, 0), seg.len() * 2);
+        assert_eq!(mock.accepted(), 2);
+        assert_eq!(decoded_total(&mock, 1), seg.len() * 2);
         // Each commit covers at most 25 s of audio.
         let mut since_commit = 0;
-        for m in mock.messages(0) {
+        for m in mock.messages(1) {
             since_commit += decoded_len(&m) / 2;
             assert!(since_commit <= MAX_COMMIT_SAMPLES);
             if m["commit"] == true {
                 since_commit = 0;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn server_close_after_streamed_frames_clears_the_partial_and_keeps_the_retry() {
+        let mock = Mock::start(
+            vec![Script::CloseAfterAudio(2), Script::ErrorOnCommit("transcriber_error"), Script::Normal],
+            "seg",
+        )
+        .await;
+        let s = session(&mock);
+        let mut partials = s.subscribe_partials();
+        let seg = ramp(1, 48_000);
+        s.push_frames(1, 0, &seg[..16_000]).await.unwrap();
+        s.push_frames(1, 16_000, &seg[16_000..32_000]).await.unwrap();
+        for _ in 0..200 {
+            if !s.is_connected().await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!s.is_connected().await, "server close noticed");
+        let seen = drain(&mut partials);
+        assert_eq!(seen.last().map(String::as_str), Some(""), "no partial outlives its socket: {seen:?}");
+
+        // The lost streamed audio is resent whole without using the one retry:
+        // the transient error on the next socket still gets its retry.
+        assert_eq!(s.transcribe_segment(&seg).await.unwrap(), "seg1");
+        assert_eq!(mock.accepted(), 3);
+        assert_eq!(decoded_total(&mock, 2), seg.len() * 2);
+    }
+
+    #[tokio::test]
+    async fn an_unsolicited_commit_of_streamed_audio_retires_the_socket() {
+        let mock = Mock::start(vec![Script::AutoCommitAfterAudio(1), Script::Normal], "seg").await;
+        let s = session(&mock);
+        let seg = ramp(1, 32_000);
+        s.push_frames(1, 0, &seg[..16_000]).await.unwrap();
+        settle().await;
+        // The server committed the streamed audio on its own; that text never
+        // reaches the worker, so the whole segment goes to a new socket.
+        assert_eq!(s.transcribe_segment(&seg).await.unwrap(), "seg1");
+        assert_eq!(mock.accepted(), 2);
+        assert_eq!(decoded_total(&mock, 1), seg.len() * 2);
     }
 
     /// A peer that accepts TCP but never answers the WebSocket upgrade (a
