@@ -133,20 +133,32 @@ fn meetily_log_builder(
             out.finish(format_args!("{}", line))
         });
 
-    // tungstenite traces the WebSocket handshake with its headers (the
-    // ElevenLabs `xi-api-key`): only its warnings and errors are recorded.
-    let builder = builder
-        .level_for("tungstenite", log::LevelFilter::Warn)
-        .level_for("tokio_tungstenite", log::LevelFilter::Warn);
-    if verbose {
-        builder
-            .level(log::LevelFilter::Info)
-            .level_for("app_lib", log::LevelFilter::Debug)
+    let (level, targets) = meetily_log_levels(verbose);
+    targets
+        .into_iter()
+        .fold(builder.level(level), |builder, (target, level)| builder.level_for(target, level))
+}
+
+/// What the app log keeps: a default level plus per-target levels (fern
+/// matches a target and its submodules). Shared with the tests that check no
+/// API key or transcript text reaches a kept record.
+pub(crate) fn meetily_log_levels(verbose: bool) -> (log::LevelFilter, Vec<(&'static str, log::LevelFilter)>) {
+    let (level, app) = if verbose {
+        (log::LevelFilter::Info, log::LevelFilter::Debug)
     } else {
-        builder
-            .level(log::LevelFilter::Warn)
-            .level_for("app_lib", log::LevelFilter::Info)
-    }
+        (log::LevelFilter::Warn, log::LevelFilter::Info)
+    };
+    (
+        level,
+        vec![
+            ("app_lib", app),
+            // tungstenite traces the WebSocket handshake with its headers (the
+            // ElevenLabs `xi-api-key`): only its warnings and errors are kept,
+            // whatever the default level.
+            ("tungstenite", log::LevelFilter::Warn),
+            ("tokio_tungstenite", log::LevelFilter::Warn),
+        ],
+    )
 }
 
 fn split_startup_logger<R: Runtime>(

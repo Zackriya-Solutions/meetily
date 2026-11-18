@@ -4,6 +4,12 @@
 // selection. Each VAD segment is sent as <= 1 s base64 PCM messages with one
 // manual commit (an intermediate commit every <= 25 s for long segments), then
 // the committed text is awaited. Never logs the key, audio or transcript text.
+//
+// Proxies: tokio-tungstenite connects directly and ignores system and
+// HTTP(S)_PROXY settings (reqwest, used by `scribe_v2` and the other cloud
+// engines, honours them). Behind a mandatory proxy the live socket cannot
+// connect, so the worker falls back to the local engine while post-meeting
+// `scribe_v2` still works. Known limitation, not handled here.
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1308,20 +1314,65 @@ mod tests {
         assert_eq!(provider.transcribe(speech(1.0), None).await.unwrap().text, "seg1");
     }
 
+    /// Self-signed test-only certificate for 127.0.0.1 (P-256, DER, base64);
+    /// no OS trust store trusts it.
+    const UNTRUSTED_CERT_DER: &str = "MIIBnDCCAUGgAwIBAgIUUuu52Bc2sGf+oIPAniCT4XIr8HIwCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTExODIzMTE0N1oYDzIxMjYxMDI1MjMxMTQ3WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQ0+muvBCU7ZUtm1FERMyQbBnGYNtOnjh2yaK7VCG2nd/lwHRL6TJLYTePe7gwey+HLjhzVMLz/4IvD+HdSPUxWo28wbTAdBgNVHQ4EFgQU+/olRCvaPRaCUpCe5MVnaFrWk7YwHwYDVR0jBBgwFoAU+/olRCvaPRaCUpCe5MVnaFrWk7YwDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARhwR/AAABgglsb2NhbGhvc3QwCgYIKoZIzj0EAwIDSQAwRgIhAMXEeWlolMX0oMhyxsSvjZh9oPUS0bP9EMqf7x1IAqGEAiEA0qtHYmYLO2Dpo3C8KjMo7DazZXGDuTUuLQMPw4uGl48=";
+    const UNTRUSTED_KEY_PKCS8: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg5wwIiOSih648Es3uMF1aGtYcGEI8dsmrvBC+fkykMdOhRANCAAQ0+muvBCU7ZUtm1FERMyQbBnGYNtOnjh2yaK7VCG2nd/lwHRL6TJLYTePe7gwey+HLjhzVMLz/4IvD+HdSPUxW";
+
     #[tokio::test]
-    async fn wss_connect_uses_tls_without_panicking() {
-        // A TCP peer that never speaks TLS: the rustls handshake must start
-        // (crypto provider resolved) and fail as a transient network error.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    async fn wss_verifies_the_server_certificate_and_sends_nothing_to_an_untrusted_one() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        assert!(tls_config().await.is_some(), "the OS trust store loaded: TLS is really used");
+
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let cert = CertificateDer::from(b64.decode(UNTRUSTED_CERT_DER).unwrap());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(b64.decode(UNTRUSTED_KEY_PKCS8).unwrap()));
+        let config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .unwrap(),
+        );
+        // A TLS server with that certificate: records how each handshake ended
+        // and every plaintext byte the client sent after it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                drop(stream);
+        let outcomes: Arc<StdMutex<Vec<(String, Vec<u8>)>>> = Arc::default();
+        let out = outcomes.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut sock) = stream else { return };
+                let mut tls = rustls::ServerConnection::new(config.clone()).unwrap();
+                let mut plain = Vec::new();
+                let ended = loop {
+                    match tls.complete_io(&mut sock) {
+                        Err(e) => break e.to_string(),
+                        Ok((0, 0)) => break "eof".to_string(),
+                        Ok(_) if !tls.is_handshaking() => {
+                            let mut buf = [0u8; 4096];
+                            if let Ok(n) = std::io::Read::read(&mut tls.reader(), &mut buf) {
+                                plain.extend_from_slice(&buf[..n]);
+                            }
+                        }
+                        Ok(_) => {}
+                    }
+                };
+                out.lock().unwrap().push((ended, plain));
             }
         });
+
         let s = ScribeLiveSession::new(KEY.into(), TranscriptLanguage::En, format!("wss://{addr}"));
         let err = s.transcribe_segment(&speech(0.5)).await.unwrap_err();
         assert_eq!(classify(&err), CloudErrorKind::Transient);
+        assert!(!err.to_string().contains(KEY));
+        wait_until("the server's handshakes", || !outcomes.lock().unwrap().is_empty()).await;
+        for (ended, plain) in outcomes.lock().unwrap().iter() {
+            // The client verified the certificate and refused it with an alert.
+            assert!(ended.contains("alert"), "handshake ended with: {ended}");
+            assert!(plain.is_empty(), "no request (and no key) reached the untrusted server");
+        }
     }
 
     // ----- Streamed frames (partials) and the commit -----
@@ -1796,19 +1847,16 @@ mod tests {
 
     // ----- No key or transcript text in Debug output, errors or logs -----
 
-    /// Records what the app logger keeps: app_lib at any level, other crates at
-    /// Info and above (`meetily_log_builder`; tungstenite traces its handshake
-    /// headers, which the app pins at Info).
-    struct Capture(StdMutex<Vec<String>>);
+    /// Records every log record, unfiltered: (target, level, text).
+    struct Capture(StdMutex<Vec<(String, log::Level, String)>>);
 
     impl log::Log for Capture {
         fn enabled(&self, _: &log::Metadata) -> bool {
             true
         }
         fn log(&self, record: &log::Record) {
-            if record.target().starts_with("app_lib") || record.level() <= log::Level::Info {
-                self.0.lock().unwrap().push(format!("{} {}", record.target(), record.args()));
-            }
+            let entry = (record.target().to_string(), record.level(), record.args().to_string());
+            self.0.lock().unwrap().push(entry);
         }
         fn flush(&self) {}
     }
@@ -1817,11 +1865,23 @@ mod tests {
         static CAPTURE: std::sync::OnceLock<&'static Capture> = std::sync::OnceLock::new();
         CAPTURE.get_or_init(|| {
             let c: &'static Capture = Box::leak(Box::new(Capture(StdMutex::new(Vec::new()))));
-            if log::set_logger(c).is_ok() {
-                log::set_max_level(log::LevelFilter::Trace);
-            }
+            log::set_logger(c).expect("no other logger in the test binary");
+            log::set_max_level(log::LevelFilter::Trace);
             c
         })
+    }
+
+    /// Whether the app logger (`meetily_log_levels`, fern's longest-prefix
+    /// match) keeps a record, with the default level replaced by `default`.
+    fn app_keeps(target: &str, level: log::Level, verbose: bool, default: Option<log::LevelFilter>) -> bool {
+        let (app_default, targets) = crate::meetily_log_levels(verbose);
+        let filter = targets
+            .iter()
+            .filter(|(t, _)| target == *t || target.starts_with(&format!("{t}::")))
+            .max_by_key(|(t, _)| t.len())
+            .map(|(_, f)| *f)
+            .unwrap_or(default.unwrap_or(app_default));
+        level <= filter
     }
 
     #[tokio::test]
@@ -1831,7 +1891,7 @@ mod tests {
         let mut errors = Vec::new();
 
         let mock = Mock::start(
-            vec![Script::Normal, Script::ErrorOnCommit("quota_exceeded"), Script::ErrorOnCommit("auth_error")],
+            vec![Script::Normal, Script::ErrorOnCommit("transcriber_error"), Script::ErrorOnCommit("auth_error")],
             SECRET_TEXT,
         )
         .await;
@@ -1857,10 +1917,27 @@ mod tests {
             assert!(!e.to_string().contains(KEY), "{e}");
             assert!(!format!("{e:?}").contains(KEY), "{e:?}");
         }
-        let lines = logs.0.lock().unwrap().clone();
-        for line in lines {
-            assert!(!line.contains(KEY), "key in log: {line}");
-            assert!(!line.contains(SECRET_TEXT), "transcript in log: {line}");
+        let records = logs.0.lock().unwrap().clone();
+        // The capture is live, and it sees the one known leak: tungstenite's
+        // trace of the handshake request carries the key header.
+        let leaks: Vec<_> = records.iter().filter(|(_, _, text)| text.contains(KEY)).collect();
+        assert!(!leaks.is_empty(), "the capture saw no handshake trace ({} records)", records.len());
+        for (target, level, _) in &leaks {
+            assert!(target.starts_with("tungstenite"), "key logged by {target} at {level}");
+            assert!(*level >= log::Level::Debug, "key logged by {target} at {level}");
+        }
+        // The app logger keeps none of it, in either mode, and the tungstenite
+        // pin keeps it out even if the default level were raised to Trace.
+        for verbose in [false, true] {
+            for default in [None, Some(log::LevelFilter::Trace)] {
+                for (target, level, text) in &records {
+                    if !app_keeps(target, *level, verbose, default) {
+                        continue;
+                    }
+                    assert!(!text.contains(KEY), "key kept from {target} at {level} (verbose={verbose})");
+                    assert!(!text.contains(SECRET_TEXT), "transcript kept from {target} at {level}");
+                }
+            }
         }
     }
 }
