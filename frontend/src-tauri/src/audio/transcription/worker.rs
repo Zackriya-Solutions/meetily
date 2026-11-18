@@ -800,7 +800,10 @@ async fn transcribe_live_chunk<S: EventSink>(
     // and do not build a fallback (its init could unload their model).
     let fallback_guard = fallback.lock().await;
     match slot.current().await {
-        Some((current, _)) if current == selection => {}
+        // Same selection and the same engine instance: still the failing one. An
+        // equal selection with a new engine (Scribe -> other -> Scribe) is the
+        // user's fresh engine and takes the chunk like any switch.
+        Some((current, current_engine)) if current == selection && current_engine.same_as(&engine) => {}
         Some((current, current_engine)) => {
             drop(fallback_guard);
             info!(
@@ -1814,6 +1817,44 @@ fn format_recording_time(seconds: f64) -> String {
             assert_eq!(updates[0].provider.as_deref(), Some("fake-user"));
             assert_eq!(updates[1].provider.as_deref(), Some("fake-user"));
             assert!(slot.untranscribed_ranges(2.0).is_empty());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_failing_old_engine_never_sends_the_chunk_past_a_fresh_one_with_the_same_selection() {
+            // Scribe -> other -> Scribe while a chunk was on the old Scribe
+            // session: the old one fails (closed), the slot holds a new engine
+            // with an equal selection. The chunk goes to that new engine, not to
+            // the local fallback.
+            let provider = ScriptedProvider::always_failing("deepgram", err(400, None));
+            let slot = cloud_slot(provider, TranscriptLanguage::En).await;
+            let (whisper, _hints) = fake_whisper();
+            let mut fallback = FakeFallback::ready(whisper);
+            let builds = fallback.builds.clone();
+            let (new_tx, mut new_calls) = unbounded_channel();
+            let fresh = FakeProvider { name: "fresh-deepgram", delay: Duration::ZERO, started: Some(new_tx) };
+            let user_slot = slot.clone();
+            let fresh = Arc::new(fresh);
+            fallback.on_lock = Some(Box::new(move || {
+                let slot = user_slot.clone();
+                let fresh = fresh.clone();
+                Box::pin(async move {
+                    let state = LiveState::On {
+                        selection: deepgram(TranscriptLanguage::En),
+                        engine: TranscriptionEngine::Provider(fresh),
+                    };
+                    slot.set(state, 0.5).await
+                })
+            }));
+            let mut h = Harness::start_with(slot.clone(), Arc::new(fallback));
+            h.send_and_wait(0).await;
+            let seen = h.finish_all().await;
+
+            assert!(builds.lock().unwrap().is_empty(), "no local fallback for the chunk");
+            assert_eq!(new_calls.try_recv().map(|c| c.0).ok(), Some(0), "the fresh engine got the chunk");
+            assert_eq!(slot.current().await.unwrap().0, deepgram(TranscriptLanguage::En));
+            assert_eq!(Harness::updates(&seen).len(), 1);
+            assert!(events_named(&seen, "transcription-warning").is_empty());
+            assert!(slot.untranscribed_ranges(1.0).is_empty());
         }
 
         #[tokio::test(start_paused = true)]
