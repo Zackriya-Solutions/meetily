@@ -25,8 +25,12 @@ const LIVE_TAP_HOLDBACK_SAMPLES: usize = VAD_SAMPLE_RATE as usize / 4; // 250 ms
 /// Smallest teed frame (fewer, larger frames through the bounded channel).
 const LIVE_TAP_MIN_FRAME_SAMPLES: usize = VAD_SAMPLE_RATE as usize / 10; // 100 ms
 
+/// Speech numbers for the live tap, unique in the process (a session never
+/// sees a number twice, even across VAD processors).
+static NEXT_LIVE_SPEECH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Speech audio teed while the speech is still going (for live partials).
-/// `speech` numbers the speech bursts of this processor (from 1); within one
+/// `speech` numbers the speech bursts (increasing, process-wide); within one
 /// speech, frames are contiguous from `offset` 0 and are a strict prefix of
 /// the segment that speech becomes.
 #[derive(Debug, Clone)]
@@ -320,7 +324,7 @@ impl ContinuousVadProcessor {
                     // ~2x the file duration and sorted to the end of the transcript.
                     self.speech_start_sample = timestamp_ms * VAD_SAMPLE_RATE as usize / 1000;
                     self.current_speech.clear();
-                    self.live_speech += 1;
+                    self.live_speech = NEXT_LIVE_SPEECH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     self.live_sent = 0;
                 }
                 VadTransition::SpeechEnd { start_timestamp_ms, end_timestamp_ms, samples } => {
@@ -555,8 +559,8 @@ mod tests {
         segments.extend(processor.flush().expect("flush"));
         assert!(segments.len() >= 2, "fixture must produce several segments: {} {:?}", segments.len(), segments.iter().map(|s| (s.start_timestamp_ms, s.end_timestamp_ms)).collect::<Vec<_>>());
         assert_eq!(streamed.len(), segments.len());
-        for (i, segment) in segments.iter().enumerate() {
-            let sent = &streamed[&(i as u64 + 1)];
+        // Speech numbers increase, so in key order they follow the segments.
+        for (i, (segment, sent)) in segments.iter().zip(streamed.values()).enumerate() {
             assert!(!sent.is_empty(), "segment {i} streamed nothing");
             assert!(sent.len() < segment.samples.len(), "segment {i}: streamed past its end");
             assert_eq!(&segment.samples[..sent.len()], &sent[..], "segment {i}: not a prefix");

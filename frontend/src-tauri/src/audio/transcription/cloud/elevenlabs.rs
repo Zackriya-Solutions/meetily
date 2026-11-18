@@ -549,6 +549,8 @@ impl ScribeLiveSession {
                     // Never reuse a socket after a failure: a late final would
                     // otherwise be taken as the next segment's text.
                     *slot = None;
+                    // No final will replace this segment's partial: clear it.
+                    let _ = inner.partials.send(String::new());
                     return Err(failure.into_error());
                 }
             }
@@ -1234,6 +1236,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_commit_clears_the_partial() {
+        let mock = Mock::start(vec![Script::ErrorOnCommit("auth_error")], "seg").await;
+        let s = session(&mock);
+        let mut partials = s.subscribe_partials();
+        assert!(s.transcribe_segment(&ramp(1, 16_000)).await.is_err());
+        assert_eq!(partials.try_recv().ok().as_deref(), Some(""), "no partial outlives its failed segment");
+    }
+
+    #[tokio::test]
     async fn slot_streams_partials_only_while_scribe_is_live() {
         use crate::audio::transcription::live_partials::{LiveSpeechFrame, PartialSink};
         let mock = Mock::start(vec![Script::Partials], "seg").await;
@@ -1262,6 +1273,89 @@ mod tests {
         slot.set(LiveState::On { selection: deepgram, engine: fake }, 1.0).await;
         assert!(!slot.tap().is_active());
         assert_eq!(shown.lock().unwrap().last().map(String::as_str), Some(""));
+    }
+
+    /// End to end through the worker: frames teed during the speech are not
+    /// sent again by the worker's commit, and the partial precedes the final
+    /// line and is cleared after it.
+    #[tokio::test]
+    async fn worker_commit_after_streamed_frames_sends_the_segment_once() {
+        use crate::audio::recording_state::DeviceType;
+        use crate::audio::transcription::live_partials::{LiveSpeechFrame, PARTIAL_EVENT};
+        use crate::audio::transcription::worker::{
+            run_transcription_pipeline, EventSink, FallbackEngineFactory, FallbackGuard,
+        };
+        use crate::audio::AudioChunk;
+
+        #[derive(Clone)]
+        struct Sink(tokio::sync::mpsc::UnboundedSender<(String, serde_json::Value)>);
+        impl EventSink for Sink {
+            fn emit_json(&self, event: &str, payload: serde_json::Value) -> bool {
+                self.0.send((event.to_string(), payload)).is_ok()
+            }
+        }
+        struct NoFallback;
+        #[async_trait::async_trait]
+        impl FallbackEngineFactory for NoFallback {
+            async fn lock(&self) -> FallbackGuard {
+                Box::new(())
+            }
+            async fn build(&self, _: &EngineSelection) -> Result<TranscriptionEngine, String> {
+                Err("no fallback".into())
+            }
+        }
+
+        let mock = Mock::start(vec![Script::Partials], "seg").await;
+        let slot = LiveEngineSlot::new_off();
+        let (_provider, engine) = scribe_engine(&mock);
+        slot.set(LiveState::On { selection: scribe_selection(), engine }, 0.0).await;
+        let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (chunk_tx, chunk_rx) = tokio::sync::mpsc::unbounded_channel();
+        let translation = crate::translation::LiveTranslation::new(Arc::new(|| 0.0));
+        let handle = tokio::spawn(run_transcription_pipeline(
+            Sink(event_tx),
+            chunk_rx,
+            slot.clone(),
+            Arc::new(NoFallback),
+            translation,
+        ));
+        settle().await;
+
+        let seg = ramp(1, 24_000);
+        slot.tap().offer(LiveSpeechFrame { speech: 1, offset: 0, samples: seg[..16_000].to_vec() });
+        let mut seen: Vec<(String, serde_json::Value)> = Vec::new();
+        type Events = tokio::sync::mpsc::UnboundedReceiver<(String, serde_json::Value)>;
+        async fn wait_for(events: &mut Events, seen: &mut Vec<(String, serde_json::Value)>, name: &str) {
+            loop {
+                let e = tokio::time::timeout(Duration::from_secs(10), events.recv()).await.unwrap().unwrap();
+                let hit = e.0 == name;
+                seen.push(e);
+                if hit {
+                    return;
+                }
+            }
+        }
+        wait_for(&mut events, &mut seen, PARTIAL_EVENT).await;
+        chunk_tx
+            .send(AudioChunk { data: seg.clone(), sample_rate: 16000, timestamp: 0.0, chunk_id: 0, device_type: DeviceType::Microphone })
+            .unwrap();
+        wait_for(&mut events, &mut seen, "transcript-update").await;
+        drop(chunk_tx);
+        handle.await.unwrap();
+        while let Ok(e) = events.try_recv() {
+            seen.push(e);
+        }
+
+        assert_eq!(mock.accepted(), 1);
+        assert_eq!(mock.commit_flags(0), vec![false, true]);
+        assert_eq!(decoded_total(&mock, 0), 24_000 * 2, "each sample sent once");
+        let pos = |pred: &dyn Fn(&(String, serde_json::Value)) -> bool| seen.iter().position(|e| pred(e)).unwrap();
+        let partial = pos(&|e| e.0 == PARTIAL_EVENT && e.1["text"] == "partial1");
+        let line = pos(&|e| e.0 == "transcript-update");
+        assert_eq!(seen[line].1["text"], "seg1");
+        assert!(partial < line);
+        let last_partial = seen.iter().rev().find(|e| e.0 == PARTIAL_EVENT).unwrap();
+        assert_eq!(last_partial.1["text"], "", "the partial line ends cleared");
     }
 
     // ----- No key or transcript text in Debug output, errors or logs -----
