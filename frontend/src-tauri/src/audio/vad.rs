@@ -21,7 +21,10 @@ pub struct SpeechSegment {
 /// teed audio always stays inside the segment (it ends `post_speech_pad`
 /// after the speech, while SpeechEnd fires `redemption_time` after it) and
 /// the commit always carries audio of its own.
-const LIVE_TAP_HOLDBACK_SAMPLES: usize = VAD_SAMPLE_RATE as usize / 4; // 250 ms
+pub(crate) const LIVE_TAP_HOLDBACK_MS: u32 = 250;
+const LIVE_TAP_HOLDBACK_SAMPLES: usize = (VAD_SAMPLE_RATE * LIVE_TAP_HOLDBACK_MS / 1000) as usize;
+/// Audio kept after the speech in every segment.
+pub(crate) const POST_SPEECH_PAD_MS: u32 = 400;
 /// Smallest teed frame (fewer, larger frames through the bounded channel).
 const LIVE_TAP_MIN_FRAME_SAMPLES: usize = VAD_SAMPLE_RATE as usize / 10; // 100 ms
 
@@ -80,7 +83,7 @@ impl ContinuousVadProcessor {
         // speech delivery is tracked in #756.
         config.redemption_time = Duration::from_millis(redemption_time_ms as u64);
         config.pre_speech_pad = Duration::from_millis(300);   // Pre-speech padding for context
-        config.post_speech_pad = Duration::from_millis(400);  // Increased: more context at end
+        config.post_speech_pad = Duration::from_millis(POST_SPEECH_PAD_MS as u64);  // Increased: more context at end
 
         // CRITICAL FIX: Increased min_speech_time to prevent tiny 40ms fragments
         // Previous: 100ms allowed too-short segments that Whisper rejects

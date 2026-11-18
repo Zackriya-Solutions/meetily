@@ -24,6 +24,17 @@ use super::vad::{ContinuousVadProcessor};
 /// during continuous speech is tracked separately in #756.
 const VAD_REDEMPTION_TIME_MS: u32 = 500;
 
+// Live tap prefix invariant: SpeechEnd fires once the silence passes the
+// redemption time (silero counts 30 ms frames: up to +10 ms), and the segment
+// then ends `POST_SPEECH_PAD_MS` after the speech. The last teed audio ended
+// one 30 ms chunk earlier, `LIVE_TAP_HOLDBACK_MS` before the processing point.
+// It must stay inside the segment, or every streamed speech stops being the
+// segment's prefix (each commit then drops its socket and resends).
+const _: () = assert!(
+    VAD_REDEMPTION_TIME_MS + 10 < super::vad::POST_SPEECH_PAD_MS + super::vad::LIVE_TAP_HOLDBACK_MS + 30,
+    "live tap hold-back no longer keeps teed audio inside the VAD segment"
+);
+
 #[cfg(all(test, target_os = "linux"))]
 mod linux_mixing_tests {
     use super::*;
