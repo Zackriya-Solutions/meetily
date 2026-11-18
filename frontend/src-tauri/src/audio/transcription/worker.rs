@@ -1685,6 +1685,28 @@ fn format_recording_time(seconds: f64) -> String {
         }
 
         #[tokio::test(start_paused = true)]
+        async fn quota_without_a_local_engine_turns_live_off() {
+            let provider = ScriptedProvider::always_failing(
+                "elevenlabs",
+                TranscriptionError::EngineFailed("elevenlabs:quota".into()),
+            );
+            let calls = provider.calls.clone();
+            let slot = cloud_slot(provider, TranscriptLanguage::En).await;
+            let h = Harness::start_with(slot.clone(), Arc::new(FakeFallback::unavailable()));
+            for id in 0..3 {
+                h.chunks.send(chunk(id)).unwrap();
+            }
+            let seen = h.finish_all().await;
+            assert_eq!(calls.lock().unwrap().len(), 1, "no cloud call after the quota ran out");
+            assert!(slot.current().await.is_none(), "live switched off");
+            let warnings = events_named(&seen, "transcription-warning");
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0]["kind"], "cloud_stopped");
+            assert!(warnings[0]["message"].as_str().unwrap().starts_with("Deepgram quota exceeded."));
+            assert_eq!(slot.untranscribed_ranges(3.0), vec![(0.0, 3.0)]);
+        }
+
+        #[tokio::test(start_paused = true)]
         async fn auth_failure_no_retry_then_fallback() {
             let provider = ScriptedProvider::always_failing("deepgram", err(401, None));
             let calls = provider.calls.clone();

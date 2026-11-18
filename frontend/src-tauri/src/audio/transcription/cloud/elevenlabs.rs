@@ -1168,6 +1168,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handshake_429_is_rate_limited_and_retried_once() {
+        let mock = Mock::start(vec![Script::Reject(429), Script::Reject(429)], "seg").await;
+        let err = session(&mock).transcribe_segment(&speech(1.0)).await.unwrap_err();
+        assert!(matches!(classify(&err), CloudErrorKind::RateLimited { .. }), "{err}");
+        assert_eq!(mock.accepted(), 2);
+    }
+
+    #[tokio::test]
     async fn insufficient_audio_activity_is_empty_text() {
         let mock = Mock::start(vec![Script::ErrorOnCommit("insufficient_audio_activity")], "seg").await;
         let s = session(&mock);

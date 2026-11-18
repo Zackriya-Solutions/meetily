@@ -1346,6 +1346,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quota_failure_is_not_retried_and_says_quota() {
+        let pool = db_with_meeting().await;
+        let fake = Arc::new(FakeEngine::failing(0, "elevenlabs:quota"));
+        let err = store(&pool, &fake, &speech(1), 1).await.unwrap_err();
+        assert_eq!(fake.seen.lock().unwrap().iter().filter(|s| **s == 0).count(), 1, "not retried");
+        assert!(!err.to_string().contains("elevenlabs:"), "{err}");
+    }
+
+    #[tokio::test]
     async fn transient_failure_is_retried_once_then_succeeds() {
         let pool = db_with_meeting().await;
         let mut fake = FakeEngine::new();
