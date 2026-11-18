@@ -31,6 +31,20 @@ pub struct TranscriptSegment {
     pub translation_provider: Option<String>,
 }
 
+/// Serialize `metadata`, keeping the `glossary` a user set on the existing file
+/// (`set_meeting_glossary` writes it mid-recording; this struct does not own it).
+fn metadata_json_keeping_glossary(existing_path: &std::path::Path, metadata: &MeetingMetadata) -> Result<String> {
+    let mut value = serde_json::to_value(metadata)?;
+    let glossary = std::fs::read_to_string(existing_path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("glossary").cloned());
+    if let (Some(glossary), Some(obj)) = (glossary, value.as_object_mut()) {
+        obj.insert("glossary".into(), glossary);
+    }
+    Ok(serde_json::to_string_pretty(&value)?)
+}
+
 /// Meeting metadata structure
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeetingMetadata {
@@ -380,7 +394,7 @@ impl RecordingSaver {
         let metadata_path = folder.join("metadata.json");
         let temp_path = folder.join(".metadata.json.tmp");
 
-        let json_string = serde_json::to_string_pretty(metadata)?;
+        let json_string = metadata_json_keeping_glossary(&metadata_path, metadata)?;
         std::fs::write(&temp_path, json_string)?;
         std::fs::rename(&temp_path, &metadata_path)?;  // Atomic
 
@@ -718,5 +732,29 @@ mod metadata_live_tests {
         // Stored for the initial write when called before recording starts.
         assert!(saver.translation_used);
         assert_eq!(saver.translation_changes, changes);
+    }
+}
+
+
+#[cfg(test)]
+mod glossary_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn rewrite_keeps_the_meeting_glossary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.json");
+        let meta: MeetingMetadata = serde_json::from_value(serde_json::json!({
+            "version": "1.0", "meeting_id": null, "meeting_name": null,
+            "created_at": "x", "completed_at": null, "duration_seconds": null,
+            "devices": {"microphone": null, "system_audio": null},
+            "audio_file": "a", "transcript_file": "t", "sample_rate": 48000, "status": "recording"
+        })).unwrap();
+        let plain: serde_json::Value = serde_json::from_str(&metadata_json_keeping_glossary(&path, &meta).unwrap()).unwrap();
+        assert!(plain.get("glossary").is_none());
+        std::fs::write(&path, r#"{"glossary":["Alpha"]}"#).unwrap();
+        let kept: serde_json::Value = serde_json::from_str(&metadata_json_keeping_glossary(&path, &meta).unwrap()).unwrap();
+        assert_eq!(kept["glossary"], serde_json::json!(["Alpha"]));
+        assert_eq!(kept["status"], "recording");
     }
 }

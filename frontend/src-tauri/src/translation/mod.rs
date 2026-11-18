@@ -5,6 +5,7 @@
 
 pub mod client;
 pub mod detect;
+pub mod enhancement;
 pub mod meeting;
 pub mod prompt;
 pub mod session;
