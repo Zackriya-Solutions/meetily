@@ -1428,3 +1428,37 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod real_key_smoke {
+    //! Manual check against the real service with synthetic speech only:
+    //! `ELEVENLABS_API_KEY=… SCRIBE_SMOKE_WAVS=a.wav,b.wav cargo test --lib real_key_smoke -- --ignored --nocapture`
+    use super::*;
+
+    fn read_wav_16k_mono(path: &str) -> Vec<f32> {
+        let bytes = std::fs::read(path).expect("wav");
+        // Minimal PCM16 WAV reader: find the "data" chunk.
+        let pos = bytes.windows(4).position(|w| w == b"data").expect("data chunk") + 8;
+        bytes[pos..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect()
+    }
+
+    #[tokio::test]
+    #[ignore = "uses the real ElevenLabs API; run manually"]
+    async fn segments_over_one_session_with_idle_reconnect() {
+        let key = std::env::var("ELEVENLABS_API_KEY").expect("ELEVENLABS_API_KEY");
+        let wavs = std::env::var("SCRIBE_SMOKE_WAVS").expect("SCRIBE_SMOKE_WAVS");
+        let session = ScribeLiveSession::new(key, TranscriptLanguage::ArEn, DEFAULT_BASE_URL.to_string());
+        for (i, path) in wavs.split(',').enumerate() {
+            if i == 2 {
+                // Longer than the server's 15 s idle close: the next segment must reconnect.
+                tokio::time::sleep(std::time::Duration::from_secs(17)).await;
+            }
+            let pcm = read_wav_16k_mono(path);
+            let t = std::time::Instant::now();
+            let text = session.transcribe_segment(&pcm).await.expect("transcribe");
+            println!("segment {i} ({:.1}s audio): {:.2}s → {text}", pcm.len() as f32 / 16000.0, t.elapsed().as_secs_f32());
+            assert!(!text.trim().is_empty());
+        }
+        session.close().await;
+    }
+}
