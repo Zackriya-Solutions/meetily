@@ -314,11 +314,16 @@ let liveForNextRecording: boolean | null = null;
 export function setLiveForNextRecording(on: boolean | null): void { liveForNextRecording = on; }
 export function peekLiveForNextRecording(): boolean | null { return liveForNextRecording; }
 
-/** Selection to start a recording with: null when the live switch is off. Consumes the one-shot choice. */
+/**
+ * The one-shot choice was used: a recording really started (manually or automatically). A start
+ * that fails or is blocked keeps it for the retry.
+ */
+export function consumeLiveForNextRecording(): void { liveForNextRecording = null; }
+
+/** Selection to start a recording with: null when the live switch is off. Keeps the one-shot choice. */
 export async function resolveLiveEngineForStart(): Promise<EngineSelection | null> {
   const settings = await getEngineSettings();
   const on = liveForNextRecording ?? settings.liveStartsEnabled;
-  liveForNextRecording = null;
   return on ? settings.liveEngine : null;
 }
 

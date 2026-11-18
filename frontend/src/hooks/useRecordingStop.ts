@@ -9,7 +9,7 @@ import { storageService } from '@/services/storageService';
 import { transcriptService } from '@/services/transcriptService';
 import Analytics from '@/lib/analytics';
 import { useConfig } from '@/contexts/ConfigContext';
-import { takeLiveSelectionAtStop } from '@/lib/engine-settings';
+import { consumeLiveForNextRecording, takeLiveSelectionAtStop } from '@/lib/engine-settings';
 import { attachTranslations, FINISHING_TRANSLATIONS_MESSAGE, takeTranslationAtStop } from '@/lib/translation';
 import { runAfterStopPipeline } from '@/lib/after-stop';
 import {
@@ -161,6 +161,8 @@ export function useRecordingStop(
     let unlistenFn: (() => void) | undefined;
     let cancelled = false;
     listen('recording-started', () => {
+      // The bar's one-shot live choice belongs to this recording, also when it started automatically.
+      consumeLiveForNextRecording();
       shared.offered.clear();
       if (shared.waiters.length > 0) return;
       shared.queue = [];

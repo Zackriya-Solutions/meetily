@@ -86,8 +86,23 @@ describe('before recording', () => {
     expect(sent('set_live_transcription')).toHaveLength(0);
     expect(sent('save_engine_settings').some(c => 'liveStartsEnabled' in (c[1]?.settings ?? {}) && c[1].settings.liveStartsEnabled !== settings.liveStartsEnabled)).toBe(false);
     expect(await engine.resolveLiveEngineForStart()).toEqual(settings.liveEngine);
-    // consumed by that recording: the following one starts off again
+    // Kept until a recording really starts (a failed start keeps the choice)...
+    expect(await engine.resolveLiveEngineForStart()).toEqual(settings.liveEngine);
+    // ...then consumed by that recording: the following one starts off again.
+    engine.consumeLiveForNextRecording();
     expect(await engine.resolveLiveEngineForStart()).toBeNull();
+  });
+
+  test('with the saved default on, turning the bar off skips live for the next recording only', async () => {
+    settings.liveStartsEnabled = true;
+    await render(false);
+    expect(liveSwitch().props.checked).toBe(true);
+    await act(async () => { await liveSwitch().props.onCheckedChange(false); });
+    expect(sent('save_engine_settings')).toHaveLength(0);
+    expect(await engine.resolveLiveEngineForStart()).toBeNull();
+    engine.consumeLiveForNextRecording();
+    // The saved default (changed only in Settings) applies again afterwards.
+    expect(await engine.resolveLiveEngineForStart()).toEqual(settings.liveEngine);
   });
 
   test('switch turned off before recording keeps the next recording without live', async () => {

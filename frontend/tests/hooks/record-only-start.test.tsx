@@ -28,6 +28,7 @@ afterAll(() => {
 
 let modelReady = false;
 let liveStartsEnabled = true;
+let startError: string | null = null;
 const LIVE = { provider: 'parakeet', model: 'p', language: 'en' };
 const calls: Array<[string, unknown]> = [];
 const invokeMock = mock(async (cmd: string, args?: unknown) => {
@@ -35,6 +36,7 @@ const invokeMock = mock(async (cmd: string, args?: unknown) => {
   if (cmd === 'get_engine_settings') return { liveEngine: LIVE, liveStartsEnabled };
   if (cmd === 'parakeet_has_available_models') return modelReady;
   if (cmd === 'parakeet_get_available_models') return [];
+  if (cmd === 'start_recording_with_devices_and_meeting' && startError) throw startError;
   return undefined;
 });
 mock.module('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
@@ -56,6 +58,7 @@ mock.module('../../src/contexts/RecordingStateContext', () => ({
 }));
 
 const { useRecordingStart } = await import('../../src/hooks/useRecordingStart');
+const engine = await import('../../src/lib/engine-settings');
 
 const store = new Map<string, string>();
 const storage = {
@@ -83,7 +86,7 @@ async function startWith(liveOn: boolean) {
   return calls.filter(([c]) => c === 'start_recording_with_devices_and_meeting');
 }
 
-beforeEach(() => { modelReady = false; });
+beforeEach(() => { modelReady = false; startError = null; engine.setLiveForNextRecording(null); });
 
 describe('start with the live switch', () => {
   test('start passes liveEngine null when switch is off, without requiring a ready model', async () => {
@@ -104,5 +107,27 @@ describe('start with the live switch', () => {
     const started = await startWith(true);
     expect(started.length).toBe(0);
     expect(calls.map(([c]) => c)).toContain('parakeet_has_available_models');
+  });
+});
+
+describe('the one-shot live choice from the bar', () => {
+  test('survives a start that fails or is blocked, and is consumed by the start that succeeds', async () => {
+    modelReady = true;
+    engine.setLiveForNextRecording(true);
+    startError = 'Microphone permission denied';
+    const failed = await startWith(false);
+    expect((failed[0][1] as any).liveEngine).toEqual(LIVE);
+    expect(engine.peekLiveForNextRecording()).toBe(true);
+
+    // Blocked before the native start (model not ready): still kept.
+    startError = null;
+    modelReady = false;
+    expect(await startWith(false)).toHaveLength(0);
+    expect(engine.peekLiveForNextRecording()).toBe(true);
+
+    modelReady = true;
+    const started = await startWith(false);
+    expect((started[0][1] as any).liveEngine).toEqual(LIVE);
+    expect(engine.peekLiveForNextRecording()).toBeNull();
   });
 });
