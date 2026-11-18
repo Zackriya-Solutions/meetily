@@ -8,7 +8,7 @@ use serde::Serialize;
 use super::{custom, CloudKind};
 use crate::database::repositories::setting::SettingsRepository;
 
-const KEY_PROVIDERS: [&str; 4] = ["deepgram", "openai", "speechmatics", "custom-openai"];
+const KEY_PROVIDERS: [&str; 5] = ["deepgram", "openai", "speechmatics", "custom-openai", "elevenlabs"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct KeyPresence {
@@ -18,6 +18,7 @@ pub struct KeyPresence {
     /// Key only; the frontend also needs the saved base URL and model before offering it.
     #[serde(rename = "custom-openai")]
     pub custom_openai: bool,
+    pub elevenlabs: bool,
 }
 
 fn is_key_provider(provider: &str) -> bool {
@@ -27,7 +28,7 @@ fn is_key_provider(provider: &str) -> bool {
 pub async fn key_presence(pool: &sqlx::SqlitePool) -> KeyPresence {
     async fn has(pool: &sqlx::SqlitePool, provider: &str) -> bool {
         matches!(
-            SettingsRepository::get_transcript_api_key(pool, provider).await,
+            SettingsRepository::get_transcript_api_key(pool, super::key_store_id(provider)).await,
             Ok(Some(k)) if !k.trim().is_empty()
         )
     }
@@ -36,6 +37,7 @@ pub async fn key_presence(pool: &sqlx::SqlitePool) -> KeyPresence {
         openai: has(pool, "openai").await,
         speechmatics: has(pool, "speechmatics").await,
         custom_openai: has(pool, "custom-openai").await,
+        elevenlabs: has(pool, "elevenlabs").await,
     }
 }
 
@@ -55,10 +57,15 @@ pub async fn save_transcription_api_key(
     provider: String,
     api_key: String,
 ) -> Result<(), String> {
-    if !is_key_provider(&provider) {
+    save_key(state.db_manager.pool(), &provider, &api_key).await
+}
+
+/// Store a key under the provider's key-store id; empty clears it. Errors never hold the key.
+pub async fn save_key(pool: &sqlx::SqlitePool, provider: &str, api_key: &str) -> Result<(), String> {
+    if !is_key_provider(provider) {
         return Err(format!("'{}' does not use an API key", provider));
     }
-    SettingsRepository::save_transcript_api_key(state.db_manager.pool(), &provider, api_key.trim())
+    SettingsRepository::save_transcript_api_key(pool, super::key_store_id(provider), api_key.trim())
         .await
         .map_err(|_| "Couldn't save the API key".to_string())
 }
@@ -72,7 +79,7 @@ pub async fn test_transcription_api_key(
         format!("Testing {} keys isn't available yet", super::http::provider_label(&provider))
     })?;
     let pool = state.db_manager.pool();
-    let key = SettingsRepository::get_transcript_api_key(pool, &provider)
+    let key = SettingsRepository::get_transcript_api_key(pool, super::key_store_id(&provider))
         .await
         .map_err(|_| "Couldn't read the saved API key".to_string())?
         .unwrap_or_default();
@@ -177,12 +184,12 @@ mod tests {
         let pool = pool().await;
         assert_eq!(
             key_presence(&pool).await,
-            KeyPresence { deepgram: false, openai: false, speechmatics: false, custom_openai: false }
+            KeyPresence { deepgram: false, openai: false, speechmatics: false, custom_openai: false, elevenlabs: false }
         );
         SettingsRepository::save_transcript_api_key(&pool, "deepgram", "dg-secret").await.unwrap();
         SettingsRepository::save_transcript_api_key(&pool, "openai", "   ").await.unwrap();
         let p = key_presence(&pool).await;
-        assert_eq!(p, KeyPresence { deepgram: true, openai: false, speechmatics: false, custom_openai: false });
+        assert_eq!(p, KeyPresence { deepgram: true, openai: false, speechmatics: false, custom_openai: false, elevenlabs: false });
         assert!(!serde_json::to_string(&p).unwrap().contains("dg-secret"));
     }
 
@@ -235,5 +242,25 @@ mod tests {
         let c = consent(pool.clone()).await;
         assert_eq!(c.get("custom-openai"), Some(&false));
         assert_eq!(c.get("deepgram"), Some(&true), "other consents untouched");
+    }
+
+    #[tokio::test]
+    async fn key_presence_only_never_returns_value() {
+        let pool = pool().await;
+        assert!(!key_presence(&pool).await.elevenlabs);
+        assert!(is_key_provider("elevenlabs"));
+        // Saved through the provider id, stored under the repository's `elevenLabs` key.
+        save_key(&pool, "elevenlabs", "  el-secret  ").await.unwrap();
+        assert_eq!(
+            SettingsRepository::get_transcript_api_key(&pool, "elevenLabs").await.unwrap().as_deref(),
+            Some("el-secret")
+        );
+        let p = key_presence(&pool).await;
+        assert!(p.elevenlabs && !p.deepgram);
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(json.contains("\"elevenlabs\":true") && !json.contains("el-secret"), "{json}");
+        // Empty string clears it.
+        save_key(&pool, "elevenlabs", "").await.unwrap();
+        assert!(!key_presence(&pool).await.elevenlabs);
     }
 }

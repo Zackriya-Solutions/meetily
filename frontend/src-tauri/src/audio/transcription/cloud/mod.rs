@@ -259,6 +259,51 @@ impl CloudProvider {
         let text = openai::parse_response(&body).ok_or_else(|| http::parse_error(self.kind))?;
         Ok(TranscriptResult { text, confidence: None, is_partial: false })
     }
+
+    /// Post-meeting `scribe_v2`: one multipart upload of a WAV file. The consent gate already
+    /// ran in `new`; the key travels only in the `xi-api-key` header.
+    pub async fn transcribe_file_scribe_v2(&self, wav: Vec<u8>) -> Result<TranscriptResult, TranscriptionError> {
+        let url = format!("{}/v1/speech-to-text", self.base_url);
+        let file = reqwest::multipart::Part::bytes(wav)
+            .file_name("audio.wav")
+            .mime_str("audio/wav")
+            .map_err(|_| http::parse_error(self.kind))?;
+        let mut form = reqwest::multipart::Form::new();
+        for (name, value) in elevenlabs::form_fields(&self.model, self.language) {
+            form = form.text(name, value);
+        }
+        form = form.part("file", file);
+        let started = Instant::now();
+        let response = self
+            .client
+            .post(url)
+            .header(elevenlabs::AUTH_HEADER, &self.api_key)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| http::transport_error(self.kind, &e))?;
+        let status = response.status();
+        perf_debug!(
+            "cloud {} status={} latency_ms={}",
+            self.kind.as_str(),
+            status.as_u16(),
+            started.elapsed().as_millis()
+        );
+        if !status.is_success() {
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            return Err(http::status_error(self.kind, status.as_u16(), retry_after.as_deref()));
+        }
+        let body = response
+            .bytes()
+            .await
+            .map_err(|e| http::transport_error(self.kind, &e))?;
+        let text = elevenlabs::parse_response(&body).ok_or_else(|| http::parse_error(self.kind))?;
+        Ok(TranscriptResult { text, confidence: None, is_partial: false })
+    }
 }
 
 #[async_trait]
@@ -281,7 +326,9 @@ impl TranscriptionProvider for CloudProvider {
                     let text = session.transcribe_segment(&audio).await?;
                     Ok(TranscriptResult { text, confidence: None, is_partial: false })
                 }
-                // Post-meeting `scribe_v2` (HTTP) is not wired yet.
+                None if self.model == elevenlabs::POST_MODEL => {
+                    self.transcribe_file_scribe_v2(encode_wav_16k_mono(&audio)).await
+                }
                 None => Err(TranscriptionError::EngineFailed(format!(
                     "{}:unsupported_model",
                     self.kind.as_str()
@@ -332,11 +379,16 @@ pub async fn probe_key_with_model(
     api_key: String,
     model: Option<String>,
 ) -> Result<(), String> {
+    // ElevenLabs' default model is the live WebSocket one; a key check goes over plain HTTP.
+    let default_model = match kind {
+        CloudKind::ElevenLabs => elevenlabs::POST_MODEL,
+        _ => kind.default_model(),
+    };
     let provider = CloudProvider::new(
         kind,
         base_url,
         api_key,
-        model.unwrap_or_else(|| kind.default_model().to_string()),
+        model.unwrap_or_else(|| default_model.to_string()),
         TranscriptLanguage::En,
         true, // zero-content probe, see above
     )?;
@@ -875,5 +927,112 @@ mod tests {
             assert_eq!(err, expected);
             assert!(!err.contains(KEY));
         }
+    }
+
+    fn scribe_v2_provider(server: &MockServer, language: TranscriptLanguage, consent: bool) -> Result<CloudProvider, String> {
+        CloudProvider::new(
+            CloudKind::ElevenLabs,
+            Some(server.uri()),
+            KEY.to_string(),
+            "scribe_v2".to_string(),
+            language,
+            consent,
+        )
+    }
+
+    #[tokio::test]
+    async fn scribe_v2_multipart_fields_per_language() {
+        for (lang, code) in [
+            (TranscriptLanguage::En, Some("en")),
+            (TranscriptLanguage::Ar, Some("ar")),
+            (TranscriptLanguage::ArEn, None),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/speech-to-text"))
+                .and(header("xi-api-key", KEY))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": "x"})))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let p = scribe_v2_provider(&server, lang, true).unwrap();
+            p.transcribe(vec![0.1f32; 16_000], Some("ar".into())).await.unwrap();
+            let body = multipart_text(&server.received_requests().await.unwrap()[0]);
+            assert!(body.contains("name=\"model_id\"\r\n\r\nscribe_v2"), "{body}");
+            assert!(body.contains("name=\"file\""), "{body}");
+            assert!(body.contains("RIFF"), "{body}");
+            match code {
+                Some(c) => assert!(body.contains(&format!("name=\"language_code\"\r\n\r\n{c}")), "{body}"),
+                None => assert!(!body.contains("language_code"), "{body}"),
+            }
+            // The live model is not used over HTTP and no Authorization header is sent.
+            let reqs = server.received_requests().await.unwrap();
+            assert!(reqs[0].headers.get("authorization").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn scribe_v2_parses_text() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"language_code":"ara","text":"مرحبا team","words":[]}),
+            ))
+            .mount(&server)
+            .await;
+        let p = scribe_v2_provider(&server, TranscriptLanguage::ArEn, true).unwrap();
+        let r = p.transcribe(vec![0.0; 1600], None).await.unwrap();
+        assert_eq!(r.text, "مرحبا team");
+        assert!(!r.is_partial);
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_string("nope")).mount(&server).await;
+        let p = scribe_v2_provider(&server, TranscriptLanguage::En, true).unwrap();
+        let err = p.transcribe(vec![0.0; 1600], None).await.unwrap_err();
+        assert_eq!(classify(&err), CloudErrorKind::Other);
+    }
+
+    #[tokio::test]
+    async fn scribe_v2_401_is_auth() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(
+                serde_json::json!({"detail":{"type":"authentication_error","message":KEY}}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let p = scribe_v2_provider(&server, TranscriptLanguage::En, true).unwrap();
+        let err = p.transcribe(vec![0.0; 1600], None).await.unwrap_err();
+        assert_eq!(classify(&err), CloudErrorKind::Auth);
+        assert_eq!(friendly_error(&err).unwrap(), "ElevenLabs rejected the API key");
+        assert!(!format!("{err:?}").contains(KEY));
+    }
+
+    #[tokio::test]
+    async fn consent_required_before_send() {
+        let server = MockServer::start().await;
+        let err = scribe_v2_provider(&server, TranscriptLanguage::En, false).err().unwrap();
+        assert!(err.contains("consent"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn elevenlabs_probe_uses_scribe_v2_over_http() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/speech-to-text"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": ""})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        probe_key(CloudKind::ElevenLabs, Some(server.uri()), KEY.into()).await.unwrap();
+        let body = multipart_text(&server.received_requests().await.unwrap()[0]);
+        assert!(body.contains("scribe_v2"), "{body}");
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(401)).mount(&server).await;
+        let err = probe_key(CloudKind::ElevenLabs, Some(server.uri()), KEY.into()).await.unwrap_err();
+        assert_eq!(err, "ElevenLabs rejected the API key");
     }
 }

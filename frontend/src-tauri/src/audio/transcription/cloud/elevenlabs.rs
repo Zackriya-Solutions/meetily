@@ -27,6 +27,8 @@ use super::super::provider::TranscriptionError;
 pub const PROVIDER_ID: &str = "elevenlabs";
 pub const DEFAULT_BASE_URL: &str = "https://api.elevenlabs.io";
 pub const LIVE_MODEL: &str = "scribe_v3_live";
+/// Post-meeting model, over HTTP (`POST /v1/speech-to-text`).
+pub const POST_MODEL: &str = "scribe_v2";
 
 const SAMPLE_RATE: usize = 16_000;
 /// Longest audio message: 1.0 s.
@@ -162,6 +164,31 @@ pub fn realtime_url(base: &str, language: TranscriptLanguage) -> String {
         TranscriptLanguage::ArEn => {}
     }
     url
+}
+
+/// Auth header name of the HTTP endpoint (the key is sent here only, never in a URL).
+pub const AUTH_HEADER: &str = "xi-api-key";
+
+/// Text fields of the `scribe_v2` multipart form (the `file` part is added by the caller).
+/// `language_code` only for a single language; mixed Arabic-English is auto-detected.
+pub fn form_fields(model: &str, language: TranscriptLanguage) -> Vec<(&'static str, String)> {
+    let mut f: Vec<(&'static str, String)> = vec![("model_id", model.to_string())];
+    match language {
+        TranscriptLanguage::En => f.push(("language_code", "en".into())),
+        TranscriptLanguage::Ar => f.push(("language_code", "ar".into())),
+        TranscriptLanguage::ArEn => {}
+    }
+    f
+}
+
+#[derive(serde::Deserialize)]
+struct SttResponse {
+    text: String,
+}
+
+/// The transcript of a `/v1/speech-to-text` response; `None` when the body has no `text`.
+pub fn parse_response(body: &[u8]) -> Option<String> {
+    serde_json::from_slice::<SttResponse>(body).ok().map(|r| r.text)
 }
 
 /// `"elevenlabs:<detail>"`, classified by `http::classify`: `401` -> Auth,
