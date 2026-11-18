@@ -52,6 +52,7 @@ mock.module('../../src/components/WhisperModelManager', () => ({ ModelManager: (
 mock.module('../../src/components/ParakeetModelManager', () => ({ ParakeetModelManager: () => null }));
 
 const { TranscriptSettings } = await import('../../src/components/TranscriptSettings');
+const { Switch } = await import('../../src/components/ui/switch');
 
 let renderer: ReactTestRenderer | undefined;
 async function render() {
@@ -97,6 +98,22 @@ describe('Transcription settings: engines, keys, consent', () => {
     expect(text()).toContain('After the meeting');
     expect(byLabel('select', 'Live engine')).toBeDefined();
     expect(byLabel('select', 'After the meeting engine')).toBeDefined();
+  });
+
+  test('the saved live default is a Settings switch, off unless turned on here', async () => {
+    const label = 'Start live transcription when recording starts';
+    const liveDefault = () => renderer!.root.findAllByType(Switch).find(s => s.props['aria-label'] === label)!;
+    engineSettings.liveStartsEnabled = false;
+    await render();
+    expect(text()).toContain(label);
+    expect(liveDefault().props.checked).toBe(false);
+
+    await act(async () => { await liveDefault().props.onCheckedChange(true); });
+    expect(engineSettings.liveStartsEnabled).toBe(true);
+    expect(liveDefault().props.checked).toBe(true);
+    await act(async () => { await liveDefault().props.onCheckedChange(false); });
+    expect(engineSettings.liveStartsEnabled).toBe(false);
+    expect(sent('save_engine_settings').map(c => c[1].settings.liveStartsEnabled)).toEqual([true, false]);
   });
 
   test('consent dialog blocks cloud selection until accepted', async () => {

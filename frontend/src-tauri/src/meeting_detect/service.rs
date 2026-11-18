@@ -414,6 +414,15 @@ impl Sources for RealSources {
     }
 }
 
+/// Live engine for a meeting started automatically: the saved default from
+/// Settings (off unless the user turned it on there). The live bar's
+/// pre-recording switch is a one-shot for manual starts only.
+fn auto_start_live_engine(
+    engine: &crate::audio::transcription::engine_selection::EngineSettings,
+) -> Option<crate::audio::transcription::engine_selection::EngineSelection> {
+    engine.live_starts_enabled.then(|| engine.live_engine.clone())
+}
+
 pub struct RealRecorder {
     pub app: tauri::AppHandle<tauri::Wry>,
 }
@@ -429,7 +438,7 @@ impl Recorder for RealRecorder {
         let pool = state.db_manager.pool();
         // Same defaults the frontend applies to a manual start.
         let engine = crate::audio::transcription::engine_selection::load_engine_settings(pool).await?;
-        let live_engine = engine.live_starts_enabled.then(|| engine.live_engine.clone());
+        let live_engine = auto_start_live_engine(&engine);
         let translation = if live_engine.is_some() {
             Some(
                 crate::translation::settings::load_translation_settings(pool)
@@ -542,6 +551,15 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
+
+    #[test]
+    fn auto_start_follows_the_saved_live_default() {
+        use crate::audio::transcription::engine_selection::EngineSettings;
+        let mut engine = EngineSettings::defaults();
+        assert_eq!(auto_start_live_engine(&engine), None, "off by default");
+        engine.live_starts_enabled = true;
+        assert_eq!(auto_start_live_engine(&engine), Some(engine.live_engine.clone()));
+    }
 
     const CHROME: &str = "com.google.Chrome";
     const MEET: &str = "Meet - abc-defg-hij - Google Chrome";

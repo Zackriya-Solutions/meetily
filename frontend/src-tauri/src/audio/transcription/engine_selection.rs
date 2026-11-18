@@ -428,6 +428,37 @@ mod tests {
         assert_eq!(s.cloud_consent.get("openai"), Some(&true));
     }
 
+    /// Version of the migration that resets the saved live default once.
+    const LIVE_OFF_MIGRATION: i64 = 20261119000000;
+
+    #[tokio::test]
+    async fn upgrade_resets_a_saved_live_default_to_off() {
+        // An install from before the reset: live was saved as on.
+        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        let migrator = sqlx::migrate!("./migrations");
+        for m in migrator.iter().filter(|m| m.version < LIVE_OFF_MIGRATION) {
+            sqlx::raw_sql(&m.sql).execute(&pool).await.unwrap();
+        }
+        let mut s = EngineSettings::defaults();
+        s.live_starts_enabled = true;
+        save_engine_settings(&pool, &s).await.unwrap();
+        assert!(load_with_legacy_language(&pool, None).await.unwrap().live_starts_enabled);
+
+        let later: Vec<_> = migrator.iter().filter(|m| m.version >= LIVE_OFF_MIGRATION).collect();
+        assert!(!later.is_empty(), "the reset migration exists");
+        for m in later {
+            sqlx::raw_sql(&m.sql).execute(&pool).await.unwrap();
+        }
+        let after = load_with_legacy_language(&pool, None).await.unwrap();
+        assert!(!after.live_starts_enabled, "every meeting starts with live off");
+        assert_eq!(after.live_engine, s.live_engine, "only the default switch is reset");
+
+        // Set again after the upgrade (Settings switch): kept.
+        s.live_starts_enabled = true;
+        save_engine_settings(&pool, &s).await.unwrap();
+        assert!(load_with_legacy_language(&pool, None).await.unwrap().live_starts_enabled);
+    }
+
     #[tokio::test]
     async fn round_trip_save_load() {
         let pool = pool().await;

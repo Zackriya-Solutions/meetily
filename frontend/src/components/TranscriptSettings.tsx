@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { Input } from './ui/input';
 import { Button } from './ui/button';
+import { Switch } from './ui/switch';
 import { ConsentDialog } from './ConsentDialog';
 import { ModelManager } from './WhisperModelManager';
 import { ParakeetModelManager } from './ParakeetModelManager';
@@ -280,6 +281,20 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                 <>
                     {section('liveEngine', 'Live transcription',
                         'Used while a meeting is being recorded.', 'Live engine', 'Live language')}
+                    <div className="mx-1 -mt-4 flex items-center justify-between gap-4 rounded-lg border p-3">
+                        <div>
+                            <div className="text-sm font-medium text-gray-900">Start live transcription when recording starts</div>
+                            <div className="text-sm text-gray-600">
+                                Off: every meeting starts without live transcription and you turn it on when you need it.
+                            </div>
+                        </div>
+                        <Switch
+                            aria-label="Start live transcription when recording starts"
+                            checked={settings.liveStartsEnabled}
+                            disabled={saving}
+                            onCheckedChange={(checked) => { void persist({ liveStartsEnabled: checked }); }}
+                        />
+                    </div>
                     {section('postMeetingEngine', 'After the meeting',
                         'Used when you transcribe a saved recording, automatically or by hand.',
                         'After the meeting engine', 'After the meeting language')}
