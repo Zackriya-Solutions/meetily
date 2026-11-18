@@ -293,6 +293,13 @@ struct Connection {
     partial_gate: Arc<std::sync::Mutex<bool>>,
 }
 
+/// Drop the open socket after a failure or a mismatch, with a Close frame.
+fn discard(slot: &mut Option<Connection>) {
+    if let Some(conn) = slot.take() {
+        conn.close_in_background();
+    }
+}
+
 fn gate_lock(gate: &std::sync::Mutex<bool>) -> std::sync::MutexGuard<'_, bool> {
     gate.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -369,12 +376,19 @@ impl Connection {
 
     /// Clear its partial and close this socket in the background (its
     /// uncommitted audio is dropped).
-    fn retire(mut self, partials: &broadcast::Sender<String>) {
+    fn retire(self, partials: &broadcast::Sender<String>) {
         {
             let mut open = gate_lock(&self.partial_gate);
             *open = false;
             let _ = partials.send(String::new());
         }
+        self.close_in_background();
+    }
+
+    /// Send a Close frame in the background (bounded by `CLOSE_TIMEOUT`); no
+    /// partial or event of this socket is used after this.
+    fn close_in_background(mut self) {
+        *gate_lock(&self.partial_gate) = false;
         // The reader stays until the close (it ends with the socket; the drop aborts it).
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
@@ -538,7 +552,7 @@ impl Inner {
             n
         } else {
             perf_debug!("elevenlabs live: streamed audio is not this segment's start; new socket");
-            *slot = None;
+            discard(slot);
             0
         }
     }
@@ -702,7 +716,7 @@ impl ScribeLiveSession {
             let outcome = match inner.exchange(&mut slot, part, part_streamed).await {
                 Err(Failure::Retry(_)) if !inner.closed.load(Ordering::SeqCst) => {
                     perf_debug!("elevenlabs live: transient failure, retrying on a new socket");
-                    *slot = None;
+                    discard(&mut slot);
                     inner.exchange(&mut slot, part, 0).await
                 }
                 other => other,
@@ -717,7 +731,7 @@ impl ScribeLiveSession {
                 Err(failure) => {
                     // Never reuse a socket after a failure: a late final would
                     // otherwise be taken as the next segment's text.
-                    *slot = None;
+                    discard(&mut slot);
                     // No final will replace this segment's partial: clear it.
                     let _ = inner.partials.send(String::new());
                     return Err(failure.into_error());
@@ -1687,6 +1701,97 @@ mod tests {
         assert!(partial < line);
         let last_partial = seen.iter().rev().find(|e| e.0 == PARTIAL_EVENT).unwrap();
         assert_eq!(last_partial.1["text"], "", "the partial line ends cleared");
+    }
+
+    /// A Scribe failure through the worker: the tap detaches and clears the
+    /// partial line, the server sees a Close frame, and the chunk goes to the
+    /// local fallback or, without one, becomes an untranscribed range.
+    async fn scribe_failure_through_the_worker(fallback_ready: bool) {
+        use crate::audio::recording_state::DeviceType;
+        use crate::audio::transcription::live_partials::{LiveSpeechFrame, PARTIAL_EVENT};
+        use crate::audio::transcription::worker::{
+            run_transcription_pipeline, EventSink, FallbackEngineFactory, FallbackGuard,
+        };
+        use crate::audio::AudioChunk;
+
+        #[derive(Clone)]
+        struct Sink(tokio::sync::mpsc::UnboundedSender<(String, serde_json::Value)>);
+        impl EventSink for Sink {
+            fn emit_json(&self, event: &str, payload: serde_json::Value) -> bool {
+                self.0.send((event.to_string(), payload)).is_ok()
+            }
+        }
+        struct Fallback(Option<TranscriptionEngine>);
+        #[async_trait::async_trait]
+        impl FallbackEngineFactory for Fallback {
+            async fn lock(&self) -> FallbackGuard {
+                Box::new(())
+            }
+            async fn build(&self, _: &EngineSelection) -> Result<TranscriptionEngine, String> {
+                self.0.clone().ok_or_else(|| "no fallback".into())
+            }
+        }
+
+        let mock = Mock::start(vec![Script::ErrorOnCommit("auth_error")], "seg").await;
+        let slot = LiveEngineSlot::new_off();
+        let (_provider, engine) = scribe_engine(&mock);
+        slot.set(LiveState::On { selection: scribe_selection(), engine }, 0.0).await;
+        let local = TranscriptionEngine::Provider(Arc::new(FakeProvider::new("fake-parakeet")));
+        let fallback = Fallback(fallback_ready.then_some(local));
+        let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (chunk_tx, chunk_rx) = tokio::sync::mpsc::unbounded_channel();
+        let translation = crate::translation::LiveTranslation::new(Arc::new(|| 0.0));
+        let handle = tokio::spawn(run_transcription_pipeline(
+            Sink(event_tx),
+            chunk_rx,
+            slot.clone(),
+            Arc::new(fallback),
+            translation,
+        ));
+        settle().await;
+
+        let seg = ramp(1, 16_000);
+        slot.tap().offer(LiveSpeechFrame { speech: 1, offset: 0, samples: seg[..8_000].to_vec() });
+        wait_until("the streamed frame", || mock.received.lock().unwrap().first().map_or(0, |m| m.len()) == 1).await;
+        assert!(slot.tap().is_active());
+        chunk_tx
+            .send(AudioChunk { data: seg.clone(), sample_rate: 16000, timestamp: 0.0, chunk_id: 0, device_type: DeviceType::Microphone })
+            .unwrap();
+        mock.wait_client_close(0).await;
+        drop(chunk_tx);
+        handle.await.unwrap();
+        let mut seen = Vec::new();
+        while let Ok(e) = events.try_recv() {
+            seen.push(e);
+        }
+
+        assert!(!slot.tap().is_active(), "the tap detached with the Scribe engine");
+        let last_partial = seen.iter().rev().find(|e| e.0 == PARTIAL_EVENT).expect("a partial clear");
+        assert_eq!(last_partial.1["text"], "");
+        assert_eq!(mock.accepted(), 1, "auth errors are not retried");
+        let updates: Vec<_> = seen.iter().filter(|e| e.0 == "transcript-update").collect();
+        if fallback_ready {
+            assert_eq!(slot.current().await.unwrap().0, scribe_selection().local_fallback());
+            assert_eq!(updates.len(), 1, "the chunk went to the local fallback");
+            assert!(slot.untranscribed_ranges(1.0).is_empty());
+        } else {
+            assert!(slot.current().await.is_none(), "live turned off without a local engine");
+            assert!(updates.is_empty());
+            assert_eq!(slot.untranscribed_ranges(1.0), vec![(0.0, 1.0)], "the chunk is a recorded gap");
+        }
+        for (_, payload) in &seen {
+            assert!(!payload.to_string().contains("elevenlabs:"), "{payload}");
+        }
+    }
+
+    #[tokio::test]
+    async fn scribe_failure_falls_back_to_the_local_engine() {
+        scribe_failure_through_the_worker(true).await;
+    }
+
+    #[tokio::test]
+    async fn scribe_failure_without_a_local_engine_records_the_gap() {
+        scribe_failure_through_the_worker(false).await;
     }
 
     // ----- No key or transcript text in Debug output, errors or logs -----
