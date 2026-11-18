@@ -273,11 +273,15 @@ impl CloudProvider {
             form = form.text(name, value);
         }
         form = form.part("file", file);
+        // Marked sensitive: never printed by a Debug of the request (defence in depth).
+        let mut key = reqwest::header::HeaderValue::from_str(&self.api_key)
+            .map_err(|_| http::status_error(self.kind, 401, None))?;
+        key.set_sensitive(true);
         let started = Instant::now();
         let response = self
             .client
             .post(url)
-            .header(elevenlabs::AUTH_HEADER, &self.api_key)
+            .header(elevenlabs::AUTH_HEADER, key)
             .multipart(form)
             .send()
             .await
