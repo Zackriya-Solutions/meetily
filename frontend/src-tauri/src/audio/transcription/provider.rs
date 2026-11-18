@@ -70,4 +70,8 @@ pub trait TranscriptionProvider: Send + Sync {
 
     /// Get the provider name (for logging/debugging)
     fn provider_name(&self) -> &'static str;
+
+    /// Release connections when the engine leaves the live slot (switch, off,
+    /// fallback). Must not block; a closed provider refuses further work.
+    fn shutdown(&self) {}
 }

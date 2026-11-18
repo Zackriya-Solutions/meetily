@@ -639,6 +639,7 @@ fn engine_display_name(provider: &str) -> &str {
         "deepgram" => "Deepgram",
         "openai" => "OpenAI",
         "speechmatics" => "Speechmatics",
+        "elevenlabs" => "ElevenLabs",
         "localWhisper" => "Whisper",
         "parakeet" => "Parakeet",
         other => other,

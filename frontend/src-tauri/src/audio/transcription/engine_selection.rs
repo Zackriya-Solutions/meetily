@@ -14,8 +14,8 @@ pub const PROVIDER_LOCAL_WHISPER: &str = "localWhisper";
 /// Selectable providers. Speechmatics has a key field but no adapter yet, so it
 /// is not selectable; it stays in CLOUD_PROVIDERS so any stored value is still
 /// gated by consent.
-const KNOWN_PROVIDERS: &[&str] = &["parakeet", "localWhisper", "deepgram", "openai", "custom-openai"];
-const CLOUD_PROVIDERS: &[&str] = &["deepgram", "openai", "speechmatics", "custom-openai"];
+const KNOWN_PROVIDERS: &[&str] = &["parakeet", "localWhisper", "deepgram", "openai", "custom-openai", "elevenlabs"];
+const CLOUD_PROVIDERS: &[&str] = &["deepgram", "openai", "speechmatics", "custom-openai", "elevenlabs"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -227,7 +227,8 @@ pub async fn save_engine_settings(pool: &SqlitePool, s: &EngineSettings) -> Resu
 
 /// Keys `set_cloud_consent` accepts: cloud transcription providers plus the
 /// translation consent (`translation::session::CLAUDE_TRANSLATION_CONSENT_KEY`).
-const CONSENT_KEYS: &[&str] = &["deepgram", "openai", "speechmatics", "custom-openai", "claude-translation"];
+const CONSENT_KEYS: &[&str] =
+    &["deepgram", "openai", "speechmatics", "custom-openai", "elevenlabs", "claude-translation"];
 
 /// Grant or withdraw one consent without touching the others.
 pub async fn set_cloud_consent(pool: &SqlitePool, key: &str, granted: bool) -> Result<(), String> {
@@ -340,6 +341,20 @@ mod tests {
         assert!(err.contains("Unknown transcription provider"), "{err}");
         // Still treated as cloud (consent gate) if an old value is ever read back.
         assert!(sel("speechmatics", "enhanced", TranscriptLanguage::Ar).is_cloud());
+    }
+
+    #[tokio::test]
+    async fn elevenlabs_is_a_selectable_cloud_provider_with_consent_key() {
+        for lang in [TranscriptLanguage::En, TranscriptLanguage::Ar, TranscriptLanguage::ArEn] {
+            let s = sel("elevenlabs", "scribe_v3_live", lang);
+            assert!(s.validate().is_ok());
+            assert!(s.is_cloud());
+        }
+        assert_eq!(sel("elevenlabs", "scribe_v3_live", TranscriptLanguage::En).local_fallback().provider, "parakeet");
+        let pool = pool().await;
+        set_cloud_consent(&pool, "elevenlabs", true).await.unwrap();
+        let consent = load_with_legacy_language(&pool, None).await.unwrap().cloud_consent;
+        assert_eq!(consent.get("elevenlabs"), Some(&true));
     }
 
     #[tokio::test]

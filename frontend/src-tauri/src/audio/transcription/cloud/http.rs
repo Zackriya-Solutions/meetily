@@ -86,6 +86,7 @@ pub fn provider_label(id: &str) -> &str {
         "deepgram" => "Deepgram",
         "openai" => "OpenAI",
         "custom-openai" => "Custom (OpenAI-compatible)",
+        "elevenlabs" => "ElevenLabs",
         "speechmatics" => "Speechmatics",
         other => other,
     }

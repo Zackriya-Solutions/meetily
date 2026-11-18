@@ -133,6 +133,11 @@ fn meetily_log_builder(
             out.finish(format_args!("{}", line))
         });
 
+    // tungstenite traces the WebSocket handshake with its headers (the
+    // ElevenLabs `xi-api-key`): only its warnings and errors are recorded.
+    let builder = builder
+        .level_for("tungstenite", log::LevelFilter::Warn)
+        .level_for("tokio_tungstenite", log::LevelFilter::Warn);
     if verbose {
         builder
             .level(log::LevelFilter::Info)

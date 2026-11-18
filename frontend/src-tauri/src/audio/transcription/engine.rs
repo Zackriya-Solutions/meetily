@@ -42,6 +42,26 @@ impl TranscriptionEngine {
         }
     }
 
+    /// Release the engine's connections (cloud sessions); local engines keep
+    /// their cached models. Non-blocking.
+    pub fn shutdown(&self) {
+        if let Self::Provider(provider) = self {
+            provider.shutdown();
+        }
+    }
+
+    /// True when both handles point at the same engine instance.
+    pub fn same_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Whisper(a), Self::Whisper(b)) => Arc::ptr_eq(a, b),
+            (Self::Parakeet(a), Self::Parakeet(b)) => Arc::ptr_eq(a, b),
+            (Self::Provider(a), Self::Provider(b)) => {
+                Arc::as_ptr(a) as *const () == Arc::as_ptr(b) as *const ()
+            }
+            _ => false,
+        }
+    }
+
     /// Get the provider name for logging
     pub fn provider_name(&self) -> &str {
         match self {
@@ -93,7 +113,7 @@ async fn load_cloud_credentials<R: Runtime>(
     let pool = state.db_manager.pool();
     let api_key = crate::database::repositories::setting::SettingsRepository::get_transcript_api_key(
         pool,
-        &selection.provider,
+        super::cloud::key_store_id(&selection.provider),
     )
     .await
     .map_err(|e| format!("Failed to read API key: {}", e))?;

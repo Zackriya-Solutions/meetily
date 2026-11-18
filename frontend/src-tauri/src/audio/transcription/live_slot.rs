@@ -98,12 +98,20 @@ impl LiveEngineSlot {
     /// so a backlog queued before an Off switch is still covered. The
     /// parameter is recorded in the engine change history (`engine_changes`).
     pub async fn set(&self, next: LiveState, at_audio_time: f64) {
-        let mut state = self.state.write().await;
-        self.apply(&mut state, next, at_audio_time);
+        let retired = {
+            let mut state = self.state.write().await;
+            self.apply(&mut state, next, at_audio_time)
+        };
+        // Outside the lock: a worker snapshot may still finish its chunk.
+        if let Some(engine) = retired {
+            engine.shutdown();
+        }
     }
 
-    /// Store `next` and record it; the caller holds the write lock.
-    fn apply(&self, state: &mut LiveState, next: LiveState, at_audio_time: f64) {
+    /// Store `next` and record it; the caller holds the write lock. Returns the
+    /// engine that left the slot (to shut down once the lock is released), or
+    /// `None` when there was none or the same engine was set again.
+    fn apply(&self, state: &mut LiveState, next: LiveState, at_audio_time: f64) -> Option<TranscriptionEngine> {
         let selection = match &next {
             LiveState::On { selection, .. } => {
                 if !selection.is_cloud() {
@@ -122,7 +130,12 @@ impl LiveEngineSlot {
             next.is_on(),
             at_audio_time
         );
-        *state = next;
+        let previous = std::mem::replace(state, next);
+        match (previous, &*state) {
+            (LiveState::On { engine: old, .. }, LiveState::On { engine: new, .. }) if old.same_as(new) => None,
+            (LiveState::On { engine: old, .. }, _) => Some(old),
+            (LiveState::Off, _) => None,
+        }
     }
 
     /// Worker fallback: replace the state only if the slot still holds
@@ -134,10 +147,14 @@ impl LiveEngineSlot {
         next: LiveState,
         at_audio_time: f64,
     ) -> bool {
-        let mut state = self.state.write().await;
-        let matches = matches!(&*state, LiveState::On { selection, .. } if selection == expected);
-        if matches {
-            self.apply(&mut state, next, at_audio_time);
+        let (matches, retired) = {
+            let mut state = self.state.write().await;
+            let matches = matches!(&*state, LiveState::On { selection, .. } if selection == expected);
+            let retired = if matches { self.apply(&mut state, next, at_audio_time) } else { None };
+            (matches, retired)
+        };
+        if let Some(engine) = retired {
+            engine.shutdown();
         }
         matches
     }

@@ -1,0 +1,1044 @@
+// audio/transcription/cloud/elevenlabs.rs
+//
+// ElevenLabs Scribe v3 Live over one persistent WebSocket per live engine
+// selection. Each VAD segment is sent as <= 1 s base64 PCM messages with one
+// manual commit (an intermediate commit every <= 25 s for long segments), then
+// the committed text is awaited. Never logs the key, audio or transcript text.
+
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use futures_util::stream::SplitSink;
+use futures_util::{SinkExt, StreamExt};
+use tokio::net::TcpStream;
+use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::{self, Message};
+use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
+
+use super::super::engine_selection::TranscriptLanguage;
+use super::super::provider::TranscriptionError;
+
+pub const PROVIDER_ID: &str = "elevenlabs";
+pub const DEFAULT_BASE_URL: &str = "https://api.elevenlabs.io";
+pub const LIVE_MODEL: &str = "scribe_v3_live";
+
+const SAMPLE_RATE: usize = 16_000;
+/// Longest audio message: 1.0 s.
+const MAX_MESSAGE_SAMPLES: usize = SAMPLE_RATE;
+/// Longest audio per commit: the server auto-commits at ~36 s.
+const MAX_COMMIT_SAMPLES: usize = 25 * SAMPLE_RATE;
+/// Wait for the committed text after a commit.
+pub const FINAL_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const PARTIALS_CAPACITY: usize = 64;
+
+/// One rustls config for every `wss` connect: tokio-tungstenite would otherwise
+/// reload the OS root certificates (a blocking keychain read) on each reconnect.
+static TLS_CONFIG: tokio::sync::OnceCell<Arc<rustls::ClientConfig>> = tokio::sync::OnceCell::const_new();
+
+fn build_tls_config() -> Option<Arc<rustls::ClientConfig>> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    if roots.is_empty() {
+        return None;
+    }
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Some(Arc::new(config))
+}
+
+/// The shared TLS config, built once on a blocking thread.
+async fn tls_config() -> Option<Arc<rustls::ClientConfig>> {
+    TLS_CONFIG
+        .get_or_try_init(|| async {
+            tokio::task::spawn_blocking(build_tls_config).await.ok().flatten().ok_or(())
+        })
+        .await
+        .ok()
+        .cloned()
+}
+
+/// Split `len` samples into the fewest equal parts of at most `max` samples
+/// (60 s -> 3 x 20 s), so no part is a tiny tail commit.
+fn part_len(len: usize, max: usize) -> usize {
+    let parts = len.div_ceil(max).max(1);
+    len.div_ceil(parts).max(1)
+}
+
+/// What a server message means to the session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerEvent {
+    SessionStarted,
+    Partial(String),
+    Committed(String),
+    /// Warnings and message types the session can ignore.
+    Warning,
+    Error { kind: ScribeErrorKind },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScribeErrorKind {
+    Auth,
+    /// The committed audio held no speech: an empty result, not a failure.
+    InsufficientAudio,
+    /// Retry once on a new connection, then the worker's fallback rules.
+    Transient,
+    /// Not retryable (bad input, terms not accepted).
+    Rejected,
+}
+
+/// `{"message_type":"input_audio_chunk","audio_base_64":..,"commit":..,"sample_rate":16000}`
+/// with the samples as 16-bit little-endian mono PCM.
+pub fn encode_audio_message(pcm16k: &[f32], commit: bool) -> String {
+    let mut pcm = Vec::with_capacity(pcm16k.len() * 2);
+    for &s in pcm16k {
+        // Same conversion as the WAV encoder used by the HTTP engines.
+        let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
+        pcm.extend_from_slice(&v.to_le_bytes());
+    }
+    serde_json::json!({
+        "message_type": "input_audio_chunk",
+        "audio_base_64": base64::engine::general_purpose::STANDARD.encode(pcm),
+        "commit": commit,
+        "sample_rate": SAMPLE_RATE,
+    })
+    .to_string()
+}
+
+pub fn parse_server_message(text: &str) -> ServerEvent {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+        return ServerEvent::Warning;
+    };
+    let text_field = || v.get("text").and_then(|t| t.as_str()).unwrap_or_default().to_string();
+    let error = |kind| ServerEvent::Error { kind };
+    match v.get("message_type").and_then(|t| t.as_str()).unwrap_or_default() {
+        "session_started" => ServerEvent::SessionStarted,
+        "partial_transcript" => ServerEvent::Partial(text_field()),
+        "committed_transcript" | "committed_transcript_with_timestamps" => {
+            ServerEvent::Committed(text_field())
+        }
+        "auth_error" => error(ScribeErrorKind::Auth),
+        "insufficient_audio_activity" => error(ScribeErrorKind::InsufficientAudio),
+        "quota_exceeded" | "rate_limited" | "resource_exhausted" | "transcriber_error"
+        | "queue_overflow" | "session_time_limit_exceeded" | "commit_throttled" | "error" => {
+            error(ScribeErrorKind::Transient)
+        }
+        "input_error" | "invalid_request" | "chunk_size_exceeded" | "unaccepted_terms" => {
+            error(ScribeErrorKind::Rejected)
+        }
+        // "warning" and message types added later are ignored.
+        _ => ServerEvent::Warning,
+    }
+}
+
+/// Realtime endpoint for `base` (`https`/`http` become `wss`/`ws`). Mixed
+/// Arabic-English sends no `language_code` (auto-detect).
+pub fn realtime_url(base: &str, language: TranscriptLanguage) -> String {
+    let base = base.trim().trim_end_matches('/');
+    let base = if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        base.to_string()
+    };
+    let mut url = format!(
+        "{base}/v1/speech-to-text/realtime?model_id={LIVE_MODEL}&audio_format=pcm_16000&commit_strategy=manual"
+    );
+    match language {
+        TranscriptLanguage::En => url.push_str("&language_code=en"),
+        TranscriptLanguage::Ar => url.push_str("&language_code=ar"),
+        TranscriptLanguage::ArEn => {}
+    }
+    url
+}
+
+/// `"elevenlabs:<detail>"`, classified by `http::classify`: `401` -> Auth,
+/// `network`/`timeout` -> Transient, anything else -> Other.
+fn error(detail: &str) -> TranscriptionError {
+    TranscriptionError::EngineFailed(format!("{PROVIDER_ID}:{detail}"))
+}
+
+fn auth_error() -> TranscriptionError {
+    error("401")
+}
+fn network_error() -> TranscriptionError {
+    error("network")
+}
+fn timeout_error() -> TranscriptionError {
+    error("timeout")
+}
+fn rejected_error() -> TranscriptionError {
+    error("rejected")
+}
+fn closed_error() -> TranscriptionError {
+    error("closed")
+}
+
+/// A failed exchange: `Retry` gets one new connection, `Fail` does not.
+enum Failure {
+    Retry(TranscriptionError),
+    Fail(TranscriptionError),
+}
+
+impl Failure {
+    fn into_error(self) -> TranscriptionError {
+        match self {
+            Failure::Retry(e) | Failure::Fail(e) => e,
+        }
+    }
+}
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+enum Incoming {
+    Event(ServerEvent),
+    Closed,
+}
+
+/// One open socket: the write half plus the reader task that forwards
+/// non-partial events (partials go straight to the broadcast channel).
+struct Connection {
+    sink: SplitSink<Socket, Message>,
+    events: mpsc::UnboundedReceiver<Incoming>,
+    alive: Arc<AtomicBool>,
+    reader: JoinHandle<()>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+impl Connection {
+    /// Send `pcm` as <= 1 s messages; `commit` marks the last one.
+    async fn send_audio(&mut self, pcm: &[f32], commit: bool) -> Result<(), Failure> {
+        let count = pcm.chunks(MAX_MESSAGE_SAMPLES).count();
+        for (i, chunk) in pcm.chunks(MAX_MESSAGE_SAMPLES).enumerate() {
+            let msg = encode_audio_message(chunk, commit && i + 1 == count);
+            match tokio::time::timeout(SEND_TIMEOUT, self.sink.send(Message::Text(msg.into()))).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return Err(Failure::Retry(network_error())),
+                // A stalled network: no second 10 s wait here (the worker retries once).
+                Err(_) => return Err(Failure::Fail(timeout_error())),
+            }
+        }
+        Ok(())
+    }
+
+    /// Wait for the committed text of the commit just sent.
+    async fn await_final(&mut self, timeout: Duration) -> Result<String, Failure> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            match tokio::time::timeout_at(deadline, self.events.recv()).await {
+                // Left to the worker's retry: a second wait here could stall the queue.
+                Err(_) => return Err(Failure::Fail(timeout_error())),
+                Ok(None) | Ok(Some(Incoming::Closed)) => return Err(Failure::Retry(network_error())),
+                Ok(Some(Incoming::Event(event))) => match event {
+                    ServerEvent::Committed(text) => return Ok(text),
+                    ServerEvent::SessionStarted | ServerEvent::Warning | ServerEvent::Partial(_) => {}
+                    ServerEvent::Error { kind } => {
+                        return match kind {
+                            ScribeErrorKind::Auth => Err(Failure::Fail(auth_error())),
+                            ScribeErrorKind::InsufficientAudio => Ok(String::new()),
+                            ScribeErrorKind::Transient => Err(Failure::Retry(network_error())),
+                            ScribeErrorKind::Rejected => Err(Failure::Fail(rejected_error())),
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    /// Drop events left from earlier exchanges; false when the socket is gone.
+    fn drain_stale(&mut self) -> bool {
+        while let Ok(incoming) = self.events.try_recv() {
+            if matches!(incoming, Incoming::Closed) {
+                return false;
+            }
+        }
+        self.alive.load(Ordering::SeqCst)
+    }
+}
+
+struct Inner {
+    api_key: String,
+    language: TranscriptLanguage,
+    base_url: String,
+    final_timeout: Duration,
+    /// Set once by `close`/`shutdown`: the session never reconnects after it.
+    closed: AtomicBool,
+    /// Held for a whole exchange: finals carry no segment id, so segments
+    /// must not interleave on the socket.
+    conn: Mutex<Option<Connection>>,
+    partials: broadcast::Sender<String>,
+}
+
+impl Inner {
+    fn ensure_open(&self) -> Result<(), TranscriptionError> {
+        if self.closed.load(Ordering::SeqCst) {
+            Err(closed_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn connect(&self) -> Result<Connection, Failure> {
+        let url = realtime_url(&self.base_url, self.language);
+        let connector = if url.starts_with("wss://") {
+            let config = tls_config().await.ok_or(Failure::Fail(network_error()))?;
+            Some(Connector::Rustls(config))
+        } else {
+            None
+        };
+        let mut request = url.into_client_request().map_err(|_| Failure::Fail(rejected_error()))?;
+        let key = HeaderValue::from_str(&self.api_key).map_err(|_| Failure::Fail(auth_error()))?;
+        request.headers_mut().insert("xi-api-key", key);
+        let connect = tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector);
+        let socket = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
+            // A stalled network: no second 10 s wait here (the worker retries once).
+            Err(_) => return Err(Failure::Fail(timeout_error())),
+            Ok(Err(tungstenite::Error::Http(response))) => {
+                let status = response.status().as_u16();
+                perf_debug!("elevenlabs live handshake refused status={}", status);
+                return Err(match status {
+                    401 | 403 => Failure::Fail(auth_error()),
+                    429 | 500..=599 => Failure::Retry(network_error()),
+                    _ => Failure::Fail(rejected_error()),
+                });
+            }
+            Ok(Err(_)) => return Err(Failure::Retry(network_error())),
+            Ok(Ok((socket, _response))) => socket,
+        };
+        perf_debug!("elevenlabs live socket connected");
+
+        let (sink, mut stream) = socket.split();
+        let (tx, events) = mpsc::unbounded_channel();
+        let alive = Arc::new(AtomicBool::new(true));
+        let reader_alive = alive.clone();
+        let partials = self.partials.clone();
+        let reader = tokio::spawn(async move {
+            while let Some(message) = stream.next().await {
+                match message {
+                    Ok(Message::Text(text)) => match parse_server_message(text.as_str()) {
+                        // No receiver is fine: partials are optional.
+                        ServerEvent::Partial(partial) => {
+                            let _ = partials.send(partial);
+                        }
+                        event => {
+                            if tx.send(Incoming::Event(event)).is_err() {
+                                break;
+                            }
+                        }
+                    },
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            // Idle close (no audio for ~15 s) lands here; the next segment reconnects.
+            reader_alive.store(false, Ordering::SeqCst);
+            let _ = tx.send(Incoming::Closed);
+        });
+        Ok(Connection { sink, events, alive, reader })
+    }
+
+    /// The open connection, reconnecting when there is none or it was closed.
+    async fn ready<'a>(&self, slot: &'a mut Option<Connection>) -> Result<&'a mut Connection, Failure> {
+        if let Some(conn) = slot.as_mut() {
+            if !conn.drain_stale() {
+                *slot = None;
+            }
+        }
+        if slot.is_none() {
+            *slot = Some(self.connect().await?);
+        }
+        Ok(slot.as_mut().expect("connection just set"))
+    }
+
+    /// Send one <= 25 s part with a commit and wait for its text.
+    async fn exchange(&self, slot: &mut Option<Connection>, part: &[f32]) -> Result<String, Failure> {
+        let conn = self.ready(slot).await?;
+        conn.send_audio(part, true).await?;
+        conn.await_final(self.final_timeout).await
+    }
+
+    async fn close_connection(&self) {
+        let conn = self.conn.lock().await.take();
+        if let Some(mut conn) = conn {
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, conn.sink.close()).await;
+            perf_debug!("elevenlabs live socket closed");
+        }
+    }
+}
+
+/// One live Scribe session: the socket is opened lazily and reopened on
+/// demand. Deliberately no derived Debug (holds the API key).
+pub struct ScribeLiveSession {
+    inner: Arc<Inner>,
+}
+
+impl fmt::Debug for ScribeLiveSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScribeLiveSession")
+            .field("language", &self.inner.language)
+            .field("closed", &self.inner.closed.load(Ordering::SeqCst))
+            .finish_non_exhaustive()
+    }
+}
+
+impl ScribeLiveSession {
+    pub fn new(api_key: String, language: TranscriptLanguage, base_url: String) -> Self {
+        Self::with_final_timeout(api_key, language, base_url, FINAL_TIMEOUT)
+    }
+
+    pub(crate) fn with_final_timeout(
+        api_key: String,
+        language: TranscriptLanguage,
+        base_url: String,
+        final_timeout: Duration,
+    ) -> Self {
+        let (partials, _) = broadcast::channel(PARTIALS_CAPACITY);
+        Self {
+            inner: Arc::new(Inner {
+                api_key,
+                language,
+                base_url,
+                final_timeout,
+                closed: AtomicBool::new(false),
+                conn: Mutex::new(None),
+                partials,
+            }),
+        }
+    }
+
+    /// Transcribe one VAD segment: <= 1 s messages, a commit after each of the
+    /// fewest equal <= 25 s parts, the committed texts joined with a space. A transient socket
+    /// or server failure gets one retry of the failed part on a new connection.
+    pub async fn transcribe_segment(&self, pcm16k: &[f32]) -> Result<String, TranscriptionError> {
+        let inner = &self.inner;
+        inner.ensure_open()?;
+        let mut slot = inner.conn.lock().await;
+        let mut texts: Vec<String> = Vec::new();
+        for part in pcm16k.chunks(part_len(pcm16k.len(), MAX_COMMIT_SAMPLES)) {
+            inner.ensure_open()?;
+            let outcome = match inner.exchange(&mut slot, part).await {
+                Err(Failure::Retry(_)) if !inner.closed.load(Ordering::SeqCst) => {
+                    perf_debug!("elevenlabs live: transient failure, retrying on a new socket");
+                    *slot = None;
+                    inner.exchange(&mut slot, part).await
+                }
+                other => other,
+            };
+            match outcome {
+                Ok(text) => {
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        texts.push(text.to_string());
+                    }
+                }
+                Err(failure) => {
+                    // Never reuse a socket after a failure: a late final would
+                    // otherwise be taken as the next segment's text.
+                    *slot = None;
+                    return Err(failure.into_error());
+                }
+            }
+        }
+        Ok(texts.join(" "))
+    }
+
+    /// Stream audio without committing (partials only; the commit comes with
+    /// the next `transcribe_segment`).
+    pub async fn push_frames(&self, pcm16k: &[f32]) -> Result<(), TranscriptionError> {
+        let inner = &self.inner;
+        inner.ensure_open()?;
+        if pcm16k.is_empty() {
+            return Ok(());
+        }
+        let mut slot = inner.conn.lock().await;
+        // Closed while waiting for the lock: never reopen.
+        inner.ensure_open()?;
+        let conn = inner.ready(&mut slot).await.map_err(Failure::into_error)?;
+        if let Err(failure) = conn.send_audio(pcm16k, false).await {
+            *slot = None;
+            return Err(failure.into_error());
+        }
+        Ok(())
+    }
+
+    pub fn subscribe_partials(&self) -> broadcast::Receiver<String> {
+        self.inner.partials.subscribe()
+    }
+
+    /// Close the socket (after any segment in flight) and refuse further work.
+    pub async fn close(&self) {
+        self.inner.closed.store(true, Ordering::SeqCst);
+        self.inner.close_connection().await;
+    }
+
+    /// Non-blocking `close` for engine swaps: the close runs on a tokio task.
+    /// Without a runtime the socket closes when the session is dropped.
+    pub fn shutdown(&self) {
+        self.inner.closed.store(true, Ordering::SeqCst);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let inner = self.inner.clone();
+            handle.spawn(async move { inner.close_connection().await });
+        }
+    }
+
+    #[cfg(test)]
+    async fn is_connected(&self) -> bool {
+        match self.inner.conn.lock().await.as_ref() {
+            Some(conn) => conn.alive.load(Ordering::SeqCst),
+            None => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{classify, CloudErrorKind, CloudKind, CloudProvider};
+    use super::*;
+    use crate::audio::transcription::engine::TranscriptionEngine;
+    use crate::audio::transcription::engine_selection::EngineSelection;
+    use crate::audio::transcription::live_slot::test_support::FakeProvider;
+    use crate::audio::transcription::live_slot::{LiveEngineSlot, LiveState};
+    use crate::audio::transcription::provider::TranscriptionProvider;
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex as StdMutex;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+    use tokio_tungstenite::tungstenite::http;
+    use tokio_tungstenite::tungstenite::Message;
+
+    const KEY: &str = "xi-SECRET-scribe-key-42";
+
+    /// Server behaviour for one connection.
+    #[derive(Clone, Copy)]
+    enum Script {
+        /// Answer every commit with `committed_transcript` "<prefix><n>".
+        Normal,
+        /// Like Normal, then close the socket after this many commits (idle close).
+        CloseAfter(usize),
+        /// Like Normal, but answer each commit after this many milliseconds.
+        Delayed(u64),
+        /// Answer a commit with an error message of this type.
+        ErrorOnCommit(&'static str),
+        /// Never answer.
+        Silent,
+        /// Refuse the WebSocket handshake with this HTTP status.
+        Reject(u16),
+    }
+
+    #[derive(Clone)]
+    struct Mock {
+        url: String,
+        accepted: Arc<AtomicUsize>,
+        received: Arc<StdMutex<Vec<Vec<serde_json::Value>>>>,
+        requests: Arc<StdMutex<Vec<(String, Option<String>)>>>,
+        client_closed: Arc<StdMutex<Vec<bool>>>,
+    }
+
+    impl Mock {
+        async fn start(script: Vec<Script>, prefix: &'static str) -> Mock {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let mock = Mock {
+                url,
+                accepted: Arc::new(AtomicUsize::new(0)),
+                received: Arc::new(StdMutex::new(Vec::new())),
+                requests: Arc::new(StdMutex::new(Vec::new())),
+                client_closed: Arc::new(StdMutex::new(Vec::new())),
+            };
+            let commits = Arc::new(AtomicUsize::new(0));
+            let m = mock.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else { return };
+                    let idx = m.accepted.fetch_add(1, Ordering::SeqCst);
+                    let script = script.get(idx).copied().unwrap_or(Script::Normal);
+                    m.received.lock().unwrap().push(Vec::new());
+                    m.client_closed.lock().unwrap().push(false);
+                    let m = m.clone();
+                    let commits = commits.clone();
+                    tokio::spawn(async move { m.serve(stream, idx, script, prefix, commits).await });
+                }
+            });
+            mock
+        }
+
+        async fn serve(
+            &self,
+            stream: tokio::net::TcpStream,
+            idx: usize,
+            script: Script,
+            prefix: &'static str,
+            commits: Arc<AtomicUsize>,
+        ) {
+            let requests = self.requests.clone();
+            let callback = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+                let key = req.headers().get("xi-api-key").map(|v| v.to_str().unwrap().to_string());
+                requests.lock().unwrap().push((req.uri().to_string(), key));
+                if let Script::Reject(code) = script {
+                    return Err(http::Response::builder().status(code).body(None).unwrap());
+                }
+                Ok(resp)
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, callback).await else { return };
+            let started = r#"{"message_type":"session_started","session_id":"s"}"#;
+            let _ = ws.send(Message::Text(started.into())).await;
+            let mut on_this_conn = 0usize;
+            while let Some(msg) = ws.next().await {
+                match msg {
+                    Ok(Message::Text(t)) => {
+                        let v: serde_json::Value = serde_json::from_str(t.as_str()).unwrap();
+                        let commit = v["commit"].as_bool().unwrap_or(false);
+                        self.received.lock().unwrap()[idx].push(v);
+                        if !commit {
+                            continue;
+                        }
+                        on_this_conn += 1;
+                        let committed = || {
+                            let n = commits.fetch_add(1, Ordering::SeqCst) + 1;
+                            serde_json::json!({"message_type":"committed_transcript","text":format!("{prefix}{n}")})
+                                .to_string()
+                        };
+                        match script {
+                            Script::Normal => {
+                                let _ = ws.send(Message::Text(committed().into())).await;
+                            }
+                            Script::CloseAfter(n) => {
+                                let _ = ws.send(Message::Text(committed().into())).await;
+                                if on_this_conn >= n {
+                                    let _ = ws.close(None).await;
+                                }
+                            }
+                            Script::ErrorOnCommit(kind) => {
+                                let e = serde_json::json!({"message_type":kind,"error":"mock error"}).to_string();
+                                let _ = ws.send(Message::Text(e.into())).await;
+                            }
+                            Script::Delayed(ms) => {
+                                tokio::time::sleep(Duration::from_millis(ms)).await;
+                                let _ = ws.send(Message::Text(committed().into())).await;
+                            }
+                            Script::Silent | Script::Reject(_) => {}
+                        }
+                    }
+                    Ok(Message::Close(_)) => {
+                        self.client_closed.lock().unwrap()[idx] = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+
+        fn accepted(&self) -> usize {
+            self.accepted.load(Ordering::SeqCst)
+        }
+
+        fn messages(&self, conn: usize) -> Vec<serde_json::Value> {
+            self.received.lock().unwrap()[conn].clone()
+        }
+
+        fn commit_flags(&self, conn: usize) -> Vec<bool> {
+            self.messages(conn).iter().map(|m| m["commit"].as_bool().unwrap()).collect()
+        }
+
+        async fn wait_client_close(&self, conn: usize) {
+            for _ in 0..200 {
+                if self.client_closed.lock().unwrap().get(conn).copied().unwrap_or(false) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("client never closed connection {conn}");
+        }
+    }
+
+    fn speech(secs: f32) -> Vec<f32> {
+        vec![0.1f32; (secs * SAMPLE_RATE as f32) as usize]
+    }
+
+    fn session(mock: &Mock) -> ScribeLiveSession {
+        ScribeLiveSession::new(KEY.into(), TranscriptLanguage::En, mock.url.clone())
+    }
+
+    fn decoded_len(msg: &serde_json::Value) -> usize {
+        base64::engine::general_purpose::STANDARD
+            .decode(msg["audio_base_64"].as_str().unwrap())
+            .unwrap()
+            .len()
+    }
+
+    #[test]
+    fn encodes_pcm16_base64_with_commit_flag() {
+        let msg = encode_audio_message(&[0.0, 1.0, -1.0, 0.5, 2.0], true);
+        let v: serde_json::Value = serde_json::from_str(&msg).unwrap();
+        assert_eq!(v["message_type"], "input_audio_chunk");
+        assert_eq!(v["commit"], true);
+        assert_eq!(v["sample_rate"], 16000);
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(v["audio_base_64"].as_str().unwrap())
+            .unwrap();
+        let samples: Vec<i16> = bytes.chunks(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        assert_eq!(samples, vec![0, 32767, -32767, 16384, 32767]);
+
+        let v: serde_json::Value = serde_json::from_str(&encode_audio_message(&[0.0], false)).unwrap();
+        assert_eq!(v["commit"], false);
+    }
+
+    #[test]
+    fn url_per_language() {
+        let base = "wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=scribe_v3_live&audio_format=pcm_16000&commit_strategy=manual";
+        assert_eq!(realtime_url(DEFAULT_BASE_URL, TranscriptLanguage::En), format!("{base}&language_code=en"));
+        assert_eq!(realtime_url(DEFAULT_BASE_URL, TranscriptLanguage::Ar), format!("{base}&language_code=ar"));
+        assert_eq!(realtime_url(DEFAULT_BASE_URL, TranscriptLanguage::ArEn), base);
+        assert_eq!(realtime_url("wss://api.elevenlabs.io/", TranscriptLanguage::ArEn), base);
+        assert_eq!(
+            realtime_url("http://127.0.0.1:9", TranscriptLanguage::ArEn),
+            "ws://127.0.0.1:9/v1/speech-to-text/realtime?model_id=scribe_v3_live&audio_format=pcm_16000&commit_strategy=manual"
+        );
+    }
+
+    #[test]
+    fn parses_server_messages() {
+        let p = |s: &str| parse_server_message(s);
+        assert_eq!(p(r#"{"message_type":"session_started","session_id":"x"}"#), ServerEvent::SessionStarted);
+        assert_eq!(p(r#"{"message_type":"partial_transcript","text":"hel"}"#), ServerEvent::Partial("hel".into()));
+        assert_eq!(p(r#"{"message_type":"committed_transcript","text":"hello"}"#), ServerEvent::Committed("hello".into()));
+        assert_eq!(
+            p(r#"{"message_type":"committed_transcript_with_timestamps","text":"hi","words":[]}"#),
+            ServerEvent::Committed("hi".into())
+        );
+        assert_eq!(p(r#"{"message_type":"warning","warning":"w"}"#), ServerEvent::Warning);
+        let err = |kind| ServerEvent::Error { kind };
+        assert_eq!(p(r#"{"message_type":"auth_error","error":"e"}"#), err(ScribeErrorKind::Auth));
+        assert_eq!(
+            p(r#"{"message_type":"insufficient_audio_activity","error":"e"}"#),
+            err(ScribeErrorKind::InsufficientAudio)
+        );
+        for t in [
+            "quota_exceeded", "rate_limited", "resource_exhausted", "transcriber_error", "queue_overflow",
+            "session_time_limit_exceeded", "commit_throttled", "error",
+        ] {
+            let m = serde_json::json!({"message_type": t, "error": "e"}).to_string();
+            assert_eq!(p(&m), err(ScribeErrorKind::Transient), "{t}");
+        }
+        for t in ["input_error", "invalid_request", "chunk_size_exceeded", "unaccepted_terms"] {
+            let m = serde_json::json!({"message_type": t, "error": "e"}).to_string();
+            assert_eq!(p(&m), err(ScribeErrorKind::Rejected), "{t}");
+        }
+        assert_eq!(p("not json"), ServerEvent::Warning);
+        assert_eq!(p(r#"{"message_type":"something_new"}"#), ServerEvent::Warning);
+    }
+
+    #[tokio::test]
+    async fn segment_split_into_le_1s_messages_with_single_commit() {
+        let mock = Mock::start(vec![Script::Normal], "seg").await;
+        let s = session(&mock);
+        assert_eq!(s.transcribe_segment(&speech(2.5)).await.unwrap(), "seg1");
+        let msgs = mock.messages(0);
+        assert_eq!(msgs.iter().map(decoded_len).collect::<Vec<_>>(), vec![32_000, 32_000, 16_000]);
+        assert_eq!(mock.commit_flags(0), vec![false, false, true]);
+        for m in &msgs {
+            assert_eq!(m["message_type"], "input_audio_chunk");
+            assert_eq!(m["sample_rate"], 16000);
+        }
+        // The key travels only in the header, never in the URL.
+        let (uri, key) = mock.requests.lock().unwrap()[0].clone();
+        assert_eq!(key.as_deref(), Some(KEY));
+        assert!(!uri.contains(KEY));
+        assert!(uri.contains("model_id=scribe_v3_live") && uri.contains("language_code=en"), "{uri}");
+        // The socket stays open for the next segment.
+        assert_eq!(s.transcribe_segment(&speech(0.5)).await.unwrap(), "seg2");
+        assert_eq!(mock.accepted(), 1);
+    }
+
+    #[tokio::test]
+    async fn long_segment_gets_intermediate_commits_and_joined_text() {
+        let mock = Mock::start(vec![Script::Normal], "part").await;
+        let s = session(&mock);
+        assert_eq!(s.transcribe_segment(&speech(60.0)).await.unwrap(), "part1 part2 part3");
+        let flags = mock.commit_flags(0);
+        assert_eq!(flags.len(), 60);
+        let commits: Vec<usize> = flags.iter().enumerate().filter(|(_, c)| **c).map(|(i, _)| i).collect();
+        // Fewest equal parts of <= 25 s: 3 x 20 s.
+        assert_eq!(commits, vec![19, 39, 59]);
+        assert!(mock.messages(0).iter().all(|m| decoded_len(m) <= 32_000));
+    }
+
+    #[test]
+    fn long_segments_split_into_equal_parts_without_a_tiny_tail() {
+        let max = MAX_COMMIT_SAMPLES;
+        assert_eq!(part_len(16_000, max), 16_000);
+        assert_eq!(part_len(max, max), max);
+        // 25.2 s -> 2 x 12.6 s, not 25 s + 0.2 s.
+        assert_eq!(part_len(403_200, max), 201_600);
+        assert_eq!(part_len(60 * 16_000, max), 20 * 16_000);
+        assert_eq!(part_len(0, max), 1);
+    }
+
+    #[tokio::test]
+    async fn server_idle_close_reconnects_on_next_segment() {
+        let mock = Mock::start(vec![Script::CloseAfter(1), Script::Normal], "seg").await;
+        let s = session(&mock);
+        assert_eq!(s.transcribe_segment(&speech(1.5)).await.unwrap(), "seg1");
+        for _ in 0..200 {
+            if !s.is_connected().await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!s.is_connected().await, "server close noticed");
+        assert_eq!(s.transcribe_segment(&speech(1.5)).await.unwrap(), "seg2");
+        assert_eq!(mock.accepted(), 2);
+        // Nothing lost or sent twice: each segment went whole to one connection.
+        assert_eq!(mock.commit_flags(0), vec![false, true]);
+        assert_eq!(mock.commit_flags(1), vec![false, true]);
+    }
+
+    #[tokio::test]
+    async fn auth_error_maps_to_auth() {
+        let mock = Mock::start(vec![Script::ErrorOnCommit("auth_error")], "seg").await;
+        let err = session(&mock).transcribe_segment(&speech(1.0)).await.unwrap_err();
+        assert_eq!(classify(&err), CloudErrorKind::Auth);
+        assert_eq!(mock.accepted(), 1, "auth errors are not retried");
+
+        let mock = Mock::start(vec![Script::Reject(401)], "seg").await;
+        let err = session(&mock).transcribe_segment(&speech(1.0)).await.unwrap_err();
+        assert_eq!(classify(&err), CloudErrorKind::Auth);
+        assert_eq!(mock.accepted(), 1);
+    }
+
+    #[tokio::test]
+    async fn insufficient_audio_activity_is_empty_text() {
+        let mock = Mock::start(vec![Script::ErrorOnCommit("insufficient_audio_activity")], "seg").await;
+        let s = session(&mock);
+        assert_eq!(s.transcribe_segment(&speech(1.0)).await.unwrap(), "");
+        assert_eq!(mock.accepted(), 1);
+    }
+
+    #[tokio::test]
+    async fn quota_error_is_transient_and_retried_once_with_reconnect() {
+        let mock = Mock::start(vec![Script::ErrorOnCommit("quota_exceeded"), Script::Normal], "seg").await;
+        let s = session(&mock);
+        assert_eq!(s.transcribe_segment(&speech(2.0)).await.unwrap(), "seg1");
+        assert_eq!(mock.accepted(), 2);
+        assert_eq!(mock.commit_flags(1), vec![false, true], "whole segment re-sent on the new socket");
+
+        let mock = Mock::start(
+            vec![Script::ErrorOnCommit("quota_exceeded"), Script::ErrorOnCommit("rate_limited"), Script::Normal],
+            "seg",
+        )
+        .await;
+        let err = session(&mock).transcribe_segment(&speech(1.0)).await.unwrap_err();
+        assert_eq!(classify(&err), CloudErrorKind::Transient);
+        assert_eq!(mock.accepted(), 2, "exactly one retry");
+    }
+
+    #[tokio::test]
+    async fn final_timeout_is_transient() {
+        let mock = Mock::start(vec![Script::Silent, Script::Normal], "seg").await;
+        let s = ScribeLiveSession::with_final_timeout(
+            KEY.into(),
+            TranscriptLanguage::En,
+            mock.url.clone(),
+            Duration::from_millis(300),
+        );
+        let err = s.transcribe_segment(&speech(1.0)).await.unwrap_err();
+        assert_eq!(classify(&err), CloudErrorKind::Transient);
+        assert_eq!(mock.accepted(), 1, "a timeout is left to the worker's retry");
+        // The stale socket is dropped: a late final can't land on the next segment.
+        assert_eq!(s.transcribe_segment(&speech(1.0)).await.unwrap(), "seg1");
+        assert_eq!(mock.accepted(), 2);
+    }
+
+    fn scribe_selection() -> EngineSelection {
+        EngineSelection {
+            provider: PROVIDER_ID.into(),
+            model: LIVE_MODEL.into(),
+            language: TranscriptLanguage::En,
+        }
+    }
+
+    fn scribe_engine(mock: &Mock) -> (Arc<CloudProvider>, TranscriptionEngine) {
+        let p = Arc::new(
+            CloudProvider::new(
+                CloudKind::ElevenLabs,
+                Some(mock.url.clone()),
+                KEY.into(),
+                LIVE_MODEL.into(),
+                TranscriptLanguage::En,
+                true,
+            )
+            .unwrap(),
+        );
+        (p.clone(), TranscriptionEngine::Provider(p))
+    }
+
+    #[tokio::test]
+    async fn switching_engine_closes_session() {
+        let mock = Mock::start(vec![], "seg").await;
+        let slot = LiveEngineSlot::new_off();
+        let (provider, engine) = scribe_engine(&mock);
+        slot.set(LiveState::On { selection: scribe_selection(), engine }, 0.0).await;
+        // A worker snapshot taken before the switch.
+        let (_, snapshot) = slot.current().await.unwrap();
+        assert_eq!(provider.transcribe(speech(1.0), None).await.unwrap().text, "seg1");
+
+        let deepgram = EngineSelection { provider: "deepgram".into(), model: "nova-3".into(), language: TranscriptLanguage::En };
+        let fake = TranscriptionEngine::Provider(Arc::new(FakeProvider::new("fake")));
+        slot.set(LiveState::On { selection: deepgram, engine: fake }, 1.0).await;
+        mock.wait_client_close(0).await;
+
+        // A stale snapshot can't reopen the closed session.
+        let TranscriptionEngine::Provider(stale) = snapshot else { panic!("provider engine") };
+        let err = stale.transcribe(speech(1.0), None).await.unwrap_err();
+        assert_eq!(classify(&err), CloudErrorKind::Other);
+        assert_eq!(mock.accepted(), 1);
+
+        // Switching back builds a fresh session; turning live off closes it.
+        let (provider2, engine2) = scribe_engine(&mock);
+        slot.set(LiveState::On { selection: scribe_selection(), engine: engine2 }, 2.0).await;
+        assert_eq!(provider2.transcribe(speech(1.0), None).await.unwrap().text, "seg2");
+        assert_eq!(mock.accepted(), 2);
+        slot.set(LiveState::Off, 3.0).await;
+        mock.wait_client_close(1).await;
+    }
+
+    #[tokio::test]
+    async fn switching_mid_segment_finishes_the_segment_then_closes() {
+        let mock = Mock::start(vec![Script::Delayed(300)], "seg").await;
+        let slot = LiveEngineSlot::new_off();
+        let (_provider, engine) = scribe_engine(&mock);
+        slot.set(LiveState::On { selection: scribe_selection(), engine }, 0.0).await;
+        let (_, snapshot) = slot.current().await.unwrap();
+        let TranscriptionEngine::Provider(worker_engine) = snapshot else { panic!("provider engine") };
+        let in_flight = tokio::spawn(async move { worker_engine.transcribe(speech(1.0), None).await });
+        // Switch once the commit is on the server, while the final is pending.
+        for _ in 0..200 {
+            let committed = mock.received.lock().unwrap().first().is_some_and(|m| m.iter().any(|v| v["commit"] == true));
+            if committed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let fake = TranscriptionEngine::Provider(Arc::new(FakeProvider::new("fake")));
+        let deepgram = EngineSelection { provider: "deepgram".into(), model: "nova-3".into(), language: TranscriptLanguage::En };
+        slot.set(LiveState::On { selection: deepgram, engine: fake }, 1.0).await;
+        assert_eq!(in_flight.await.unwrap().unwrap().text, "seg1", "the in-flight segment keeps its text");
+        mock.wait_client_close(0).await;
+        assert_eq!(mock.accepted(), 1);
+    }
+
+    #[tokio::test]
+    async fn re_setting_the_same_engine_keeps_it_open() {
+        let mock = Mock::start(vec![], "seg").await;
+        let slot = LiveEngineSlot::new_off();
+        let (provider, engine) = scribe_engine(&mock);
+        slot.set(LiveState::On { selection: scribe_selection(), engine: engine.clone() }, 0.0).await;
+        slot.set(LiveState::On { selection: scribe_selection(), engine }, 1.0).await;
+        assert_eq!(provider.transcribe(speech(1.0), None).await.unwrap().text, "seg1");
+    }
+
+    #[tokio::test]
+    async fn wss_connect_uses_tls_without_panicking() {
+        // A TCP peer that never speaks TLS: the rustls handshake must start
+        // (crypto provider resolved) and fail as a transient network error.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let s = ScribeLiveSession::new(KEY.into(), TranscriptLanguage::En, format!("wss://{addr}"));
+        let err = s.transcribe_segment(&speech(0.5)).await.unwrap_err();
+        assert_eq!(classify(&err), CloudErrorKind::Transient);
+    }
+
+    // ----- No key or transcript text in Debug output, errors or logs -----
+
+    /// Records what the app logger keeps: app_lib at any level, other crates at
+    /// Info and above (`meetily_log_builder`; tungstenite traces its handshake
+    /// headers, which the app pins at Info).
+    struct Capture(StdMutex<Vec<String>>);
+
+    impl log::Log for Capture {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record) {
+            if record.target().starts_with("app_lib") || record.level() <= log::Level::Info {
+                self.0.lock().unwrap().push(format!("{} {}", record.target(), record.args()));
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    fn capture() -> &'static Capture {
+        static CAPTURE: std::sync::OnceLock<&'static Capture> = std::sync::OnceLock::new();
+        CAPTURE.get_or_init(|| {
+            let c: &'static Capture = Box::leak(Box::new(Capture(StdMutex::new(Vec::new()))));
+            if log::set_logger(c).is_ok() {
+                log::set_max_level(log::LevelFilter::Trace);
+            }
+            c
+        })
+    }
+
+    #[tokio::test]
+    async fn api_key_never_in_debug_or_logs() {
+        let logs = capture();
+        const SECRET_TEXT: &str = "confidential-words-";
+        let mut errors = Vec::new();
+
+        let mock = Mock::start(
+            vec![Script::Normal, Script::ErrorOnCommit("quota_exceeded"), Script::ErrorOnCommit("auth_error")],
+            SECRET_TEXT,
+        )
+        .await;
+        let s = session(&mock);
+        let dbg = format!("{s:?}");
+        assert!(!dbg.contains(KEY), "{dbg}");
+        assert!(s.transcribe_segment(&speech(1.0)).await.unwrap().starts_with(SECRET_TEXT));
+        s.close().await;
+        let s = session(&mock);
+        errors.push(s.transcribe_segment(&speech(1.0)).await.unwrap_err());
+
+        let mock = Mock::start(vec![Script::Reject(401)], SECRET_TEXT).await;
+        errors.push(session(&mock).transcribe_segment(&speech(1.0)).await.unwrap_err());
+        let mock = Mock::start(vec![Script::Silent], SECRET_TEXT).await;
+        let s = ScribeLiveSession::with_final_timeout(KEY.into(), TranscriptLanguage::En, mock.url.clone(), Duration::from_millis(100));
+        errors.push(s.transcribe_segment(&speech(1.0)).await.unwrap_err());
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let s = ScribeLiveSession::new(KEY.into(), TranscriptLanguage::En, format!("ws://127.0.0.1:{port}"));
+        errors.push(s.transcribe_segment(&speech(1.0)).await.unwrap_err());
+
+        assert_eq!(errors.len(), 4);
+        for e in &errors {
+            assert!(!e.to_string().contains(KEY), "{e}");
+            assert!(!format!("{e:?}").contains(KEY), "{e:?}");
+        }
+        let lines = logs.0.lock().unwrap().clone();
+        for line in lines {
+            assert!(!line.contains(KEY), "key in log: {line}");
+            assert!(!line.contains(SECRET_TEXT), "transcript in log: {line}");
+        }
+    }
+}

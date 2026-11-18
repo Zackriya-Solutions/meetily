@@ -5,6 +5,7 @@
 // into the existing `TranscriptionProvider` trait.
 
 pub mod deepgram;
+pub mod elevenlabs;
 pub mod openai;
 pub mod custom;
 pub mod http;
@@ -26,6 +27,16 @@ pub enum CloudKind {
     Deepgram,
     OpenAi,
     CustomOpenAi,
+    ElevenLabs,
+}
+
+/// Provider id -> key-store id for `SettingsRepository::{get,save}_transcript_api_key`
+/// (the ElevenLabs key column predates the provider id and is keyed `elevenLabs`).
+pub fn key_store_id(provider: &str) -> &str {
+    match provider {
+        elevenlabs::PROVIDER_ID => "elevenLabs",
+        other => other,
+    }
 }
 
 impl CloudKind {
@@ -34,6 +45,7 @@ impl CloudKind {
             "deepgram" => Some(Self::Deepgram),
             "openai" => Some(Self::OpenAi),
             custom::PROVIDER_ID => Some(Self::CustomOpenAi),
+            elevenlabs::PROVIDER_ID => Some(Self::ElevenLabs),
             _ => None,
         }
     }
@@ -44,6 +56,7 @@ impl CloudKind {
             Self::Deepgram => "deepgram",
             Self::OpenAi => "openai",
             Self::CustomOpenAi => custom::PROVIDER_ID,
+            Self::ElevenLabs => elevenlabs::PROVIDER_ID,
         }
     }
 
@@ -53,6 +66,7 @@ impl CloudKind {
             Self::OpenAi => openai::DEFAULT_BASE_URL,
             // No default: the user's endpoint is required (see `from_selection_with_base`).
             Self::CustomOpenAi => "",
+            Self::ElevenLabs => elevenlabs::DEFAULT_BASE_URL,
         }
     }
 
@@ -61,6 +75,7 @@ impl CloudKind {
             Self::Deepgram => deepgram::DEFAULT_MODEL,
             Self::OpenAi => openai::DEFAULT_MODEL,
             Self::CustomOpenAi => custom::FALLBACK_MODEL,
+            Self::ElevenLabs => elevenlabs::LIVE_MODEL,
         }
     }
 }
@@ -73,6 +88,8 @@ pub struct CloudProvider {
     api_key: String,
     model: String,
     language: TranscriptLanguage,
+    /// The live Scribe session (model `scribe_v3_live`), one per engine selection.
+    scribe: Option<elevenlabs::ScribeLiveSession>,
 }
 
 impl CloudProvider {
@@ -95,6 +112,14 @@ impl CloudProvider {
         if api_key.trim().is_empty() {
             return Err(format!("No API key is set for {}.", kind.as_str()));
         }
+        let base_url = base_url
+            .unwrap_or_else(|| kind.default_base_url().to_string())
+            .trim_end_matches('/')
+            .to_string();
+        let api_key = api_key.trim().to_string();
+        let scribe = (kind == CloudKind::ElevenLabs && model == elevenlabs::LIVE_MODEL).then(|| {
+            elevenlabs::ScribeLiveSession::new(api_key.clone(), language, base_url.clone())
+        });
         Ok(Self {
             kind,
             client: if kind == CloudKind::CustomOpenAi {
@@ -103,13 +128,11 @@ impl CloudProvider {
             } else {
                 http::build_client()?
             },
-            base_url: base_url
-                .unwrap_or_else(|| kind.default_base_url().to_string())
-                .trim_end_matches('/')
-                .to_string(),
-            api_key: api_key.trim().to_string(),
+            base_url,
+            api_key,
             model,
             language,
+            scribe,
         })
     }
 
@@ -248,10 +271,28 @@ impl TranscriptionProvider for CloudProvider {
         audio: Vec<f32>,
         _language: Option<String>,
     ) -> Result<TranscriptResult, TranscriptionError> {
-        let wav = encode_wav_16k_mono(&audio);
         match self.kind {
-            CloudKind::Deepgram => self.transcribe_deepgram(wav).await,
-            CloudKind::OpenAi | CloudKind::CustomOpenAi => self.transcribe_openai(wav).await,
+            CloudKind::Deepgram => self.transcribe_deepgram(encode_wav_16k_mono(&audio)).await,
+            CloudKind::OpenAi | CloudKind::CustomOpenAi => {
+                self.transcribe_openai(encode_wav_16k_mono(&audio)).await
+            }
+            CloudKind::ElevenLabs => match &self.scribe {
+                Some(session) => {
+                    let text = session.transcribe_segment(&audio).await?;
+                    Ok(TranscriptResult { text, confidence: None, is_partial: false })
+                }
+                // Post-meeting `scribe_v2` (HTTP) is not wired yet.
+                None => Err(TranscriptionError::EngineFailed(format!(
+                    "{}:unsupported_model",
+                    self.kind.as_str()
+                ))),
+            },
+        }
+    }
+
+    fn shutdown(&self) {
+        if let Some(session) = &self.scribe {
+            session.shutdown();
         }
     }
 
@@ -268,6 +309,7 @@ impl TranscriptionProvider for CloudProvider {
             CloudKind::Deepgram => "Deepgram (cloud)",
             CloudKind::OpenAi => "OpenAI (cloud)",
             CloudKind::CustomOpenAi => "Custom (OpenAI-compatible) (cloud)",
+            CloudKind::ElevenLabs => "ElevenLabs (cloud)",
         }
     }
 }
@@ -585,6 +627,27 @@ mod tests {
         let err = openai_provider(&server, TranscriptLanguage::En)
             .transcribe(vec![0.0; 1600], None).await.unwrap_err();
         assert_eq!(classify(&err), CloudErrorKind::Other);
+    }
+
+    #[test]
+    fn elevenlabs_selection_ids_and_key_store_id() {
+        assert_eq!(CloudKind::from_provider_id("elevenlabs"), Some(CloudKind::ElevenLabs));
+        assert_eq!(CloudKind::ElevenLabs.as_str(), "elevenlabs");
+        assert_eq!(key_store_id("elevenlabs"), "elevenLabs");
+        assert_eq!(key_store_id("deepgram"), "deepgram");
+        let sel = EngineSelection {
+            provider: "elevenlabs".into(),
+            model: "scribe_v3_live".into(),
+            language: TranscriptLanguage::ArEn,
+        };
+        let p = CloudProvider::from_selection(&sel, KEY.into(), true).unwrap();
+        assert_eq!(p.provider_name(), "ElevenLabs (cloud)");
+        assert!(p.scribe.is_some());
+        assert!(CloudProvider::from_selection(&sel, KEY.into(), false).is_err());
+        assert_eq!(
+            friendly_error(&TranscriptionError::EngineFailed("elevenlabs:401".into())).unwrap(),
+            "ElevenLabs rejected the API key"
+        );
     }
 
     #[test]

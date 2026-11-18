@@ -112,6 +112,12 @@ tokio-util = "0.7"  # Utilities for tokio including CancellationToken
 async-trait = "0.1"  # Trait abstraction for async methods
 
 reqwest = { version = "0.11", features = ["blocking", "multipart", "json", "stream"] }
+# ElevenLabs Scribe live transcription (WebSocket over rustls, OS trust store)
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
+base64 = "0.22"
+# Already in the tree (updater); direct so the Scribe socket can reuse one TLS config.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8"
 
 # crossbeam
 crossbeam = "0.8.4"
