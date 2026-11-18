@@ -610,8 +610,12 @@ impl Inner {
     /// drops the socket and starts the back-off).
     async fn push_on_open(&self, slot: &mut Option<Connection>, speech: u64, pcm: &[f32]) -> Result<(), TranscriptionError> {
         let Some(conn) = slot.as_mut() else { return Ok(()) };
-        if let Err(failure) = conn.send_audio_within(pcm, false, PUSH_SEND_TIMEOUT).await {
-            *slot = None;
+        // One deadline for the whole push (a merged batch is several messages).
+        let sent = tokio::time::timeout(PUSH_SEND_TIMEOUT, conn.send_audio_within(pcm, false, PUSH_SEND_TIMEOUT))
+            .await
+            .unwrap_or(Err(Failure::Fail(timeout_error())));
+        if let Err(failure) = sent {
+            discard(slot);
             self.start_push_backoff();
             return Err(failure.into_error());
         }
