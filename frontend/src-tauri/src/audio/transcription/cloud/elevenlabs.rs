@@ -123,6 +123,10 @@ pub enum ServerEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScribeErrorKind {
     Auth,
+    /// The account is out of credit: not retried, shown as "quota exceeded".
+    Quota,
+    /// Too many requests or commits: one retry, then the worker's rate-limit rules.
+    RateLimited,
     /// The committed audio held no speech: an empty result, not a failure.
     InsufficientAudio,
     /// Retry once on a new connection, then the worker's fallback rules.
@@ -163,10 +167,10 @@ pub fn parse_server_message(text: &str) -> ServerEvent {
         }
         "auth_error" => error(ScribeErrorKind::Auth),
         "insufficient_audio_activity" => error(ScribeErrorKind::InsufficientAudio),
-        "quota_exceeded" | "rate_limited" | "resource_exhausted" | "transcriber_error"
-        | "queue_overflow" | "session_time_limit_exceeded" | "commit_throttled" | "error" => {
-            error(ScribeErrorKind::Transient)
-        }
+        "quota_exceeded" => error(ScribeErrorKind::Quota),
+        "rate_limited" | "commit_throttled" => error(ScribeErrorKind::RateLimited),
+        "resource_exhausted" | "transcriber_error" | "queue_overflow" | "session_time_limit_exceeded"
+        | "error" => error(ScribeErrorKind::Transient),
         "input_error" | "invalid_request" | "chunk_size_exceeded" | "unaccepted_terms" => {
             error(ScribeErrorKind::Rejected)
         }
@@ -223,7 +227,8 @@ pub fn parse_response(body: &[u8]) -> Option<String> {
 }
 
 /// `"elevenlabs:<detail>"`, classified by `http::classify`: `401` -> Auth,
-/// `network`/`timeout` -> Transient, anything else -> Other.
+/// `429` -> RateLimited, `quota` -> QuotaExceeded, `network`/`timeout` ->
+/// Transient, anything else -> Other.
 fn error(detail: &str) -> TranscriptionError {
     TranscriptionError::EngineFailed(format!("{PROVIDER_ID}:{detail}"))
 }
@@ -233,6 +238,12 @@ fn auth_error() -> TranscriptionError {
 }
 fn network_error() -> TranscriptionError {
     error("network")
+}
+fn quota_error() -> TranscriptionError {
+    error("quota")
+}
+fn rate_limited_error() -> TranscriptionError {
+    error("429")
 }
 fn timeout_error() -> TranscriptionError {
     error("timeout")
@@ -327,6 +338,8 @@ impl Connection {
                     ServerEvent::Error { kind } => {
                         return match kind {
                             ScribeErrorKind::Auth => Err(Failure::Fail(auth_error())),
+                            ScribeErrorKind::Quota => Err(Failure::Fail(quota_error())),
+                            ScribeErrorKind::RateLimited => Err(Failure::Retry(rate_limited_error())),
                             ScribeErrorKind::InsufficientAudio => Ok(String::new()),
                             ScribeErrorKind::Transient => Err(Failure::Retry(network_error())),
                             ScribeErrorKind::Rejected => Err(Failure::Fail(rejected_error())),
@@ -425,7 +438,8 @@ impl Inner {
                 perf_debug!("elevenlabs live handshake refused status={}", status);
                 return Err(match status {
                     401 | 403 => Failure::Fail(auth_error()),
-                    429 | 500..=599 => Failure::Retry(network_error()),
+                    429 => Failure::Retry(rate_limited_error()),
+                    500..=599 => Failure::Retry(network_error()),
                     _ => Failure::Fail(rejected_error()),
                 });
             }
@@ -1036,9 +1050,13 @@ mod tests {
             p(r#"{"message_type":"insufficient_audio_activity","error":"e"}"#),
             err(ScribeErrorKind::InsufficientAudio)
         );
+        assert_eq!(p(r#"{"message_type":"quota_exceeded","error":"e"}"#), err(ScribeErrorKind::Quota));
+        for t in ["rate_limited", "commit_throttled"] {
+            let m = serde_json::json!({"message_type": t, "error": "e"}).to_string();
+            assert_eq!(p(&m), err(ScribeErrorKind::RateLimited), "{t}");
+        }
         for t in [
-            "quota_exceeded", "rate_limited", "resource_exhausted", "transcriber_error", "queue_overflow",
-            "session_time_limit_exceeded", "commit_throttled", "error",
+            "resource_exhausted", "transcriber_error", "queue_overflow", "session_time_limit_exceeded", "error",
         ] {
             let m = serde_json::json!({"message_type": t, "error": "e"}).to_string();
             assert_eq!(p(&m), err(ScribeErrorKind::Transient), "{t}");
@@ -1138,15 +1156,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quota_error_is_transient_and_retried_once_with_reconnect() {
+    async fn quota_error_is_not_retried_and_says_quota() {
         let mock = Mock::start(vec![Script::ErrorOnCommit("quota_exceeded"), Script::Normal], "seg").await;
+        let err = session(&mock).transcribe_segment(&speech(1.0)).await.unwrap_err();
+        assert_eq!(classify(&err), CloudErrorKind::QuotaExceeded);
+        assert_eq!(mock.accepted(), 1, "an exhausted quota is not retried");
+
+        let mock = Mock::start(vec![Script::ErrorOnCommit("commit_throttled"), Script::Normal], "seg").await;
+        let s = session(&mock);
+        assert_eq!(s.transcribe_segment(&speech(1.0)).await.unwrap(), "seg1", "a throttle gets the retry");
+        assert_eq!(mock.accepted(), 2);
+        let mock = Mock::start(vec![Script::ErrorOnCommit("rate_limited"), Script::ErrorOnCommit("rate_limited")], "seg").await;
+        let err = session(&mock).transcribe_segment(&speech(1.0)).await.unwrap_err();
+        assert!(matches!(classify(&err), CloudErrorKind::RateLimited { .. }), "{err}");
+    }
+
+    #[tokio::test]
+    async fn transient_error_is_retried_once_with_reconnect() {
+        let mock = Mock::start(vec![Script::ErrorOnCommit("transcriber_error"), Script::Normal], "seg").await;
         let s = session(&mock);
         assert_eq!(s.transcribe_segment(&speech(2.0)).await.unwrap(), "seg1");
         assert_eq!(mock.accepted(), 2);
         assert_eq!(mock.commit_flags(1), vec![false, true], "whole segment re-sent on the new socket");
 
         let mock = Mock::start(
-            vec![Script::ErrorOnCommit("quota_exceeded"), Script::ErrorOnCommit("rate_limited"), Script::Normal],
+            vec![Script::ErrorOnCommit("transcriber_error"), Script::ErrorOnCommit("queue_overflow"), Script::Normal],
             "seg",
         )
         .await;
@@ -1354,7 +1388,7 @@ mod tests {
 
     #[tokio::test]
     async fn retry_after_streamed_frames_resends_the_whole_part() {
-        let mock = Mock::start(vec![Script::ErrorOnCommit("quota_exceeded"), Script::Normal], "seg").await;
+        let mock = Mock::start(vec![Script::ErrorOnCommit("transcriber_error"), Script::Normal], "seg").await;
         let s = session(&mock);
         let seg = ramp(1, 24_000);
         s.push_frames(1, 0, &seg[..16_000]).await.unwrap();

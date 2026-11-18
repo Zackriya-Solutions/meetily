@@ -17,6 +17,8 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 pub enum CloudErrorKind {
     Auth,
     RateLimited { retry_after_ms: Option<u64> },
+    /// The account is out of credit (ElevenLabs `quota_exceeded`): not retried.
+    QuotaExceeded,
     Transient,
     Other,
 }
@@ -71,6 +73,7 @@ pub fn classify(error: &TranscriptionError) -> CloudErrorKind {
         Some("429") => CloudErrorKind::RateLimited {
             retry_after_ms: parts.next().and_then(|v| v.parse().ok()),
         },
+        Some("quota") => CloudErrorKind::QuotaExceeded,
         Some("timeout") | Some("network") => CloudErrorKind::Transient,
         Some(code) => match code.parse::<u16>() {
             Ok(c) if (500..600).contains(&c) => CloudErrorKind::Transient,
@@ -101,6 +104,7 @@ pub fn friendly_message(provider: &str, kind: CloudErrorKind) -> String {
         CloudErrorKind::RateLimited { .. } => {
             format!("{} rate limit reached \u{2014} try again shortly", name)
         }
+        CloudErrorKind::QuotaExceeded => format!("{} quota exceeded", name),
         CloudErrorKind::Transient => format!("Couldn't reach {}", name),
         CloudErrorKind::Other => format!("{} couldn't transcribe the audio", name),
     }
@@ -149,6 +153,13 @@ mod tests {
         );
         assert_eq!(friendly_message("deepgram", CloudErrorKind::Transient), "Couldn't reach Deepgram");
         assert_eq!(friendly_message("openai", CloudErrorKind::Other), "OpenAI couldn't transcribe the audio");
+    }
+
+    #[test]
+    fn quota_is_its_own_kind_with_a_clear_message() {
+        let e = TranscriptionError::EngineFailed("elevenlabs:quota".into());
+        assert_eq!(classify(&e), CloudErrorKind::QuotaExceeded);
+        assert_eq!(friendly_error(&e).unwrap(), "ElevenLabs quota exceeded");
     }
 
     #[test]

@@ -247,7 +247,8 @@ impl From<CloudErrorKind> for FailureKind {
             CloudErrorKind::Auth => Self::Auth,
             CloudErrorKind::RateLimited { .. } => Self::RateLimit,
             CloudErrorKind::Transient => Self::Network,
-            CloudErrorKind::Other => Self::Other,
+            // The wire enum is unchanged; the detail text says "quota exceeded".
+            CloudErrorKind::QuotaExceeded | CloudErrorKind::Other => Self::Other,
         }
     }
 }
@@ -358,7 +359,10 @@ async fn transcribe_with_retry(
             Err(error) => {
                 let kind = classify(&error);
                 attempt += 1;
-                if !retries || attempt > 1 || kind == CloudErrorKind::Auth {
+                if !retries
+                    || attempt > 1
+                    || matches!(kind, CloudErrorKind::Auth | CloudErrorKind::QuotaExceeded)
+                {
                     warn!("Segment {} failed ({:?}) after {} attempt(s)", index, kind, attempt);
                     return Err(SegmentFailure {
                         segment: index,

@@ -650,7 +650,7 @@ fn cloud_retry_wait(kind: CloudErrorKind) -> Option<Duration> {
                 .unwrap_or(RATE_LIMIT_DEFAULT_WAIT)
                 .min(RATE_LIMIT_MAX_WAIT),
         ),
-        CloudErrorKind::Auth | CloudErrorKind::Other => None,
+        CloudErrorKind::Auth | CloudErrorKind::QuotaExceeded | CloudErrorKind::Other => None,
     }
 }
 
@@ -674,6 +674,7 @@ fn cloud_failure_reason(kind: CloudErrorKind, provider: &str) -> String {
     match kind {
         CloudErrorKind::Auth => format!("{} rejected the API key.", name),
         CloudErrorKind::RateLimited { .. } => format!("{} is rate limiting requests.", name),
+        CloudErrorKind::QuotaExceeded => format!("{} quota exceeded.", name),
         CloudErrorKind::Transient => format!("Lost connection to {}.", name),
         CloudErrorKind::Other => format!("{} could not transcribe the audio.", name),
     }
@@ -834,7 +835,8 @@ async fn transcribe_live_chunk<S: EventSink>(
                 "Local fallback {} {} unavailable: {}",
                 fallback_selection.provider, fallback_selection.model, init_error
             );
-            if matches!(kind, CloudErrorKind::Auth) || repeated {
+            // Neither a rejected key nor an exhausted quota recovers mid-meeting.
+            if matches!(kind, CloudErrorKind::Auth | CloudErrorKind::QuotaExceeded) || repeated {
                 // Circuit breaker: stop calling the cloud for this selection.
                 // Following chunks are dropped (ranges) by the live-off path.
                 // Compare-and-swap under the lock, so a user switch still wins.
@@ -1646,6 +1648,37 @@ fn format_recording_time(seconds: f64) -> String {
             assert!(pos("live-transcription-changed") < pos("transcript-update"));
             assert!(events_named(&seen, "transcription-error").is_empty());
             assert_no_raw_cloud_errors(&seen);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn quota_exceeded_is_named_not_retried_and_falls_back() {
+            let provider = ScriptedProvider::always_failing(
+                "elevenlabs",
+                TranscriptionError::EngineFailed("elevenlabs:quota".into()),
+            );
+            let calls = provider.calls.clone();
+            let scribe = EngineSelection {
+                provider: "elevenlabs".into(),
+                model: "scribe_v3_live".into(),
+                language: TranscriptLanguage::En,
+            };
+            let slot = LiveEngineSlot::new_off();
+            slot.set(
+                LiveState::On { selection: scribe.clone(), engine: TranscriptionEngine::Provider(Arc::new(provider)) },
+                0.0,
+            )
+            .await;
+            let (whisper, _hints) = fake_whisper();
+            let mut h = Harness::start_with(slot.clone(), Arc::new(FakeFallback::ready(whisper)));
+            h.send_and_wait(0).await;
+            let seen = h.finish_all().await;
+
+            assert_eq!(calls.lock().unwrap().len(), 1, "an exhausted quota is not retried");
+            let warnings = events_named(&seen, "transcription-warning");
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0]["message"], "ElevenLabs quota exceeded. Switched to Parakeet.");
+            assert_eq!(slot.current().await.unwrap().0, scribe.local_fallback());
+            assert!(!seen.iter().any(|(_, p)| p.to_string().contains("elevenlabs:")));
         }
 
         #[tokio::test(start_paused = true)]
