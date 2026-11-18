@@ -10,6 +10,8 @@ import {
   CLAUDE_TRANSLATION_CONSENT_TEXT,
   cloudConsentText,
   loadCustomSttSettings,
+  markLiveEngineChosen,
+  shortEngineLabel,
   providerDisplayName,
   type CustomSttSettings,
   cloudKeyPresence,
@@ -48,6 +50,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   [PROVIDER_PARAKEET]: 'Parakeet',
   [PROVIDER_LOCAL_WHISPER]: 'Local Whisper',
   deepgram: 'Deepgram',
+  elevenlabs: 'ElevenLabs',
   openai: 'OpenAI',
   speechmatics: 'Speechmatics',
   'custom-openai': 'Custom (OpenAI-compatible)',
@@ -59,6 +62,8 @@ const optionKey = (s: Pick<EngineSelection, 'provider' | 'model'>) => `${s.provi
 const shortModel = (model: string) =>
   model.replace(/^ggml-/, '').replace(/\.bin$/, '').replace(/-q\d+_\d+$/, '');
 const optionLabel = (s: Pick<EngineSelection, 'provider' | 'model'>) => {
+  const short = shortEngineLabel(s);
+  if (short) return short;
   const name = PROVIDER_LABELS[s.provider] ?? s.provider;
   return s.provider === PROVIDER_PARAKEET ? name : `${name} · ${shortModel(s.model)}`;
 };
@@ -273,6 +278,7 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
     setSelection(next);
     try {
       await updateEngineSettings({ liveEngine: next });
+      markLiveEngineChosen();
     } catch (error) {
       console.error('Failed to save live engine:', error);
     }

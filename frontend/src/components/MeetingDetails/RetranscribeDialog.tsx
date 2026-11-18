@@ -26,6 +26,7 @@ import {
   PROVIDER_PARAKEET,
   cloudKeyPresence,
   engineChoices,
+  engineDisplayName,
   loadCustomSttSettings,
   type CustomSttSettings,
   getEngineSettings,
@@ -38,6 +39,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   [PROVIDER_PARAKEET]: 'Parakeet',
   [PROVIDER_LOCAL_WHISPER]: 'Local Whisper',
   deepgram: 'Deepgram',
+  elevenlabs: 'ElevenLabs',
   openai: 'OpenAI',
   speechmatics: 'Speechmatics',
   'custom-openai': 'Custom (OpenAI-compatible)',
@@ -45,7 +47,7 @@ const PROVIDER_LABELS: Record<string, string> = {
 const LANGUAGE_ORDER: TranscriptLanguage[] = ['en', 'ar', 'ar-en'];
 const engineKey = (s: Pick<EngineSelection, 'provider' | 'model'>) => `${s.provider}:${s.model}`;
 const engineLabel = (s: Pick<EngineSelection, 'provider' | 'model'>) =>
-  `${PROVIDER_LABELS[s.provider] ?? s.provider} (${s.model})`;
+  engineDisplayName(s) ?? `${PROVIDER_LABELS[s.provider] ?? s.provider} (${s.model})`;
 
 interface RetranscribeDialogProps {
   open: boolean;
@@ -111,7 +113,7 @@ export function RetranscribeDialog({
   // Engines offered for a language. The post-meeting default stays listed even when its model
   // is not downloaded or its key is missing, so the user sees it and gets the real reason.
   const optionsFor = useCallback((lang: TranscriptLanguage): EngineSelection[] => {
-    const list = engineChoices(lang, keys, models, customStt);
+    const list = engineChoices(lang, keys, models, customStt, 'postMeeting');
     if (defaultEngine && defaultEngine.language === lang
       && !list.some((c) => engineKey(c) === engineKey(defaultEngine))) {
       list.push(defaultEngine);

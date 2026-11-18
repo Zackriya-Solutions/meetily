@@ -379,3 +379,37 @@ describe('cloud engine in the live picker', () => {
     expect(engineSelect().props.value).toBe('deepgram:nova-3');
   });
 });
+
+describe('ElevenLabs Scribe in the live bar', () => {
+  const engineSelect = () => renderer!.root.findAll(n => n.type === 'select' && n.props['aria-label'] === 'Engine')[0];
+  const store = new Map<string, string>();
+  beforeEach(() => {
+    store.clear();
+    (globalThis as any).localStorage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => { store.set(k, v); } };
+  });
+  afterEach(() => { delete (globalThis as any).localStorage; });
+
+  test('offered only with a key, short label Scribe v3 Live', async () => {
+    await render(false);
+    expect(engineSelect().findAllByType('option').map(o => o.props.value)).not.toContain('elevenlabs:scribe_v3_live');
+    await act(async () => { renderer!.unmount(); });
+    presence = { elevenlabs: true };
+    await render(false);
+    const opt = engineSelect().findAllByType('option').find(o => o.props.value === 'elevenlabs:scribe_v3_live')!;
+    expect(opt).toBeDefined();
+    expect(JSON.stringify(opt.props.children)).toContain('Scribe v3 Live');
+    expect(JSON.stringify(opt.props.children)).not.toContain('scribe_v3_live');
+  });
+
+  test('picking it asks consent naming ElevenLabs and, once applied, marks the live engine as chosen', async () => {
+    presence = { elevenlabs: true };
+    await render(false);
+    await act(async () => { await engineSelect().props.onChange({ target: { value: 'elevenlabs:scribe_v3_live' } }); });
+    expect(text()).toContain('Meeting audio will be sent to ElevenLabs for transcription.');
+    expect(store.size).toBe(0);
+    const allow = renderer!.root.findAllByType('button').find(b => b.props.children === 'Allow')!;
+    await act(async () => { await allow.props.onClick(); });
+    expect(settings.liveEngine).toMatchObject({ provider: 'elevenlabs', model: 'scribe_v3_live' });
+    expect(store.get('meetily.liveEngineChosen')).toBe('1');
+  });
+});

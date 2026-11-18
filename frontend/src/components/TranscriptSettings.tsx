@@ -12,7 +12,12 @@ import {
     ARABIC_FALLBACK_WARNING,
     CLOUD_KEY_PROVIDERS,
     CLOUD_PROVIDER_LABELS,
+    ELEVENLABS_LIVE_MODEL,
     PROVIDER_CUSTOM_OPENAI,
+    PROVIDER_ELEVENLABS,
+    engineDisplayName,
+    hasChosenLiveEngine,
+    markLiveEngineChosen,
     loadCustomSttSettings,
     providerDisplayName,
     saveCustomSttSettings,
@@ -62,6 +67,8 @@ const PROVIDER_LABELS: Record<string, string> = {
 
 const optionKey = (s: Pick<EngineSelection, 'provider' | 'model'>) => `${s.provider}:${s.model}`;
 const optionLabel = (s: Pick<EngineSelection, 'provider' | 'model'>) => {
+    const display = engineDisplayName(s);
+    if (display) return display;
     const name = PROVIDER_LABELS[s.provider] ?? s.provider;
     return s.provider === PROVIDER_PARAKEET ? name : `${name} · ${s.model}`;
 };
@@ -73,6 +80,8 @@ const SELECT_CLASS =
 interface PendingConsent {
     slot: Slot;
     selection: EngineSelection;
+    /** Chosen by the app (first ElevenLabs key save), not by the user: not a manual choice. */
+    auto?: boolean;
 }
 
 export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelConfig, onModelSelect }: TranscriptSettingsProps) {
@@ -107,8 +116,9 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
         parakeet: availableModels.filter((m) => m.provider === 'parakeet').map((m) => m.name),
     }), [availableModels]);
 
-    const choicesFor = useCallback((language: TranscriptLanguage) =>
-        engineChoices(language, keys, models, customStt), [keys, models, customStt]);
+    const choicesFor = useCallback((language: TranscriptLanguage, slot: Slot) =>
+        engineChoices(language, keys, models, customStt, slot === 'liveEngine' ? 'live' : 'postMeeting'),
+        [keys, models, customStt]);
 
     const persist = useCallback(async (patch: Partial<EngineSettings>) => {
         setSaving(true);
@@ -126,18 +136,29 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
 
     // A cloud engine without the user's consent opens the dialog; nothing is saved (and the
     // select keeps showing the old engine) until they accept.
-    const choose = useCallback(async (slot: Slot, next: EngineSelection) => {
+    const choose = useCallback(async (slot: Slot, next: EngineSelection, auto = false) => {
         if (!settings) return;
         if (isCloudProvider(next.provider) && settings.cloudConsent?.[next.provider] !== true) {
-            setPending({ slot, selection: next });
+            setPending({ slot, selection: next, auto });
             return;
         }
-        await persist({ [slot]: next });
+        if (await persist({ [slot]: next }) && slot === 'liveEngine' && !auto) markLiveEngineChosen();
     }, [settings, persist]);
+
+    // First ElevenLabs key: Scribe becomes the live default unless the user already picked a live
+    // engine (or already uses a cloud one). It goes through `choose`, so consent is still asked.
+    const applyScribeDefault = useCallback(() => {
+        if (!settings || hasChosenLiveEngine() || isCloudProvider(settings.liveEngine.provider)) return;
+        void choose('liveEngine', {
+            provider: PROVIDER_ELEVENLABS,
+            model: ELEVENLABS_LIVE_MODEL,
+            language: settings.liveEngine.language,
+        }, true);
+    }, [settings, choose]);
 
     const acceptConsent = async () => {
         if (!pending || !settings) return;
-        const { slot, selection } = pending;
+        const { slot, selection, auto } = pending;
         try {
             await setCloudConsent(selection.provider, true);
         } catch (error) {
@@ -149,12 +170,15 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
             cloudConsent: { ...(settings.cloudConsent ?? {}), [selection.provider]: true },
             [slot]: selection,
         });
-        if (ok) setPending(null);
+        if (ok) {
+            setPending(null);
+            if (slot === 'liveEngine' && !auto) markLiveEngineChosen();
+        }
     };
 
     const handleEngine = (slot: Slot, key: string) => {
         if (!settings) return;
-        const next = choicesFor(settings[slot].language).find((c) => optionKey(c) === key);
+        const next = choicesFor(settings[slot].language, slot).find((c) => optionKey(c) === key);
         if (next && optionKey(next) !== optionKey(settings[slot])) void choose(slot, next);
     };
 
@@ -162,7 +186,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
     const handleLanguage = (slot: Slot, language: TranscriptLanguage) => {
         if (!settings) return;
         const current = settings[slot];
-        const list = choicesFor(language);
+        const list = choicesFor(language, slot);
         const next = list.find((c) => optionKey(c) === optionKey(current))
             ?? list.find((c) => c.provider === current.provider)
             ?? list[0]
@@ -173,7 +197,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
     const optionsFor = (slot: Slot): EngineSelection[] => {
         if (!settings) return [];
         const current = settings[slot];
-        const list = choicesFor(current.language);
+        const list = choicesFor(current.language, slot);
         // The saved engine stays listed (it may lack a key or model) unless it cannot work for the language.
         const valid = !(current.provider === PROVIDER_PARAKEET && current.language !== 'en');
         return valid && !list.some((c) => optionKey(c) === optionKey(current)) ? [...list, current] : list;
@@ -278,7 +302,11 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                         label={p.label}
                         available={p.available}
                         saved={keys[p.provider] === true}
-                        onSaved={(has) => setKeys((prev) => ({ ...prev, [p.provider]: has }))}
+                        onSaved={(has) => {
+                            const first = has && keys[p.provider] !== true;
+                            setKeys((prev) => ({ ...prev, [p.provider]: has }));
+                            if (first && p.provider === PROVIDER_ELEVENLABS) applyScribeDefault();
+                        }}
                     />
                 ))}
             </section>

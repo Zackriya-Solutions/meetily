@@ -46,6 +46,53 @@ const CLOUD_CHOICES: Array<{ provider: string; model: string }> = [
   { provider: 'openai', model: 'gpt-4o-transcribe' },
 ];
 
+/** Which picker a list is for: ElevenLabs has a different model for each (mirrors the native catalog). */
+export type EnginePurpose = 'live' | 'postMeeting';
+
+export const PROVIDER_ELEVENLABS = 'elevenlabs';
+export const ELEVENLABS_LIVE_MODEL = 'scribe_v3_live';
+export const ELEVENLABS_POST_MODEL = 'scribe_v2';
+
+const ELEVENLABS_NAMES: Record<string, { display: string; short: string }> = {
+  [ELEVENLABS_LIVE_MODEL]: { display: 'ElevenLabs Scribe v3 Live', short: 'Scribe v3 Live' },
+  [ELEVENLABS_POST_MODEL]: { display: 'ElevenLabs Scribe v2', short: 'Scribe v2' },
+};
+
+/** Compact name for tight UI (the live bar), or null when the default "Provider · model" label is fine. */
+export function shortEngineLabel(s: Pick<EngineSelection, 'provider' | 'model'>): string | null {
+  return s.provider === PROVIDER_ELEVENLABS ? (ELEVENLABS_NAMES[s.model]?.short ?? null) : null;
+}
+
+/** Full name of an engine whose model has a product name, or null for the default label. */
+export function engineDisplayName(s: Pick<EngineSelection, 'provider' | 'model'>): string | null {
+  return s.provider === PROVIDER_ELEVENLABS ? (ELEVENLABS_NAMES[s.model]?.display ?? null) : null;
+}
+
+const LIVE_ENGINE_CHOSEN_KEY = 'meetily.liveEngineChosen';
+let liveEngineChosenMemory = false;
+
+/**
+ * The user picked the live engine themselves (Settings or the live bar). A UI-only flag kept in
+ * localStorage; it decides whether saving a new cloud key may make that engine the live default.
+ */
+export function markLiveEngineChosen(): void {
+  liveEngineChosenMemory = true;
+  try {
+    localStorage.setItem(LIVE_ENGINE_CHOSEN_KEY, '1');
+  } catch {
+    // Storage unavailable: the in-memory flag still holds for this session.
+  }
+}
+
+export function hasChosenLiveEngine(): boolean {
+  try {
+    return localStorage.getItem(LIVE_ENGINE_CHOSEN_KEY) === '1';
+  } catch {
+    // Storage unavailable: use the in-memory flag.
+    return liveEngineChosenMemory;
+  }
+}
+
 /** Provider id of the user's own OpenAI-compatible endpoint (mirrors cloud/custom.rs). */
 export const PROVIDER_CUSTOM_OPENAI = 'custom-openai';
 
@@ -58,6 +105,7 @@ export interface CustomSttSettings {
 /** Providers with an API key field in settings. `available` = has a working engine today. */
 export const CLOUD_KEY_PROVIDERS: Array<{ provider: string; label: string; available: boolean }> = [
   { provider: 'deepgram', label: 'Deepgram', available: true },
+  { provider: PROVIDER_ELEVENLABS, label: 'ElevenLabs', available: true },
   { provider: 'openai', label: 'OpenAI', available: true },
   { provider: 'speechmatics', label: 'Speechmatics', available: false },
   { provider: PROVIDER_CUSTOM_OPENAI, label: 'Custom (OpenAI-compatible)', available: true },
@@ -284,6 +332,7 @@ export function engineChoices(
   keys: Record<string, boolean>,
   models: { whisper?: string[]; parakeet?: string[] } = {},
   custom?: CustomSttSettings | null,
+  purpose: EnginePurpose = 'live',
 ): EngineSelection[] {
   const choices: EngineSelection[] = [];
   if (language === 'en') {
@@ -296,6 +345,13 @@ export function engineChoices(
   }
   for (const cloud of CLOUD_CHOICES) {
     if (keys[cloud.provider]) choices.push({ ...cloud, language });
+  }
+  if (keys[PROVIDER_ELEVENLABS]) {
+    choices.push({
+      provider: PROVIDER_ELEVENLABS,
+      model: purpose === 'live' ? ELEVENLABS_LIVE_MODEL : ELEVENLABS_POST_MODEL,
+      language,
+    });
   }
   if (keys[PROVIDER_CUSTOM_OPENAI] && custom?.baseUrl && custom.model) {
     choices.push({ provider: PROVIDER_CUSTOM_OPENAI, model: custom.model, language });

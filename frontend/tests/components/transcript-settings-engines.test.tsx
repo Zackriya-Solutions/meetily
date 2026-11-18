@@ -328,3 +328,94 @@ describe('Transcription settings: custom OpenAI-compatible endpoint', () => {
     expect(engineSettings.liveEngine).toMatchObject({ provider: 'custom-openai', model: 'nidal-stt' });
   });
 });
+
+describe('Transcription settings: ElevenLabs Scribe', () => {
+  const store = new Map<string, string>();
+  const stub = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => { store.set(k, v); } };
+  beforeEach(() => { store.clear(); (globalThis as any).localStorage = stub; });
+  afterEach(() => { delete (globalThis as any).localStorage; });
+  const saveKey = async () => {
+    await act(async () => { byLabel('input', 'ElevenLabs API key').props.onChange({ target: { value: 'el-secret' } }); });
+    const saveBtns = renderer!.root.findAllByType('button').filter(x => x.props.children === 'Save' && !x.props.disabled);
+    await act(async () => { await saveBtns[0].props.onClick(); });
+  };
+
+  test('shows in both pickers only when its key is saved, with the right models', async () => {
+    presence = {};
+    await render();
+    expect(optionValues('Live engine').some(v => v.startsWith('elevenlabs'))).toBe(false);
+    expect(optionValues('After the meeting engine').some(v => v.startsWith('elevenlabs'))).toBe(false);
+    presence = { elevenlabs: true };
+    await act(async () => { renderer!.unmount(); });
+    await render();
+    expect(optionValues('Live engine')).toContain('elevenlabs:scribe_v3_live');
+    expect(optionValues('Live engine')).not.toContain('elevenlabs:scribe_v2');
+    expect(optionValues('After the meeting engine')).toContain('elevenlabs:scribe_v2');
+    expect(text()).toContain('ElevenLabs Scribe v3 Live');
+    expect(text()).toContain('ElevenLabs Scribe v2');
+  });
+
+  test('key field saves and tests like Deepgram', async () => {
+    presence = {};
+    await render();
+    await saveKey();
+    expect(sent('save_transcription_api_key')[0][1]).toEqual({ provider: 'elevenlabs', apiKey: 'el-secret' });
+    expect(text()).not.toContain('el-secret');
+    const test = renderer!.root.findAllByType('button').filter(b => b.props.children === 'Test key' && !b.props.disabled);
+    await act(async () => { await test[0].props.onClick(); });
+    expect(sent('test_transcription_api_key').pop()![1]).toEqual({ provider: 'elevenlabs' });
+    expect(text()).toContain('ElevenLabs key works');
+  });
+
+  test('first key save makes Scribe the live default when the user never chose (after consent)', async () => {
+    presence = {};
+    engineSettings.liveEngine = { provider: 'localWhisper', model: 'base', language: 'ar-en' };
+    await render();
+    await saveKey();
+    expect(text()).toContain('Meeting audio will be sent to ElevenLabs for transcription.');
+    expect(sent('save_engine_settings')).toHaveLength(0);
+    await click('Allow');
+    expect(engineSettings.liveEngine).toEqual({ provider: 'elevenlabs', model: 'scribe_v3_live', language: 'ar-en' });
+    expect(engineSettings.cloudConsent.elevenlabs).toBe(true);
+    // The automatic default is not a manual choice.
+    expect(store.size).toBe(0);
+    // The after-the-meeting engine is untouched.
+    expect(engineSettings.postMeetingEngine.provider).toBe('localWhisper');
+  });
+
+  test('does not override a live engine the user chose', async () => {
+    presence = {};
+    store.set('meetily.liveEngineChosen', '1');
+    await render();
+    await saveKey();
+    expect(text()).not.toContain('Meeting audio will be sent to ElevenLabs');
+    expect(engineSettings.liveEngine.provider).toBe('localWhisper');
+  });
+
+  test('picking a live engine in settings counts as a manual choice', async () => {
+    presence = { deepgram: true, elevenlabs: false };
+    engineSettings.cloudConsent = { deepgram: true };
+    await render();
+    await change('select', 'Live engine', 'deepgram:nova-3');
+    expect(store.get('meetily.liveEngineChosen')).toBe('1');
+    // Saving the key later must not take the engine away.
+    await saveKey();
+    expect(engineSettings.liveEngine.provider).toBe('deepgram');
+  });
+
+  test('a second key save (key already present) does not change the engine', async () => {
+    presence = { elevenlabs: true };
+    await render();
+    await saveKey();
+    expect(text()).not.toContain('Meeting audio will be sent to ElevenLabs');
+    expect(engineSettings.liveEngine.provider).toBe('localWhisper');
+  });
+
+  test('consent dialog names ElevenLabs when picking it by hand', async () => {
+    presence = { elevenlabs: true };
+    store.set('meetily.liveEngineChosen', '1');
+    await render();
+    await change('select', 'After the meeting engine', 'elevenlabs:scribe_v2');
+    expect(text()).toContain('Meeting audio will be sent to ElevenLabs for transcription.');
+  });
+});

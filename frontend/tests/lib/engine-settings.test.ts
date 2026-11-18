@@ -73,6 +73,40 @@ describe('engineChoices', () => {
   });
 });
 
+describe('ElevenLabs Scribe catalog', () => {
+  test('live picker offers scribe_v3_live and post-meeting picker scribe_v2, only with a saved key', () => {
+    const ids = (lang: any, keys: any, purpose?: any) =>
+      engine.engineChoices(lang, keys, {}, null, purpose).map(c => `${c.provider}:${c.model}`);
+    expect(ids('en', { elevenlabs: true })).toContain('elevenlabs:scribe_v3_live');
+    expect(ids('en', { elevenlabs: true })).not.toContain('elevenlabs:scribe_v2');
+    expect(ids('ar-en', { elevenlabs: true }, 'postMeeting')).toContain('elevenlabs:scribe_v2');
+    expect(ids('ar-en', { elevenlabs: true }, 'postMeeting')).not.toContain('elevenlabs:scribe_v3_live');
+    expect(ids('en', {}).some(v => v.startsWith('elevenlabs'))).toBe(false);
+    expect(ids('en', { elevenlabs: false }, 'postMeeting').some(v => v.startsWith('elevenlabs'))).toBe(false);
+  });
+  test('key provider, consent text, short label and display name', () => {
+    expect(engine.CLOUD_KEY_PROVIDERS.find(p => p.provider === 'elevenlabs')).toMatchObject({ label: 'ElevenLabs', available: true });
+    expect(engine.isCloudProvider('elevenlabs')).toBe(true);
+    expect(engine.cloudConsentText('elevenlabs')).toBe('Meeting audio will be sent to ElevenLabs for transcription.');
+    expect(engine.shortEngineLabel({ provider: 'elevenlabs', model: 'scribe_v3_live' })).toBe('Scribe v3 Live');
+    expect(engine.shortEngineLabel({ provider: 'elevenlabs', model: 'scribe_v2' })).toBe('Scribe v2');
+    expect(engine.shortEngineLabel({ provider: 'deepgram', model: 'nova-3' })).toBeNull();
+    expect(engine.engineDisplayName({ provider: 'elevenlabs', model: 'scribe_v3_live' })).toBe('ElevenLabs Scribe v3 Live');
+    expect(engine.engineDisplayName({ provider: 'elevenlabs', model: 'scribe_v2' })).toBe('ElevenLabs Scribe v2');
+    expect(engine.engineDisplayName({ provider: 'deepgram', model: 'nova-3' })).toBeNull();
+  });
+  test('presence includes elevenlabs and the chosen-engine flag round-trips', async () => {
+    expect(Object.keys(await engine.cloudKeyPresence())).toContain('elevenlabs');
+    const store = new Map<string, string>();
+    (globalThis as any).localStorage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => { store.set(k, v); } };
+    try {
+      expect(engine.hasChosenLiveEngine()).toBe(false);
+      engine.markLiveEngineChosen();
+      expect(engine.hasChosenLiveEngine()).toBe(true);
+    } finally { delete (globalThis as any).localStorage; }
+  });
+});
+
 describe('engine commands', () => {
   test('setLiveTranscription sends the selection under the selection key and remembers it', async () => {
     const sel = { provider: 'localWhisper', model: 'base', language: 'ar' as const };

@@ -128,3 +128,10 @@ test('a refusal from the native side (e.g. missing consent) is shown to the user
   await act(async () => { await startButton().props.onClick(); });
   expect(text()).toContain('needs your consent');
 });
+
+test('ElevenLabs Scribe v2 (not the live model) is listed once its key exists', async () => {
+  keys = { deepgram: 'dg-key', elevenlabs: 'el-key' };
+  await render();
+  expect(renderer!.root.findAll(n => n.props?.value === 'elevenlabs:scribe_v2' && n.type !== Select).length).toBeGreaterThan(0);
+  expect(renderer!.root.findAll(n => n.props?.value === 'elevenlabs:scribe_v3_live').length).toBe(0);
+});
