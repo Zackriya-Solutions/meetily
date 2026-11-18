@@ -31,6 +31,8 @@ interface TranscriptContextType {
   /** Stretches that were not transcribed live. */
   gaps: TranscriptGap[];
   retryTranslation: (sequenceId: number) => Promise<void>;
+  /** Words still being spoken (live partial): shown only, never copied, saved or translated. */
+  partialText: string;
 }
 
 const TranscriptContext = createContext<TranscriptContextType | undefined>(undefined);
@@ -39,6 +41,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
   const [transcripts, setTranscripts] = useState<Transcript[]>([]);
   const [meetingTitle, setMeetingTitle] = useState('+ New Call');
   const [currentMeetingId, setCurrentMeetingId] = useState<string | null>(null);
+  const [partialText, setPartialText] = useState('');
 
   // Recording state context - provides backend-synced state
   const recordingState = useRecordingState();
@@ -197,6 +200,21 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     };
   }, [currentMeetingId]);
 
+  // Live partial words: the latest replaces the previous; never logged.
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    transcriptService.onTranscriptPartial(text => setPartialText(text))
+      .then(fn => { if (cancelled) fn(); else unlisten = fn; })
+      .catch(() => {});
+    return () => { cancelled = true; unlisten?.(); };
+  }, []);
+
+  // No partial outside a recording.
+  useEffect(() => {
+    if (!recordingState.isRecording) setPartialText('');
+  }, [recordingState.isRecording]);
+
   // Main transcript buffering logic with sequence_id ordering
   useEffect(() => {
     let unlistenFn: (() => void) | undefined;
@@ -315,6 +333,9 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
             received_at: new Date(now).toISOString(),
             buffer_size_before: transcriptBuffer.size
           });
+
+          // The final line replaces the partial words.
+          setPartialText('');
 
           // Check for duplicate sequence_id before processing
           if (transcriptBuffer.has(update.sequence_id)) {
@@ -501,6 +522,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
   // Clear transcripts (used when starting new recording)
   const clearTranscripts = useCallback(() => {
     setTranscripts([]);
+    setPartialText('');
     resetLiveTranslationState();
     // Don't clear currentMeetingId here - it will be set by recording-started event
   }, [resetLiveTranslationState]);
@@ -545,6 +567,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     translationDelay,
     gaps,
     retryTranslation,
+    partialText,
   };
 
   return (

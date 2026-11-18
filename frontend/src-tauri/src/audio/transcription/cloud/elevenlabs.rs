@@ -6,7 +6,7 @@
 // the committed text is awaited. Never logs the key, audio or transcript text.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,6 +41,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const PARTIALS_CAPACITY: usize = 64;
+/// Most audio streamed for one speech before its commit: well under the
+/// commit part limit and the server's ~36 s auto-commit (whose text would be lost).
+pub(crate) const MAX_PUSH_SAMPLES: usize = 20 * SAMPLE_RATE;
+/// When frames were streamed, the first commit still sends at least this much.
+const MIN_FIRST_TAIL_SAMPLES: usize = SAMPLE_RATE;
 
 /// One rustls config for every `wss` connect: tokio-tungstenite would otherwise
 /// reload the OS root certificates (a blocking keychain read) on each reconnect.
@@ -76,6 +81,25 @@ async fn tls_config() -> Option<Arc<rustls::ClientConfig>> {
 fn part_len(len: usize, max: usize) -> usize {
     let parts = len.div_ceil(max).max(1);
     len.div_ceil(parts).max(1)
+}
+
+/// The commit parts of a segment as (part, samples of it already streamed).
+/// Without streamed audio: the fewest equal parts of <= 25 s. With it: the
+/// first part covers the streamed audio plus at least 1 s more, the rest is
+/// split as usual.
+fn commit_parts(pcm: &[f32], streamed: usize) -> Vec<(&[f32], usize)> {
+    if streamed == 0 {
+        return pcm.chunks(part_len(pcm.len(), MAX_COMMIT_SAMPLES)).map(|p| (p, 0)).collect();
+    }
+    let first_end = part_len(pcm.len(), MAX_COMMIT_SAMPLES)
+        .max(streamed + MIN_FIRST_TAIL_SAMPLES)
+        .min(pcm.len());
+    let (first, rest) = pcm.split_at(first_end);
+    let mut parts = vec![(first, streamed)];
+    if !rest.is_empty() {
+        parts.extend(rest.chunks(part_len(rest.len(), MAX_COMMIT_SAMPLES)).map(|p| (p, 0)));
+    }
+    parts
 }
 
 /// What a server message means to the session.
@@ -241,6 +265,10 @@ struct Connection {
     events: mpsc::UnboundedReceiver<Incoming>,
     alive: Arc<AtomicBool>,
     reader: JoinHandle<()>,
+    /// Audio streamed on this socket by `push_frames` and not yet committed
+    /// (one speech, from its start); lost with the socket.
+    streamed: Vec<f32>,
+    streamed_speech: u64,
 }
 
 impl Drop for Connection {
@@ -311,6 +339,9 @@ struct Inner {
     /// must not interleave on the socket.
     conn: Mutex<Option<Connection>>,
     partials: broadcast::Sender<String>,
+    /// Latest speech whose streamed audio was committed (changed under `conn`):
+    /// its frames still queued in the tap are dropped.
+    finished_speech: AtomicU64,
 }
 
 impl Inner {
@@ -364,6 +395,13 @@ impl Inner {
                         ServerEvent::Partial(partial) => {
                             let _ = partials.send(partial);
                         }
+                        // The final replaces the partial: clear it, in order with the partials.
+                        event @ ServerEvent::Committed(_) => {
+                            let _ = partials.send(String::new());
+                            if tx.send(Incoming::Event(event)).is_err() {
+                                break;
+                            }
+                        }
                         event => {
                             if tx.send(Incoming::Event(event)).is_err() {
                                 break;
@@ -378,7 +416,7 @@ impl Inner {
             reader_alive.store(false, Ordering::SeqCst);
             let _ = tx.send(Incoming::Closed);
         });
-        Ok(Connection { sink, events, alive, reader })
+        Ok(Connection { sink, events, alive, reader, streamed: Vec::new(), streamed_speech: 0 })
     }
 
     /// The open connection, reconnecting when there is none or it was closed.
@@ -394,11 +432,37 @@ impl Inner {
         Ok(slot.as_mut().expect("connection just set"))
     }
 
-    /// Send one <= 25 s part with a commit and wait for its text.
-    async fn exchange(&self, slot: &mut Option<Connection>, part: &[f32]) -> Result<String, Failure> {
+    /// Send one <= 25 s part with a commit and wait for its text. `streamed`
+    /// leading samples of the part are already on the open socket: only the
+    /// rest is sent, and only on that same socket.
+    async fn exchange(&self, slot: &mut Option<Connection>, part: &[f32], streamed: usize) -> Result<String, Failure> {
+        if streamed > 0 && !slot.as_mut().is_some_and(|conn| conn.drain_stale()) {
+            // The socket holding the streamed audio is gone: resend the whole part.
+            return Err(Failure::Retry(network_error()));
+        }
         let conn = self.ready(slot).await?;
-        conn.send_audio(part, true).await?;
+        conn.send_audio(&part[streamed..], true).await?;
         conn.await_final(self.final_timeout).await
+    }
+
+    /// How many leading samples of `pcm` are already streamed on the open
+    /// socket (and will be committed with it). Streamed audio that is not the
+    /// start of `pcm` (another speech) is discarded with its socket.
+    fn take_streamed_prefix(&self, slot: &mut Option<Connection>, pcm: &[f32]) -> usize {
+        let Some(conn) = slot.as_mut() else { return 0 };
+        if conn.streamed.is_empty() {
+            return 0;
+        }
+        let n = conn.streamed.len();
+        if conn.drain_stale() && pcm.len() > n && pcm[..n] == conn.streamed[..] {
+            self.finished_speech.fetch_max(conn.streamed_speech, Ordering::SeqCst);
+            conn.streamed.clear();
+            n
+        } else {
+            perf_debug!("elevenlabs live: streamed audio is not this segment's start; new socket");
+            *slot = None;
+            0
+        }
     }
 
     async fn close_connection(&self) {
@@ -411,7 +475,9 @@ impl Inner {
 }
 
 /// One live Scribe session: the socket is opened lazily and reopened on
-/// demand. Deliberately no derived Debug (holds the API key).
+/// demand. Deliberately no derived Debug (holds the API key). Clones share
+/// the session.
+#[derive(Clone)]
 pub struct ScribeLiveSession {
     inner: Arc<Inner>,
 }
@@ -446,6 +512,7 @@ impl ScribeLiveSession {
                 closed: AtomicBool::new(false),
                 conn: Mutex::new(None),
                 partials,
+                finished_speech: AtomicU64::new(0),
             }),
         }
     }
@@ -453,18 +520,21 @@ impl ScribeLiveSession {
     /// Transcribe one VAD segment: <= 1 s messages, a commit after each of the
     /// fewest equal <= 25 s parts, the committed texts joined with a space. A transient socket
     /// or server failure gets one retry of the failed part on a new connection.
+    /// Audio already streamed by `push_frames` is not sent again when it is the
+    /// start of this segment; any other uncommitted audio leaves with its socket.
     pub async fn transcribe_segment(&self, pcm16k: &[f32]) -> Result<String, TranscriptionError> {
         let inner = &self.inner;
         inner.ensure_open()?;
         let mut slot = inner.conn.lock().await;
+        let streamed = inner.take_streamed_prefix(&mut slot, pcm16k);
         let mut texts: Vec<String> = Vec::new();
-        for part in pcm16k.chunks(part_len(pcm16k.len(), MAX_COMMIT_SAMPLES)) {
+        for (part, part_streamed) in commit_parts(pcm16k, streamed) {
             inner.ensure_open()?;
-            let outcome = match inner.exchange(&mut slot, part).await {
+            let outcome = match inner.exchange(&mut slot, part, part_streamed).await {
                 Err(Failure::Retry(_)) if !inner.closed.load(Ordering::SeqCst) => {
                     perf_debug!("elevenlabs live: transient failure, retrying on a new socket");
                     *slot = None;
-                    inner.exchange(&mut slot, part).await
+                    inner.exchange(&mut slot, part, 0).await
                 }
                 other => other,
             };
@@ -486,9 +556,12 @@ impl ScribeLiveSession {
         Ok(texts.join(" "))
     }
 
-    /// Stream audio without committing (partials only; the commit comes with
-    /// the next `transcribe_segment`).
-    pub async fn push_frames(&self, pcm16k: &[f32]) -> Result<(), TranscriptionError> {
+    /// Stream audio of speech `speech` without committing (partials only; the
+    /// commit comes with that speech's `transcribe_segment`). Frames are taken
+    /// only in order from the speech start, one uncommitted speech at a time,
+    /// up to `MAX_PUSH_SAMPLES`; anything else is ignored (its words then come
+    /// with the commit alone). A frame that continues nothing never opens a socket.
+    pub async fn push_frames(&self, speech: u64, offset: usize, pcm16k: &[f32]) -> Result<(), TranscriptionError> {
         let inner = &self.inner;
         inner.ensure_open()?;
         if pcm16k.is_empty() {
@@ -497,11 +570,35 @@ impl ScribeLiveSession {
         let mut slot = inner.conn.lock().await;
         // Closed while waiting for the lock: never reopen.
         inner.ensure_open()?;
+        if speech <= inner.finished_speech.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if slot.as_mut().is_some_and(|conn| !conn.drain_stale()) {
+            *slot = None;
+        }
+        let expected = match slot.as_ref() {
+            Some(conn) if !conn.streamed.is_empty() => {
+                if conn.streamed_speech != speech {
+                    return Ok(());
+                }
+                conn.streamed.len()
+            }
+            _ => 0,
+        };
+        if offset != expected || expected + pcm16k.len() > MAX_PUSH_SAMPLES {
+            return Ok(());
+        }
         let conn = inner.ready(&mut slot).await.map_err(Failure::into_error)?;
+        if conn.streamed.len() != offset {
+            // The socket was replaced in between: the earlier frames are gone.
+            return Ok(());
+        }
         if let Err(failure) = conn.send_audio(pcm16k, false).await {
             *slot = None;
             return Err(failure.into_error());
         }
+        conn.streamed.extend_from_slice(pcm16k);
+        conn.streamed_speech = speech;
         Ok(())
     }
 
@@ -568,6 +665,8 @@ mod tests {
         Silent,
         /// Refuse the WebSocket handshake with this HTTP status.
         Reject(u16),
+        /// Like Normal, plus a `partial_transcript` "partial<k>" after each uncommitted message.
+        Partials,
     }
 
     #[derive(Clone)]
@@ -635,6 +734,11 @@ mod tests {
                         let commit = v["commit"].as_bool().unwrap_or(false);
                         self.received.lock().unwrap()[idx].push(v);
                         if !commit {
+                            if let Script::Partials = script {
+                                let k = self.received.lock().unwrap()[idx].len();
+                                let p = serde_json::json!({"message_type":"partial_transcript","text":format!("partial{k}")});
+                                let _ = ws.send(Message::Text(p.to_string().into())).await;
+                            }
                             continue;
                         }
                         on_this_conn += 1;
@@ -644,7 +748,7 @@ mod tests {
                                 .to_string()
                         };
                         match script {
-                            Script::Normal => {
+                            Script::Normal | Script::Partials => {
                                 let _ = ws.send(Message::Text(committed().into())).await;
                             }
                             Script::CloseAfter(n) => {
@@ -997,6 +1101,167 @@ mod tests {
         let s = ScribeLiveSession::new(KEY.into(), TranscriptLanguage::En, format!("wss://{addr}"));
         let err = s.transcribe_segment(&speech(0.5)).await.unwrap_err();
         assert_eq!(classify(&err), CloudErrorKind::Transient);
+    }
+
+    // ----- Streamed frames (partials) and the commit -----
+
+    /// Distinct sample values, so a wrong prefix never matches by accident.
+    fn ramp(seed: usize, len: usize) -> Vec<f32> {
+        (0..len).map(|i| (((i * 7 + seed * 131) % 2000) as f32 - 1000.0) / 2000.0).collect()
+    }
+
+    fn decoded_total(mock: &Mock, conn: usize) -> usize {
+        mock.messages(conn).iter().map(decoded_len).sum()
+    }
+
+    /// Lets the mock record messages already written to the socket.
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    #[tokio::test]
+    async fn frames_pushed_before_commit_are_not_resent() {
+        let mock = Mock::start(vec![Script::Normal], "seg").await;
+        let s = session(&mock);
+        let seg = ramp(1, 40_000);
+        s.push_frames(1, 0, &seg[..16_000]).await.unwrap();
+        s.push_frames(1, 16_000, &seg[16_000..24_000]).await.unwrap();
+        assert_eq!(s.transcribe_segment(&seg).await.unwrap(), "seg1");
+        // Only the unsent 16 000 samples go with the commit: 2 bytes per sample overall.
+        assert_eq!(mock.messages(0).iter().map(decoded_len).collect::<Vec<_>>(), vec![32_000, 16_000, 32_000]);
+        assert_eq!(decoded_total(&mock, 0), 40_000 * 2);
+        assert_eq!(mock.commit_flags(0), vec![false, false, true]);
+        assert_eq!(mock.accepted(), 1);
+
+        // Frames of the committed speech that were still queued are dropped.
+        s.push_frames(1, 24_000, &seg[24_000..]).await.unwrap();
+        settle().await;
+        assert_eq!(mock.messages(0).len(), 3);
+
+        // The next speech streams again on the same socket.
+        let seg2 = ramp(2, 20_000);
+        s.push_frames(2, 0, &seg2[..8_000]).await.unwrap();
+        assert_eq!(s.transcribe_segment(&seg2).await.unwrap(), "seg2");
+        assert_eq!(mock.commit_flags(0), vec![false, false, true, false, true]);
+        assert_eq!(decoded_total(&mock, 0), (40_000 + 20_000) * 2);
+        assert_eq!(mock.accepted(), 1);
+    }
+
+    #[tokio::test]
+    async fn frames_that_are_not_the_segment_prefix_are_discarded_with_the_socket() {
+        let mock = Mock::start(vec![Script::Normal, Script::Normal], "seg").await;
+        let s = session(&mock);
+        // Another speech's audio was streamed before this segment's commit.
+        s.push_frames(5, 0, &ramp(9, 8_000)).await.unwrap();
+        let seg = ramp(1, 24_000);
+        assert_eq!(s.transcribe_segment(&seg).await.unwrap(), "seg1");
+        assert_eq!(mock.accepted(), 2, "the uncommitted audio left with the old socket");
+        assert_eq!(mock.commit_flags(1), vec![false, true]);
+        assert_eq!(decoded_total(&mock, 1), 24_000 * 2, "the whole segment on the new socket");
+    }
+
+    #[tokio::test]
+    async fn only_contiguous_frames_of_one_speech_are_streamed() {
+        let mock = Mock::start(vec![Script::Normal], "seg").await;
+        let s = session(&mock);
+        let seg = ramp(1, 32_000);
+        s.push_frames(1, 0, &seg[..8_000]).await.unwrap();
+        // A gap (a dropped frame) and another speech while this one is uncommitted.
+        s.push_frames(1, 16_000, &seg[16_000..24_000]).await.unwrap();
+        s.push_frames(2, 0, &ramp(3, 8_000)).await.unwrap();
+        // Not the first frame of a speech: nothing to continue.
+        let other = session(&mock);
+        other.push_frames(7, 8_000, &ramp(4, 8_000)).await.unwrap();
+        settle().await;
+        assert_eq!(mock.accepted(), 1, "no socket opened for a frame that continues nothing");
+        assert_eq!(mock.messages(0).len(), 1);
+        assert_eq!(s.transcribe_segment(&seg).await.unwrap(), "seg1");
+        assert_eq!(decoded_total(&mock, 0), 32_000 * 2);
+    }
+
+    #[tokio::test]
+    async fn retry_after_streamed_frames_resends_the_whole_part() {
+        let mock = Mock::start(vec![Script::ErrorOnCommit("quota_exceeded"), Script::Normal], "seg").await;
+        let s = session(&mock);
+        let seg = ramp(1, 24_000);
+        s.push_frames(1, 0, &seg[..16_000]).await.unwrap();
+        assert_eq!(s.transcribe_segment(&seg).await.unwrap(), "seg1");
+        assert_eq!(decoded_total(&mock, 0), 24_000 * 2);
+        assert_eq!(decoded_total(&mock, 1), 24_000 * 2, "the new socket never saw the streamed frames");
+        assert_eq!(mock.commit_flags(1), vec![false, true]);
+    }
+
+    #[tokio::test]
+    async fn streaming_stops_before_the_server_auto_commit() {
+        let mock = Mock::start(vec![Script::Normal], "seg").await;
+        let s = session(&mock);
+        let seg = ramp(1, 30 * SAMPLE_RATE);
+        let mut offset = 0;
+        for frame in seg.chunks(SAMPLE_RATE) {
+            s.push_frames(1, offset, frame).await.unwrap();
+            offset += frame.len();
+        }
+        settle().await;
+        let streamed = decoded_total(&mock, 0) / 2;
+        assert!(streamed <= MAX_PUSH_SAMPLES, "{streamed}");
+        assert_eq!(s.transcribe_segment(&seg).await.unwrap(), "seg1 seg2");
+        assert_eq!(decoded_total(&mock, 0), seg.len() * 2);
+        // Each commit covers at most 25 s of audio.
+        let mut since_commit = 0;
+        for m in mock.messages(0) {
+            since_commit += decoded_len(&m) / 2;
+            assert!(since_commit <= MAX_COMMIT_SAMPLES);
+            if m["commit"] == true {
+                since_commit = 0;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn committed_text_clears_the_partial() {
+        let mock = Mock::start(vec![Script::Partials], "seg").await;
+        let s = session(&mock);
+        let mut partials = s.subscribe_partials();
+        let seg = ramp(1, 24_000);
+        s.push_frames(1, 0, &seg[..16_000]).await.unwrap();
+        assert_eq!(s.transcribe_segment(&seg).await.unwrap(), "seg1");
+        let mut seen = Vec::new();
+        while let Ok(p) = partials.try_recv() {
+            seen.push(p);
+        }
+        assert_eq!(seen.first().map(String::as_str), Some("partial1"));
+        assert_eq!(seen.last().map(String::as_str), Some(""), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn slot_streams_partials_only_while_scribe_is_live() {
+        use crate::audio::transcription::live_partials::{LiveSpeechFrame, PartialSink};
+        let mock = Mock::start(vec![Script::Partials], "seg").await;
+        let slot = LiveEngineSlot::new_off();
+        let shown: Arc<StdMutex<Vec<String>>> = Arc::default();
+        let out = shown.clone();
+        let sink: PartialSink = Arc::new(move |t: &str| out.lock().unwrap().push(t.to_string()));
+        slot.tap().set_partial_sink(Some(sink));
+        assert!(!slot.tap().is_active());
+
+        let (_provider, engine) = scribe_engine(&mock);
+        slot.set(LiveState::On { selection: scribe_selection(), engine }, 0.0).await;
+        assert!(slot.tap().is_active());
+        slot.tap().offer(LiveSpeechFrame { speech: 1, offset: 0, samples: ramp(1, 8_000) });
+        for _ in 0..200 {
+            if shown.lock().unwrap().iter().any(|t| t == "partial1") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(shown.lock().unwrap().clone(), vec!["partial1".to_string()]);
+
+        // Switching away stops the tap and clears the partial line.
+        let fake = TranscriptionEngine::Provider(Arc::new(FakeProvider::new("fake")));
+        let deepgram = EngineSelection { provider: "deepgram".into(), model: "nova-3".into(), language: TranscriptLanguage::En };
+        slot.set(LiveState::On { selection: deepgram, engine: fake }, 1.0).await;
+        assert!(!slot.tap().is_active());
+        assert_eq!(shown.lock().unwrap().last().map(String::as_str), Some(""));
     }
 
     // ----- No key or transcript text in Debug output, errors or logs -----

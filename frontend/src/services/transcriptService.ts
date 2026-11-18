@@ -50,6 +50,16 @@ export class TranscriptService {
   // Event Listeners
 
   /**
+   * Listen for live partial words (ElevenLabs Scribe): display-only, replaced
+   * by the next partial; an empty text clears it.
+   */
+  async onTranscriptPartial(callback: (text: string) => void): Promise<UnlistenFn> {
+    return listen<{ text: string }>('transcript-partial', (event) => {
+      callback(event.payload?.text ?? '');
+    });
+  }
+
+  /**
    * Listen for real-time transcript updates
    * @param callback - Function to call when new transcript segment arrives
    * @returns Promise that resolves to unlisten function

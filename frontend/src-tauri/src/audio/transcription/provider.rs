@@ -74,4 +74,10 @@ pub trait TranscriptionProvider: Send + Sync {
     /// Release connections when the engine leaves the live slot (switch, off,
     /// fallback). Must not block; a closed provider refuses further work.
     fn shutdown(&self) {}
+
+    /// The ElevenLabs Scribe live session, when this engine streams words as
+    /// they are spoken (live partials). Clones share the session.
+    fn live_stream(&self) -> Option<super::cloud::elevenlabs::ScribeLiveSession> {
+        None
+    }
 }

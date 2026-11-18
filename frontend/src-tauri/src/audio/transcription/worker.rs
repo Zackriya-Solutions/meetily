@@ -260,6 +260,16 @@ impl<R: Runtime> FallbackEngineFactory for AppFallbackFactory<R> {
     }
 }
 
+/// Ends live partials with the transcription task: detach (clears the line), then drop the sink.
+struct PartialsGuard(super::live_partials::LiveTap);
+
+impl Drop for PartialsGuard {
+    fn drop(&mut self) {
+        self.0.detach();
+        self.0.set_partial_sink(None);
+    }
+}
+
 pub(crate) async fn run_transcription_pipeline<S: EventSink>(
     sink: S,
     transcription_receiver: tokio::sync::mpsc::UnboundedReceiver<AudioChunk>,
@@ -268,6 +278,17 @@ pub(crate) async fn run_transcription_pipeline<S: EventSink>(
     translation: LiveTranslation,
 ) {
     info!("Starting transcription worker task");
+
+    // Live partials (Scribe) go to the UI as `transcript-partial`; never logged.
+    let partial_sink = sink.clone();
+    slot.tap().set_partial_sink(Some(Arc::new(move |text: &str| {
+        let _ = partial_sink.emit_json(
+            super::live_partials::PARTIAL_EVENT,
+            serde_json::json!({ "text": text }),
+        );
+    })));
+    // Also when this task is aborted: no partial outlives the session.
+    let _partials = PartialsGuard(slot.tap());
 
     // Single worker keeps chunk order and sequence_id assignment monotonic.
     const NUM_WORKERS: usize = 1;

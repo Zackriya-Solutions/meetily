@@ -42,6 +42,18 @@ export interface VirtualizedTranscriptViewProps {
     onSegmentClick?: (timeSec: number) => void;
     /** Retry a failed live translation (by transcript sequence_id) */
     onRetryTranslation?: (sequenceId: number) => void;
+    /** Words still being spoken (live partial), shown as a gray italic last line */
+    partialText?: string;
+}
+
+/** The live partial: display-only, not a segment (no streaming effect, not virtualized). */
+function PartialLine({ text }: { text?: string }) {
+    if (!text) return null;
+    return (
+        <p data-testid="partial-line" className="text-sm text-gray-400 italic px-3 py-1" aria-live="polite">
+            {text}
+        </p>
+    );
 }
 
 // Threshold for enabling virtualization (below this, use simple rendering)
@@ -180,6 +192,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     activeIndex = -1,
     onSegmentClick,
     onRetryTranslation,
+    partialText,
 }) => {
     // Create scroll ref first - shared between virtualizer and auto-scroll hook
     const scrollRef = useRef<HTMLDivElement>(null);
@@ -327,7 +340,10 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
 
             {/* Content - add padding when recording to prevent overlap */}
             <div className={isRecording ? 'pt-2' : ''}>
-            {segments.length === 0 ? (
+            {segments.length === 0 && partialText ? (
+                // The first words of a meeting, before any final line
+                <PartialLine text={partialText} />
+            ) : segments.length === 0 ? (
                 // Empty state
                 <motion.div
                     initial={{ opacity: 0 }}
@@ -398,6 +414,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                             );
                         })}
                     </div>
+                    <PartialLine text={partialText} />
 
                     {/* Infinite scroll trigger and loading indicator */}
                     {(hasMore || isLoadingMore) && !isRecording && segments.length > 0 && (
@@ -460,6 +477,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                             );
                         })}
                     </div>
+                    <PartialLine text={partialText} />
 
                     {/* Infinite scroll trigger (for small lists that grow) */}
                     {(hasMore || isLoadingMore) && !isRecording && segments.length > 0 && (

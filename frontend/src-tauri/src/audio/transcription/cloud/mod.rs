@@ -343,6 +343,10 @@ impl TranscriptionProvider for CloudProvider {
         }
     }
 
+    fn live_stream(&self) -> Option<elevenlabs::ScribeLiveSession> {
+        self.scribe.clone()
+    }
+
     async fn is_model_loaded(&self) -> bool {
         true
     }

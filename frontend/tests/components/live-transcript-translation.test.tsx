@@ -31,6 +31,7 @@ const toastError = mock((_m: string, _o?: any) => {});
 const toastInfo = mock((_m: string, _o?: any) => {});
 const toastWarning = mock((_m: string, _o?: any) => {});
 const clipboard: string[] = [];
+const recording = { isRecording: true };
 
 mock.module('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 mock.module('@tauri-apps/api/event', () => ({
@@ -38,7 +39,7 @@ mock.module('@tauri-apps/api/event', () => ({
 }));
 mock.module('sonner', () => ({ toast: { error: toastError, info: toastInfo, success: () => {}, warning: toastWarning } }));
 mock.module('../../src/contexts/RecordingStateContext', () => ({
-  useRecordingState: () => ({ isRecording: true, isPaused: false }),
+  useRecordingState: () => ({ isRecording: recording.isRecording, isPaused: false }),
 }));
 mock.module('../../src/contexts/ConfigContext', () => ({
   useConfig: () => ({ transcriptModelConfig: { provider: 'parakeet', model: 'm' } }),
@@ -98,7 +99,7 @@ const arabicNodes = (node: any) => node.findAll((n: any) => n.type === 'p' && n.
 const transcriptIds = () => ctx.transcripts.map(t => t.id);
 
 beforeEach(async () => {
-  invokeCalls.length = 0; handlers.clear(); clipboard.length = 0; retryError = null;
+  invokeCalls.length = 0; handlers.clear(); clipboard.length = 0; retryError = null; recording.isRecording = true;
   toastError.mockClear(); toastInfo.mockClear();
   Object.defineProperty(globalThis, 'navigator', {
     configurable: true,
@@ -252,5 +253,73 @@ describe('transcription events', () => {
     await act(async () => { ctx.clearTranscripts(); });
     expect(ctx.translations).toEqual({});
     expect(ctx.gaps).toEqual([]);
+  });
+});
+
+describe('partial words (Scribe live)', () => {
+  const partialNodes = () =>
+    renderer!.root.findAll(n => typeof n.type === 'string' && n.props['data-testid'] === 'partial-line');
+
+  test('partial line shows and is replaced', async () => {
+    await emit('transcript-partial', { text: 'Next we will' });
+    let nodes = partialNodes();
+    expect(nodes).toHaveLength(1);
+    expect(textOf(nodes[0])).toBe('Next we will');
+    expect(nodes[0].props.className).toContain('italic');
+    expect(nodes[0].props.className).toContain('text-gray-400');
+    await emit('transcript-partial', { text: 'Next we will look at costs' });
+    nodes = partialNodes();
+    expect(nodes).toHaveLength(1);
+    expect(textOf(nodes[0])).toBe('Next we will look at costs');
+    // The last line, after every final line.
+    const full = JSON.stringify(renderer!.toJSON());
+    expect(full.indexOf('Thanks everyone')).toBeLessThan(full.indexOf('look at costs'));
+    // An empty partial (engine switch, final on its way) clears it.
+    await emit('transcript-partial', { text: '' });
+    expect(partialNodes()).toHaveLength(0);
+  });
+
+  test('partial cleared when final arrives', async () => {
+    await emit('transcript-partial', { text: 'Next we will' });
+    await emit('transcript-update', line(4, 'Next we will look at costs', 30));
+    await tick();
+    expect(partialNodes()).toHaveLength(0);
+    expect(ctx.partialText).toBe('');
+    expect(ctx.transcripts.map(t => t.text)).toContain('Next we will look at costs');
+  });
+
+  test('copy excludes partial', async () => {
+    await emit('transcript-partial', { text: 'Next we will' });
+    await act(async () => { ctx.copyTranscript(); });
+    expect(clipboard).toEqual(['[00:00] Hello team\n[00:05] Please review the budget\n[00:20] Thanks everyone']);
+  });
+
+  test('partial not sent to translation', async () => {
+    invokeCalls.length = 0;
+    await emit('transcript-partial', { text: 'Next we will' });
+    await tick();
+    expect(invokeCalls).toEqual([]);
+    expect(ctx.translations).toEqual({});
+    expect(ctx.transcripts.map(t => t.text)).not.toContain('Next we will');
+    expect(transcriptIds()).toHaveLength(3);
+  });
+
+  test('partial shows before the first line of a meeting', async () => {
+    await act(async () => { ctx.clearTranscripts(); });
+    await emit('transcript-partial', { text: 'Good morning' });
+    const nodes = partialNodes();
+    expect(nodes).toHaveLength(1);
+    expect(textOf(nodes[0])).toBe('Good morning');
+  });
+
+  test('partial cleared on stop and with the transcript', async () => {
+    await emit('transcript-partial', { text: 'Next we will' });
+    await act(async () => { ctx.clearTranscripts(); });
+    expect(ctx.partialText).toBe('');
+    await emit('transcript-partial', { text: 'Next we will' });
+    recording.isRecording = false;
+    await act(async () => { renderer!.update(<Harness />); });
+    expect(ctx.partialText).toBe('');
+    expect(partialNodes()).toHaveLength(0);
   });
 });

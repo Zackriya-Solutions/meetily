@@ -35,7 +35,7 @@ export function TranscriptPanel({
   // Contexts
   const {
     transcripts, transcriptContainerRef, copyTranscript,
-    translations, translationDelay, gaps, retryTranslation,
+    translations, translationDelay, gaps, retryTranslation, partialText,
   } = useTranscripts();
   const { transcriptModelConfig } = useConfig();
   const { isRecording, isPaused } = useRecordingState();
@@ -148,6 +148,7 @@ export function TranscriptPanel({
               enableStreaming={isRecording}
               showConfidence={true}
               onRetryTranslation={retryTranslation}
+              partialText={isRecording ? partialText : ''}
             />
           </div>
         </div>

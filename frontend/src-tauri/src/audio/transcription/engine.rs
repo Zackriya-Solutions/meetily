@@ -50,6 +50,14 @@ impl TranscriptionEngine {
         }
     }
 
+    /// The Scribe live session, when this engine streams live partials.
+    pub fn live_stream(&self) -> Option<super::cloud::elevenlabs::ScribeLiveSession> {
+        match self {
+            Self::Provider(provider) => provider.live_stream(),
+            _ => None,
+        }
+    }
+
     /// True when both handles point at the same engine instance.
     pub fn same_as(&self, other: &Self) -> bool {
         match (self, other) {

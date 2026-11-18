@@ -6,6 +6,7 @@
 
 use super::engine::TranscriptionEngine;
 use super::engine_selection::EngineSelection;
+use super::live_partials::LiveTap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
@@ -79,6 +80,8 @@ pub struct LiveEngineSlot {
     gaps: Arc<Mutex<GapTracker>>,
     local_model_loaded: Arc<AtomicBool>,
     changes: Arc<Mutex<Vec<LiveEngineChange>>>,
+    /// Live partials: attached while the engine in the slot is Scribe.
+    tap: LiveTap,
 }
 
 impl LiveEngineSlot {
@@ -89,7 +92,13 @@ impl LiveEngineSlot {
             gaps: Arc::new(Mutex::new(GapTracker::default())),
             local_model_loaded: Arc::new(AtomicBool::new(false)),
             changes: Arc::new(Mutex::new(Vec::new())),
+            tap: LiveTap::new(),
         }
+    }
+
+    /// The live partials tap (the pipeline offers speech frames to it).
+    pub fn tap(&self) -> LiveTap {
+        self.tap.clone()
     }
 
     /// Replace the live state; takes effect for the next chunk the worker
@@ -131,11 +140,22 @@ impl LiveEngineSlot {
             at_audio_time
         );
         let previous = std::mem::replace(state, next);
-        match (previous, &*state) {
-            (LiveState::On { engine: old, .. }, LiveState::On { engine: new, .. }) if old.same_as(new) => None,
-            (LiveState::On { engine: old, .. }, _) => Some(old),
-            (LiveState::Off, _) => None,
+        let (retired, same) = match (previous, &*state) {
+            (LiveState::On { engine: old, .. }, LiveState::On { engine: new, .. }) if old.same_as(new) => (None, true),
+            (LiveState::On { engine: old, .. }, _) => (Some(old), false),
+            (LiveState::Off, _) => (None, false),
+        };
+        // Every engine change passes here (user switch, off, worker fallback).
+        if !same {
+            match &*state {
+                LiveState::On { engine, .. } => match engine.live_stream() {
+                    Some(session) => self.tap.attach(session),
+                    None => self.tap.detach(),
+                },
+                LiveState::Off => self.tap.detach(),
+            }
         }
+        retired
     }
 
     /// Worker fallback: replace the state only if the slot still holds

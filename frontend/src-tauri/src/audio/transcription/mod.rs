@@ -9,6 +9,7 @@ pub mod engine;
 pub mod worker;
 pub mod engine_selection;
 pub mod live_slot;
+pub mod live_partials;
 pub mod live_control;
 pub mod cloud;
 

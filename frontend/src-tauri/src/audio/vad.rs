@@ -17,6 +17,25 @@ pub struct SpeechSegment {
     pub confidence: f32,
 }
 
+/// Live tap: audio this close to the processing point is held back, so the
+/// teed audio always stays inside the segment (it ends `post_speech_pad`
+/// after the speech, while SpeechEnd fires `redemption_time` after it) and
+/// the commit always carries audio of its own.
+const LIVE_TAP_HOLDBACK_SAMPLES: usize = VAD_SAMPLE_RATE as usize / 4; // 250 ms
+/// Smallest teed frame (fewer, larger frames through the bounded channel).
+const LIVE_TAP_MIN_FRAME_SAMPLES: usize = VAD_SAMPLE_RATE as usize / 10; // 100 ms
+
+/// Speech audio teed while the speech is still going (for live partials).
+/// `speech` numbers the speech bursts of this processor (from 1); within one
+/// speech, frames are contiguous from `offset` 0 and are a strict prefix of
+/// the segment that speech becomes.
+#[derive(Debug, Clone)]
+pub struct LiveSpeechFrame {
+    pub speech: u64,
+    pub offset: usize,
+    pub samples: Vec<f32>,
+}
+
 /// Processes audio in 30ms chunks but returns complete speech segments
 pub struct ContinuousVadProcessor {
     session: VadSession,
@@ -30,6 +49,10 @@ pub struct ContinuousVadProcessor {
     speech_start_sample: usize,
     last_logged_state: bool,
     large_speech_buffer_warned: bool,
+    live_tap: bool,
+    live_speech: u64,
+    live_sent: usize,
+    live_frames: Vec<LiveSpeechFrame>,
 }
 
 impl ContinuousVadProcessor {
@@ -84,6 +107,10 @@ impl ContinuousVadProcessor {
             speech_start_sample: 0,
             last_logged_state: false,
             large_speech_buffer_warned: false,
+            live_tap: false,
+            live_speech: 0,
+            live_sent: 0,
+            live_frames: Vec::new(),
         })
     }
 
@@ -112,6 +139,34 @@ impl ContinuousVadProcessor {
         }
 
         Ok(completed_segments)
+    }
+
+    /// Tee speech frames (see `LiveSpeechFrame`) while on; off drops any not taken.
+    pub fn set_live_tap(&mut self, on: bool) {
+        self.live_tap = on;
+        if !on {
+            self.live_frames.clear();
+        }
+    }
+
+    /// Frames teed since the last call.
+    pub fn take_live_frames(&mut self) -> Vec<LiveSpeechFrame> {
+        std::mem::take(&mut self.live_frames)
+    }
+
+    /// While in speech, silero's current speech is the segment-to-be from its
+    /// (padded) start; tee what is new of it, minus the hold-back.
+    fn tee_live_speech(&mut self) {
+        let current = self.session.get_current_speech();
+        let ready = current.len().saturating_sub(LIVE_TAP_HOLDBACK_SAMPLES);
+        if ready >= self.live_sent + LIVE_TAP_MIN_FRAME_SAMPLES {
+            self.live_frames.push(LiveSpeechFrame {
+                speech: self.live_speech,
+                offset: self.live_sent,
+                samples: current[self.live_sent..ready].to_vec(),
+            });
+            self.live_sent = ready;
+        }
     }
 
     /// Improved resampling from input sample rate to 16kHz with anti-aliasing
@@ -265,6 +320,8 @@ impl ContinuousVadProcessor {
                     // ~2x the file duration and sorted to the end of the transcript.
                     self.speech_start_sample = timestamp_ms * VAD_SAMPLE_RATE as usize / 1000;
                     self.current_speech.clear();
+                    self.live_speech += 1;
+                    self.live_sent = 0;
                 }
                 VadTransition::SpeechEnd { start_timestamp_ms, end_timestamp_ms, samples } => {
                     // Only log if we were previously in speech state
@@ -302,6 +359,9 @@ impl ContinuousVadProcessor {
         // Accumulate speech if we're currently in a speech state
         if self.in_speech {
             self.current_speech.extend_from_slice(chunk);
+            if self.live_tap {
+                self.tee_live_speech();
+            }
         }
 
         self.processed_samples += chunk.len();
@@ -469,6 +529,45 @@ mod tests {
         }
 
         samples
+    }
+
+    /// Frames teed for live partials are, per speech, contiguous and a strict
+    /// prefix of the segment the worker later commits, so the session never
+    /// sends audio twice and the commit always carries audio of its own.
+    #[test]
+    fn live_tap_frames_are_a_strict_prefix_of_each_segment() {
+        // The synthetic fixture gives one detected burst early on; repeat it.
+        let one = generate_test_audio_with_speech(10.0, 16000);
+        let audio: Vec<f32> = (0..3).flat_map(|_| one.iter().copied()).collect();
+        let mut processor = ContinuousVadProcessor::new(16000, 500).expect("processor");
+        processor.set_live_tap(true);
+        let mut streamed: std::collections::BTreeMap<u64, Vec<f32>> = Default::default();
+        let mut segments = Vec::new();
+        // 50 ms windows, like the pipeline's mixer.
+        for window in audio.chunks(800) {
+            segments.extend(processor.process_audio(window).expect("process"));
+            for frame in processor.take_live_frames() {
+                let sent = streamed.entry(frame.speech).or_default();
+                assert_eq!(frame.offset, sent.len(), "frames of one speech are contiguous");
+                sent.extend_from_slice(&frame.samples);
+            }
+        }
+        segments.extend(processor.flush().expect("flush"));
+        assert!(segments.len() >= 2, "fixture must produce several segments: {} {:?}", segments.len(), segments.iter().map(|s| (s.start_timestamp_ms, s.end_timestamp_ms)).collect::<Vec<_>>());
+        assert_eq!(streamed.len(), segments.len());
+        for (i, segment) in segments.iter().enumerate() {
+            let sent = &streamed[&(i as u64 + 1)];
+            assert!(!sent.is_empty(), "segment {i} streamed nothing");
+            assert!(sent.len() < segment.samples.len(), "segment {i}: streamed past its end");
+            assert_eq!(&segment.samples[..sent.len()], &sent[..], "segment {i}: not a prefix");
+        }
+
+        // Tap off: nothing is collected.
+        let mut processor = ContinuousVadProcessor::new(16000, 500).expect("processor");
+        for window in audio.chunks(800) {
+            processor.process_audio(window).expect("process");
+        }
+        assert!(processor.take_live_frames().is_empty());
     }
 
     #[test]

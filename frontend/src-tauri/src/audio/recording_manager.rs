@@ -277,6 +277,7 @@ impl RecordingManager {
             0, // Ignored - using dynamic sizing internally
             48000, // 48kHz sample rate
             Some(recording_sender), // CRITICAL: Pass recording sender to receive pre-mixed audio
+            Some(self.live_slot.tap()), // Live partials while the live engine is Scribe
             mic_name,
             mic_kind,
             sys_name,
