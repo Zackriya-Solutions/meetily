@@ -13,7 +13,7 @@ import {
   type ModelWithStatus,
 } from '@/lib/transcription-model-readiness';
 import { toast } from 'sonner';
-import { consumeLiveForNextRecording, resolveLiveEngineForStart, resolveTranslationForStart, type EngineSelection } from '@/lib/engine-settings';
+import { consumeLiveForNextRecording, isCloudProvider, resolveLiveEngineForStart, resolveTranslationForStart, type EngineSelection } from '@/lib/engine-settings';
 
 const TRANSCRIPTION_RUNTIME_START_ERROR_CODE = 'TRANSCRIPTION_RUNTIME_INITIALIZATION_FAILED';
 const TRANSCRIPTION_RUNTIME_USER_MESSAGE = 'Speech recognition could not initialize. Restart Meetily. If the problem continues, repair or reinstall the app.';
@@ -78,8 +78,10 @@ export function useRecordingStart(
     }
   }, []);
 
-  // Check the selected local transcription provider, not a hardcoded engine.
+  // Check the selected local transcription provider, not a hardcoded engine. Cloud engines have no
+  // local model: the native start validates their key and consent and reports a friendly error.
   const checkTranscriptionModelReady = useCallback(async (provider: string): Promise<boolean> => {
+    if (isCloudProvider(provider)) return true;
     try {
       const commands = getProviderCommands(provider);
 

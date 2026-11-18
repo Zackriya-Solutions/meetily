@@ -29,7 +29,8 @@ afterAll(() => {
 let modelReady = false;
 let liveStartsEnabled = true;
 let startError: string | null = null;
-const LIVE = { provider: 'parakeet', model: 'p', language: 'en' };
+const PARAKEET = { provider: 'parakeet', model: 'p', language: 'en' };
+let LIVE: { provider: string; model: string; language: string } = PARAKEET;
 const calls: Array<[string, unknown]> = [];
 const invokeMock = mock(async (cmd: string, args?: unknown) => {
   calls.push([cmd, args]);
@@ -86,7 +87,7 @@ async function startWith(liveOn: boolean) {
   return calls.filter(([c]) => c === 'start_recording_with_devices_and_meeting');
 }
 
-beforeEach(() => { modelReady = false; startError = null; engine.setLiveForNextRecording(null); });
+beforeEach(() => { modelReady = false; startError = null; LIVE = PARAKEET; engine.setLiveForNextRecording(null); });
 
 describe('start with the live switch', () => {
   test('start passes liveEngine null when switch is off, without requiring a ready model', async () => {
@@ -101,6 +102,17 @@ describe('start with the live switch', () => {
     const started = await startWith(true);
     expect(started.length).toBe(1);
     expect((started[0][1] as any).liveEngine).toEqual(LIVE);
+  });
+
+  test('a cloud live engine starts without a local model check', async () => {
+    for (const provider of ['elevenlabs', 'deepgram', 'custom-openai']) {
+      calls.length = 0;
+      LIVE = { provider, model: 'm', language: 'en' };
+      const started = await startWith(true);
+      expect(started.length).toBe(1);
+      expect((started[0][1] as any).liveEngine).toEqual(LIVE);
+      expect(calls.map(([c]) => c).some(c => c.includes('has_available_models'))).toBe(false);
+    }
   });
 
   test('live start is still blocked when the selected engine model is not ready', async () => {
