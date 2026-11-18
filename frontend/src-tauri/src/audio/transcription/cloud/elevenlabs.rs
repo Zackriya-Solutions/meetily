@@ -38,6 +38,13 @@ const MAX_COMMIT_SAMPLES: usize = 25 * SAMPLE_RATE;
 /// Wait for the committed text after a commit.
 pub const FINAL_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The partials forwarder's connect: short, and never under the session lock.
+const PUSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// The partials forwarder's send, under the session lock: a stalled socket is
+/// dropped quickly so a commit never waits long behind it.
+const PUSH_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+/// After a failed forwarder connect or send, no forwarder connect for this long.
+const PUSH_BACKOFF: Duration = Duration::from_secs(10);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const PARTIALS_CAPACITY: usize = 64;
@@ -280,10 +287,14 @@ impl Drop for Connection {
 impl Connection {
     /// Send `pcm` as <= 1 s messages; `commit` marks the last one.
     async fn send_audio(&mut self, pcm: &[f32], commit: bool) -> Result<(), Failure> {
+        self.send_audio_within(pcm, commit, SEND_TIMEOUT).await
+    }
+
+    async fn send_audio_within(&mut self, pcm: &[f32], commit: bool, timeout: Duration) -> Result<(), Failure> {
         let count = pcm.chunks(MAX_MESSAGE_SAMPLES).count();
         for (i, chunk) in pcm.chunks(MAX_MESSAGE_SAMPLES).enumerate() {
             let msg = encode_audio_message(chunk, commit && i + 1 == count);
-            match tokio::time::timeout(SEND_TIMEOUT, self.sink.send(Message::Text(msg.into()))).await {
+            match tokio::time::timeout(timeout, self.sink.send(Message::Text(msg.into()))).await {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => return Err(Failure::Retry(network_error())),
                 // A stalled network: no second 10 s wait here (the worker retries once).
@@ -333,6 +344,9 @@ struct Inner {
     language: TranscriptLanguage,
     base_url: String,
     final_timeout: Duration,
+    connect_timeout: Duration,
+    /// Connect timeout of the partials forwarder (shorter: partials are optional).
+    push_connect_timeout: Duration,
     /// Set once by `close`/`shutdown`: the session never reconnects after it.
     closed: AtomicBool,
     /// Held for a whole exchange: finals carry no segment id, so segments
@@ -342,6 +356,8 @@ struct Inner {
     /// Latest speech whose streamed audio was committed (changed under `conn`):
     /// its frames still queued in the tap are dropped.
     finished_speech: AtomicU64,
+    /// No forwarder connect before this instant (after a failed one).
+    push_backoff_until: std::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
 impl Inner {
@@ -354,6 +370,10 @@ impl Inner {
     }
 
     async fn connect(&self) -> Result<Connection, Failure> {
+        self.connect_within(self.connect_timeout).await
+    }
+
+    async fn connect_within(&self, timeout: Duration) -> Result<Connection, Failure> {
         let url = realtime_url(&self.base_url, self.language);
         let connector = if url.starts_with("wss://") {
             let config = tls_config().await.ok_or(Failure::Fail(network_error()))?;
@@ -365,7 +385,7 @@ impl Inner {
         let key = HeaderValue::from_str(&self.api_key).map_err(|_| Failure::Fail(auth_error()))?;
         request.headers_mut().insert("xi-api-key", key);
         let connect = tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector);
-        let socket = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
+        let socket = match tokio::time::timeout(timeout, connect).await {
             // A stalled network: no second 10 s wait here (the worker retries once).
             Err(_) => return Err(Failure::Fail(timeout_error())),
             Ok(Err(tungstenite::Error::Http(response))) => {
@@ -465,6 +485,61 @@ impl Inner {
         }
     }
 
+    /// Where a forwarder frame goes (called under the session lock).
+    fn push_target(
+        &self,
+        slot: &mut Option<Connection>,
+        speech: u64,
+        offset: usize,
+        len: usize,
+    ) -> Result<PushTarget, TranscriptionError> {
+        // Closed while waiting for the lock: never reopen.
+        self.ensure_open()?;
+        if speech <= self.finished_speech.load(Ordering::SeqCst) {
+            return Ok(PushTarget::Skip);
+        }
+        if slot.as_mut().is_some_and(|conn| !conn.drain_stale()) {
+            *slot = None;
+        }
+        let expected = match slot.as_ref() {
+            Some(conn) if !conn.streamed.is_empty() => {
+                if conn.streamed_speech != speech {
+                    return Ok(PushTarget::Skip);
+                }
+                conn.streamed.len()
+            }
+            _ => 0,
+        };
+        if offset != expected || expected + len > MAX_PUSH_SAMPLES {
+            return Ok(PushTarget::Skip);
+        }
+        Ok(if slot.is_some() { PushTarget::Open } else { PushTarget::Connect })
+    }
+
+    /// Send forwarder frames on the open socket (short timeout; a failure
+    /// drops the socket and starts the back-off).
+    async fn push_on_open(&self, slot: &mut Option<Connection>, speech: u64, pcm: &[f32]) -> Result<(), TranscriptionError> {
+        let Some(conn) = slot.as_mut() else { return Ok(()) };
+        if let Err(failure) = conn.send_audio_within(pcm, false, PUSH_SEND_TIMEOUT).await {
+            *slot = None;
+            self.start_push_backoff();
+            return Err(failure.into_error());
+        }
+        conn.streamed.extend_from_slice(pcm);
+        conn.streamed_speech = speech;
+        Ok(())
+    }
+
+    fn push_backing_off(&self) -> bool {
+        let until = *self.push_backoff_until.lock().unwrap_or_else(|e| e.into_inner());
+        until.is_some_and(|t| tokio::time::Instant::now() < t)
+    }
+
+    fn start_push_backoff(&self) {
+        *self.push_backoff_until.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(tokio::time::Instant::now() + PUSH_BACKOFF);
+    }
+
     async fn close_connection(&self) {
         let conn = self.conn.lock().await.take();
         if let Some(mut conn) = conn {
@@ -472,6 +547,16 @@ impl Inner {
             perf_debug!("elevenlabs live socket closed");
         }
     }
+}
+
+/// What `push_frames` does with a frame.
+enum PushTarget {
+    /// Ignore it (not the continuation of the streamed speech, over the cap, committed).
+    Skip,
+    /// Send it on the open socket.
+    Open,
+    /// It starts a speech and no socket is open: connect first.
+    Connect,
 }
 
 /// One live Scribe session: the socket is opened lazily and reopened on
@@ -502,6 +587,17 @@ impl ScribeLiveSession {
         base_url: String,
         final_timeout: Duration,
     ) -> Self {
+        Self::with_timeouts(api_key, language, base_url, final_timeout, CONNECT_TIMEOUT, PUSH_CONNECT_TIMEOUT)
+    }
+
+    pub(crate) fn with_timeouts(
+        api_key: String,
+        language: TranscriptLanguage,
+        base_url: String,
+        final_timeout: Duration,
+        connect_timeout: Duration,
+        push_connect_timeout: Duration,
+    ) -> Self {
         let (partials, _) = broadcast::channel(PARTIALS_CAPACITY);
         Self {
             inner: Arc::new(Inner {
@@ -509,10 +605,13 @@ impl ScribeLiveSession {
                 language,
                 base_url,
                 final_timeout,
+                connect_timeout,
+                push_connect_timeout,
                 closed: AtomicBool::new(false),
                 conn: Mutex::new(None),
                 partials,
                 finished_speech: AtomicU64::new(0),
+                push_backoff_until: std::sync::Mutex::new(None),
             }),
         }
     }
@@ -563,45 +662,43 @@ impl ScribeLiveSession {
     /// only in order from the speech start, one uncommitted speech at a time,
     /// up to `MAX_PUSH_SAMPLES`; anything else is ignored (its words then come
     /// with the commit alone). A frame that continues nothing never opens a socket.
+    ///
+    /// Never waits on the network while holding the session lock for long: a
+    /// new socket is opened outside it (short timeout, then a back-off after a
+    /// failure), and sends under it have a short timeout, so a commit queued
+    /// behind the forwarder is delayed by at most `PUSH_SEND_TIMEOUT`.
     pub async fn push_frames(&self, speech: u64, offset: usize, pcm16k: &[f32]) -> Result<(), TranscriptionError> {
         let inner = &self.inner;
         inner.ensure_open()?;
         if pcm16k.is_empty() {
             return Ok(());
         }
-        let mut slot = inner.conn.lock().await;
-        // Closed while waiting for the lock: never reopen.
-        inner.ensure_open()?;
-        if speech <= inner.finished_speech.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        if slot.as_mut().is_some_and(|conn| !conn.drain_stale()) {
-            *slot = None;
-        }
-        let expected = match slot.as_ref() {
-            Some(conn) if !conn.streamed.is_empty() => {
-                if conn.streamed_speech != speech {
-                    return Ok(());
-                }
-                conn.streamed.len()
+        {
+            let mut slot = inner.conn.lock().await;
+            match inner.push_target(&mut slot, speech, offset, pcm16k.len())? {
+                PushTarget::Skip => return Ok(()),
+                PushTarget::Open => return inner.push_on_open(&mut slot, speech, pcm16k).await,
+                PushTarget::Connect => {}
             }
-            _ => 0,
+        }
+        // First frame of a speech and no socket: connect without the lock.
+        if inner.push_backing_off() {
+            return Ok(());
+        }
+        let conn = match inner.connect_within(inner.push_connect_timeout).await {
+            Ok(conn) => conn,
+            Err(failure) => {
+                inner.start_push_backoff();
+                return Err(failure.into_error());
+            }
         };
-        if offset != expected || expected + pcm16k.len() > MAX_PUSH_SAMPLES {
+        let mut slot = inner.conn.lock().await;
+        // Closed, committed or replaced meanwhile: this socket is not needed.
+        if !matches!(inner.push_target(&mut slot, speech, offset, pcm16k.len())?, PushTarget::Connect) {
             return Ok(());
         }
-        let conn = inner.ready(&mut slot).await.map_err(Failure::into_error)?;
-        if conn.streamed.len() != offset {
-            // The socket was replaced in between: the earlier frames are gone.
-            return Ok(());
-        }
-        if let Err(failure) = conn.send_audio(pcm16k, false).await {
-            *slot = None;
-            return Err(failure.into_error());
-        }
-        conn.streamed.extend_from_slice(pcm16k);
-        conn.streamed_speech = speech;
-        Ok(())
+        *slot = Some(conn);
+        inner.push_on_open(&mut slot, speech, pcm16k).await
     }
 
     pub fn subscribe_partials(&self) -> broadcast::Receiver<String> {
@@ -1217,6 +1314,66 @@ mod tests {
                 since_commit = 0;
             }
         }
+    }
+
+    /// A peer that accepts TCP but never answers the WebSocket upgrade (a
+    /// black-holed network); counts the connections it accepted.
+    async fn hanging_listener() -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                held.push(stream);
+            }
+        });
+        (url, accepted)
+    }
+
+    async fn wait_until(what: &str, cond: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    #[tokio::test]
+    async fn a_hung_partials_connect_never_delays_the_commit() {
+        let (url, accepted) = hanging_listener().await;
+        let s = ScribeLiveSession::with_timeouts(
+            KEY.into(),
+            TranscriptLanguage::En,
+            url,
+            FINAL_TIMEOUT,
+            Duration::from_millis(300),
+            Duration::from_secs(3),
+        );
+        let pusher = {
+            let s = s.clone();
+            tokio::spawn(async move { s.push_frames(1, 0, &ramp(1, 8_000)).await })
+        };
+        wait_until("the forwarder's connect", || accepted.load(Ordering::SeqCst) == 1).await;
+
+        let started = tokio::time::Instant::now();
+        let err = s.transcribe_segment(&ramp(1, 16_000)).await.unwrap_err();
+        assert_eq!(classify(&err), CloudErrorKind::Transient);
+        assert_eq!(accepted.load(Ordering::SeqCst), 2, "the commit made its own connect");
+        assert!(!pusher.is_finished(), "the commit did not wait behind the forwarder's connect");
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+
+        // The forwarder gives up on its own short timeout, then backs off: the
+        // next speech does not connect again at once.
+        assert!(pusher.await.unwrap().is_err());
+        let again = tokio::time::Instant::now();
+        s.push_frames(2, 0, &ramp(2, 8_000)).await.unwrap();
+        assert!(again.elapsed() < Duration::from_millis(200));
+        assert_eq!(accepted.load(Ordering::SeqCst), 2, "no connect during the back-off");
     }
 
     #[tokio::test]
