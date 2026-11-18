@@ -36,7 +36,7 @@
 
 ### Task 1: Widget window, settings, snapshot and clock (Rust)
 
-**Files:** Create `frontend/src-tauri/src/widget/{mod.rs,window.rs,snapshot.rs,settings.rs,commands.rs}`; migration `frontend/src-tauri/migrations/20261119010000_recording_widget.sql`; modify `lib.rs` (module, commands, lifecycle hooks on recording start/stop events), `tray.rs` (menu item), `tauri.conf.json` (capability for `recording-widget`), the places that emit `transcript-update` / translation updates / live state to feed the snapshot.
+**Files:** Create `frontend/src-tauri/src/widget/{mod.rs,window.rs,snapshot.rs,settings.rs,commands.rs}`; migration `frontend/src-tauri/migrations/20261119020000_recording_widget.sql`; modify `lib.rs` (module, commands, lifecycle hooks on recording start/stop events), `tray.rs` (menu item), `tauri.conf.json` (capability for `recording-widget`), the places that emit `transcript-update` / translation updates / live state to feed the snapshot.
 - [ ] **Step 1: Failing tests:** `settings_defaults_and_round_trip`; `position_restored_only_on_connected_screen` (pure fn over screen rects); `default_position_top_right_with_margin`; `snapshot_keeps_last_six_and_attaches_translations`; `snapshot_cleared_on_new_recording`; `hidden_flag_resets_on_new_recording`; `clock_reports_paused_and_active_seconds`.
 - [ ] **Step 2:** RED. **Step 3:** implement (window creation/AppKit calls behind a small trait so logic is testable; real calls on macOS only). **Step 4:** full suite. **Step 5:** commit `feat(widget): floating widget window, settings and snapshot`.
 
