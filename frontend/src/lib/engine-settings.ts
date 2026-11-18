@@ -258,10 +258,20 @@ export async function takeLiveSelectionAtStop(): Promise<EngineSelection | null>
   }
 }
 
-/** Selection to start a recording with: null when the live switch is off. */
+/**
+ * The live switch flipped before a recording applies to that next recording only; it is
+ * never saved, so every meeting starts from the saved default (off unless changed in Settings).
+ */
+let liveForNextRecording: boolean | null = null;
+export function setLiveForNextRecording(on: boolean | null): void { liveForNextRecording = on; }
+export function peekLiveForNextRecording(): boolean | null { return liveForNextRecording; }
+
+/** Selection to start a recording with: null when the live switch is off. Consumes the one-shot choice. */
 export async function resolveLiveEngineForStart(): Promise<EngineSelection | null> {
   const settings = await getEngineSettings();
-  return settings.liveStartsEnabled ? settings.liveEngine : null;
+  const on = liveForNextRecording ?? settings.liveStartsEnabled;
+  liveForNextRecording = null;
+  return on ? settings.liveEngine : null;
 }
 
 /**

@@ -72,17 +72,30 @@ beforeEach(() => {
   translationSettings.translationProvider = 'claude';
   settings.liveEngine = { provider: 'localWhisper', model: 'base', language: 'en' };
   engine.forgetLiveSelection();
+  engine.setLiveForNextRecording(null);
 });
 afterEach(async () => { if (renderer) await act(async () => renderer!.unmount()); renderer = undefined; });
 
 describe('before recording', () => {
-  test('switch starts from liveStartsEnabled and persists changes without touching a recording', async () => {
+  test('switch turned on before recording applies to the next recording only and is never saved', async () => {
+    settings.liveStartsEnabled = false;
     await render(false);
-    expect(liveSwitch().props.checked).toBe(true);
-    await act(async () => { await liveSwitch().props.onCheckedChange(false); });
     expect(liveSwitch().props.checked).toBe(false);
+    await act(async () => { await liveSwitch().props.onCheckedChange(true); });
+    expect(liveSwitch().props.checked).toBe(true);
     expect(sent('set_live_transcription')).toHaveLength(0);
-    expect(sent('save_engine_settings').at(-1)![1].settings.liveStartsEnabled).toBe(false);
+    expect(sent('save_engine_settings').some(c => 'liveStartsEnabled' in (c[1]?.settings ?? {}) && c[1].settings.liveStartsEnabled !== settings.liveStartsEnabled)).toBe(false);
+    expect(await engine.resolveLiveEngineForStart()).toEqual(settings.liveEngine);
+    // consumed by that recording: the following one starts off again
+    expect(await engine.resolveLiveEngineForStart()).toBeNull();
+  });
+
+  test('switch turned off before recording keeps the next recording without live', async () => {
+    settings.liveStartsEnabled = false;
+    await render(false);
+    await act(async () => { await liveSwitch().props.onCheckedChange(true); });
+    await act(async () => { await liveSwitch().props.onCheckedChange(false); });
+    expect(await engine.resolveLiveEngineForStart()).toBeNull();
   });
 
   test('picking arabic hides parakeet and moves a parakeet selection to whisper', async () => {

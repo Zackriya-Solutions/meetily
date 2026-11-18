@@ -25,9 +25,11 @@ import {
   getTranslationSettings,
   grantClaudeTranslationConsent,
   hasClaudeTranslationConsent,
+  peekLiveForNextRecording,
   rememberLiveSelection,
   sameSelection,
   setCloudConsent,
+  setLiveForNextRecording,
   setLiveTranscription,
   TRANSCRIPTION_KEYS_CHANGED_EVENT,
   updateEngineSettings,
@@ -128,7 +130,7 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
           console.error('Failed to load translation state:', error);
         }
         if (cancelled) return;
-        setEnabled(isRecording ? running !== null : settings.liveStartsEnabled);
+        setEnabled(isRecording ? running !== null : (peekLiveForNextRecording() ?? settings.liveStartsEnabled));
         setSelection(running ?? settings.liveEngine);
         setTranslateOn(translating);
         setLoaded(true);
@@ -200,16 +202,13 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
       if (await switchRunning(checked ? selection : null)) setEnabled(checked);
       return;
     }
+    // Before a recording the switch is a one-shot choice for the next recording, not a saved default.
     setEnabled(checked);
-    try {
-      await updateEngineSettings({ liveStartsEnabled: checked });
-    } catch (error) {
-      console.error('Failed to save live transcription default:', error);
-    }
+    setLiveForNextRecording(checked);
   };
 
   // During a recording the native side decides (it can refuse: no consent, no key); before one
-  // the switch edits the default used at start.
+  // the translate switch edits the default used at start.
   const handleTranslate = async (checked: boolean) => {
     if (!enabled || translatePending || disabled) return;
     if (checked && !(await consentForTranslation())) {
