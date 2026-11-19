@@ -625,6 +625,7 @@ fn activate_recording_session<R: Runtime>(
     transcription_receiver: tokio::sync::mpsc::UnboundedReceiver<super::AudioChunk>,
     use_default_devices: (bool, bool),
     engine_lifecycle_guard: tokio::sync::OwnedMutexGuard<()>,
+    (live_on, translation_on): (bool, bool),
 ) {
     // Take the device event receiver BEFORE storing manager globally.
     // A background task will process device events (hot-swap) without frontend polling.
@@ -648,6 +649,10 @@ fn activate_recording_session<R: Runtime>(
     // mic-recovery budget).
     finalize_recording_start();
     drop(engine_lifecycle_guard);
+
+    // Fresh widget snapshot / hidden flag before any transcript can arrive;
+    // the widget window opens in the background.
+    crate::widget::on_recording_started(app, live_on, translation_on);
 
     // Start the transcription worker and store its handle
     let task_handle =
@@ -679,6 +684,10 @@ fn activate_recording_session<R: Runtime>(
                     translation_provider: None,
                 };
 
+                if !update.is_partial {
+                    crate::widget::snapshot::push_line(update.sequence_id, &update.text);
+                }
+
                 // Save to recording manager
                 if let Ok(manager_guard) = RECORDING_MANAGER.lock() {
                     if let Some(manager) = manager_guard.as_ref() {
@@ -702,6 +711,7 @@ fn activate_recording_session<R: Runtime>(
             let Some((sequence_id, text, provider)) = parse_translation_update(event.payload()) else {
                 return;
             };
+            crate::widget::snapshot::set_translation(sequence_id, &text);
             if let Ok(manager_guard) = RECORDING_MANAGER.lock() {
                 if let Some(manager) = manager_guard.as_ref() {
                     manager.set_segment_translation(sequence_id, text, provider);
@@ -867,6 +877,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
         transcription_receiver,
         (preferred_mic_name.is_none(), preferred_system_name.is_none()),
         engine_lifecycle_guard,
+        (live_on_at_start, translation_on),
     );
 
     if translation_on {
@@ -1016,6 +1027,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         transcription_receiver,
         (mic_device_name.is_none(), system_device_name.is_none()),
         engine_lifecycle_guard,
+        (live_on_at_start, translation_on),
     );
 
     if translation_on {
@@ -1100,6 +1112,8 @@ async fn stop_recording_for_session<R: Runtime>(
             Err(outcome) => return Ok(outcome),
         }
     };
+    // The recording is ending whatever happens next (stop errors included).
+    crate::widget::on_recording_ended(&app);
 
     let live_slot = manager_for_cleanup.as_ref().map(|m| m.live_slot().clone());
     let live_translation = manager_for_cleanup.as_ref().map(|m| m.live_translation().clone());
@@ -1884,6 +1898,16 @@ pub fn current_recording_folder_and_time() -> Option<(std::path::PathBuf, f64)> 
     let manager = guard.as_ref()?;
     let folder = manager.get_meeting_folder()?;
     Some((folder, manager.get_active_recording_duration().unwrap_or(0.0)))
+}
+
+/// Recording flag and `(is_paused, active seconds)` of the current recording
+/// (pauses excluded, the attachments clock), read under one manager lock.
+pub fn current_clock_inputs() -> (bool, Option<(bool, f64)>) {
+    let guard = RECORDING_MANAGER.lock().unwrap();
+    let session = guard
+        .as_ref()
+        .map(|m| (m.is_paused(), m.get_active_recording_duration().unwrap_or(0.0)));
+    (IS_RECORDING.load(Ordering::SeqCst), session)
 }
 
 /// Ranges of the current recording that were never transcribed live (chunks

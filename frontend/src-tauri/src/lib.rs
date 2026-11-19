@@ -60,6 +60,7 @@ pub mod translation;
 pub mod tray;
 pub mod utils;
 pub mod whisper_engine;
+pub mod widget;
 
 use audio::{list_audio_devices, AudioDevice, trigger_audio_permission};
 use log::{error as log_error, info as log_info};
@@ -695,6 +696,9 @@ pub fn run() {
             // Google Meet auto-detection (idle until enabled + permitted)
             meeting_detect::service::start(_app.handle());
 
+            // Floating recording widget: follow live/translation state for its snapshot
+            widget::init(_app.handle());
+
             // Initialize system tray
             if let Err(e) = tray::create_tray(_app.handle()) {
                 log::error!("Failed to create system tray: {}", e);
@@ -795,6 +799,11 @@ pub fn run() {
                     } else {
                         log::info!("Main window hidden to tray on close request");
                     }
+                } else if window.label() == widget::WIDGET_LABEL {
+                    // Closing the widget (e.g. Cmd+W) hides it for this recording;
+                    // Rust destroys it when the recording ends.
+                    api.prevent_close();
+                    widget::hide(window.app_handle());
                 }
             }
         })
@@ -895,6 +904,15 @@ pub fn run() {
             attachments::commands::read_current_recording_attachment,
             attachments::commands::capture_screenshot,
             attachments::commands::summarize_so_far,
+            // Floating recording widget
+            widget::commands::get_widget_settings,
+            widget::commands::save_widget_settings,
+            widget::commands::get_widget_snapshot,
+            widget::commands::get_recording_clock,
+            widget::commands::hide_recording_widget,
+            widget::commands::show_recording_widget,
+            widget::commands::is_recording_widget_visible,
+            widget::commands::show_main_window,
             audio::recording_commands::get_recording_metadata,
             // Reload sync commands (retrieve transcript history and meeting name)
             audio::recording_commands::get_transcript_history,

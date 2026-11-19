@@ -42,6 +42,7 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
         "resume_recording" => resume_recording_handler(app),
         "stop_recording" => stop_recording_handler(app),
         "open_window" => focus_main_window(app),
+        "toggle_widget" => toggle_widget_handler(app),
         "settings" => {
             focus_main_window(app);
             if let Some(window) = app.get_webview_window("main") {
@@ -115,6 +116,29 @@ fn toggle_recording_handler<R: Runtime>(app: &AppHandle<R>) {
             }
         }
     });
+}
+
+fn toggle_widget_handler<R: Runtime>(app: &AppHandle<R>) {
+    if crate::widget::is_visible() {
+        crate::widget::hide(app);
+        return;
+    }
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = crate::widget::show(&app_clone).await {
+            log::warn!("Tray: could not show the recording widget: {}", e);
+        }
+    });
+}
+
+/// "Show/Hide recording widget", offered while a recording is running or paused.
+fn widget_menu_item<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<tauri::menu::MenuItem<R>> {
+    let label = if crate::widget::is_visible() {
+        "Hide recording widget"
+    } else {
+        "Show recording widget"
+    };
+    MenuItemBuilder::with_id("toggle_widget", label).build(app)
 }
 
 fn pause_recording_handler<R: Runtime>(app: &AppHandle<R>) {
@@ -348,7 +372,8 @@ fn build_menu<R: Runtime>(
             RecordingState::Recording => {
                 builder = builder
                     .item(&MenuItemBuilder::with_id("pause_recording", "⏸ Pause Recording").build(app)?)
-                    .item(&MenuItemBuilder::with_id("stop_recording", "⏹ Stop Recording").build(app)?);
+                    .item(&MenuItemBuilder::with_id("stop_recording", "⏹ Stop Recording").build(app)?)
+                    .item(&widget_menu_item(app)?);
             }
             RecordingState::Pausing => {
                 builder = builder
@@ -365,7 +390,8 @@ fn build_menu<R: Runtime>(
                         &MenuItemBuilder::with_id("resume_recording", "▶ Resume Recording")
                             .build(app)?,
                     )
-                    .item(&MenuItemBuilder::with_id("stop_recording", "⏹ Stop Recording").build(app)?);
+                    .item(&MenuItemBuilder::with_id("stop_recording", "⏹ Stop Recording").build(app)?)
+                    .item(&widget_menu_item(app)?);
             }
             RecordingState::Resuming => {
                 builder = builder
