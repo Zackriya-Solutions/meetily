@@ -15,6 +15,7 @@ import { RecordingStatus, useRecordingState } from '@/contexts/RecordingStateCon
 import type { TranscriptionErrorPayload } from '@/services/transcriptService';
 import { LiveTranscriptionControl } from '@/components/LiveTranscriptionControl';
 import { RecordingAttachmentButtons } from '@/components/RecordingAttachmentButtons';
+import { ShowWidgetButton } from '@/components/ShowWidgetButton';
 import { getLiveTranscriptionState, rememberLiveSelection } from '@/lib/engine-settings';
 import { FINISHING_TRANSLATIONS_MESSAGE, getLiveTranslationState, rememberTranslation } from '@/lib/translation';
 
@@ -502,6 +503,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                       </Tooltip>
 
                       <RecordingAttachmentButtons isRecording={isRecording} />
+                      <ShowWidgetButton isRecording={isRecording} />
                     </>
                   )}
 

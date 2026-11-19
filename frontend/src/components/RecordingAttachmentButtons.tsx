@@ -2,6 +2,8 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
+import { listen } from '@tauri-apps/api/event';
+import { WIDGET_SUMMARY_REQUEST_EVENT, showMainWindow } from '@/lib/widget';
 import { useTranscripts } from '@/contexts/TranscriptContext';
 import { useConfig } from '@/contexts/ConfigContext';
 import { readPinnedSummaryLanguageDefault } from '@/lib/summary-language-preferences';
@@ -101,6 +103,31 @@ export const RecordingAttachmentButtons: React.FC<Props> = ({
     if (unseen.current) { unseen.current = false; return; }
     void runSummary();
   };
+
+  // ✨ in the floating widget: bring the main window back and run the same flow as this ✨.
+  const widgetRequest = useRef<() => void>(() => {});
+  widgetRequest.current = () => {
+    showMainWindow().catch(() => {});
+    if (!isRecording) return;
+    const provider = String(modelConfig?.provider ?? '').toLowerCase();
+    if (!CLOUD_SUMMARY_PROVIDERS.includes(provider)) {
+      toast.info(LOCAL_PROVIDER_TIP);
+      return;
+    }
+    if (linesRef.current.length === 0) {
+      toast.info(NO_TRANSCRIPT_TIP);
+      return;
+    }
+    openSummary();
+  };
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    listen(WIDGET_SUMMARY_REQUEST_EVENT, () => widgetRequest.current())
+      .then(fn => { if (cancelled) fn(); else unlisten = fn; })
+      .catch(() => {});
+    return () => { cancelled = true; unlisten?.(); };
+  }, []);
 
   if (!isRecording) return null;
 

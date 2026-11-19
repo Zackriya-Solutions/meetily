@@ -3,7 +3,7 @@ import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { act, create } from 'react-test-renderer';
 
 const modules = [
-  '@tauri-apps/api/core', 'sonner',
+  '@tauri-apps/api/core', '@tauri-apps/api/event', 'sonner',
   '../../src/contexts/TranscriptContext', '../../src/contexts/ConfigContext',
   '../../src/components/InterimSummaryPanel',
 ] as const;
@@ -22,6 +22,11 @@ mock.module('@tauri-apps/api/core', () => ({
     if (cmd === 'capture_screenshot') { if (shotError) throw shotError; return shotResult; }
     return undefined;
   }),
+}));
+const eventHandlers = new Map<string, (event: { payload: any }) => unknown>();
+mock.module('@tauri-apps/api/event', () => ({
+  listen: async (name: string, cb: any) => { eventHandlers.set(name, cb); return () => { eventHandlers.delete(name); }; },
+  emit: async () => {},
 }));
 mock.module('sonner', () => ({
   toast: {
@@ -227,5 +232,31 @@ describe('recording attachment buttons', () => {
     expect(byLabel('Summary so far').props.disabled).toBe(false);
     act(() => { byLabel('Summary so far').props.onClick(); });
     expect(r.root.findAll((n: any) => n.props['data-testid'] === 'panel').length).toBe(1);
+  });
+});
+
+describe('widget summary request', () => {
+  test('widget-summary-request opens the summary panel and runs summarize', async () => {
+    const f = fakeSummary();
+    render(true, { summarize: f.summarize, readText: f.readText });
+    await flush();
+    const handler = eventHandlers.get('widget-summary-request');
+    expect(handler).toBeDefined();
+    await act(async () => { handler!({ payload: null }); });
+    await flush();
+    expect(calls.map(c => c[0])).toContain('show_main_window');
+    expect(f.summarize).toHaveBeenCalledTimes(1);
+    expect(panelProps).not.toBeNull();
+  });
+
+  test('widget-summary-request with a local provider only shows the window', async () => {
+    provider = 'ollama';
+    const f = fakeSummary();
+    render(true, { summarize: f.summarize, readText: f.readText });
+    await flush();
+    await act(async () => { eventHandlers.get('widget-summary-request')!({ payload: null }); });
+    await flush();
+    expect(calls.map(c => c[0])).toContain('show_main_window');
+    expect(f.summarize).not.toHaveBeenCalled();
   });
 });

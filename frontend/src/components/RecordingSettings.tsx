@@ -9,6 +9,7 @@ import { toast } from 'sonner';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { useConfig } from '@/contexts/ConfigContext';
 import { MeetingDetectionSettings } from '@/components/MeetingDetectionSettings';
+import { WidgetSettings } from '@/components/WidgetSettings';
 import { getEngineSettings, updateEngineSettings } from '@/lib/engine-settings';
 
 export interface RecordingPreferences {
@@ -308,6 +309,9 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
           </div>
         </div>
       </div>
+
+      {/* Floating recording widget */}
+      <WidgetSettings />
 
       {/* Google Meet auto-detect */}
       <MeetingDetectionSettings />
