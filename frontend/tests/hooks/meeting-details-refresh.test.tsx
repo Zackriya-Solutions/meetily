@@ -73,8 +73,8 @@ function SummaryView(props: any) {
   useEffect(() => { mounts += 1; }, []);
   return <output>{props.meeting.id}:{summaryState.summaryStatus}:{JSON.stringify(data.aiSummary)}</output>;
 }
-mock.module('../../src/app/meeting-details/page-content', () => ({ default: SummaryView }));
-const { default: MeetingDetails } = await import('../../src/app/meeting-details/page');
+mock.module('../../src/app/(main)/meeting-details/page-content', () => ({ default: SummaryView }));
+const { default: MeetingDetails } = await import('../../src/app/(main)/meeting-details/page');
 
 let renderer: ReactTestRenderer | undefined;
 const timers = new Map<number, () => Promise<void>>();

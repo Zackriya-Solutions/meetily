@@ -68,7 +68,7 @@ mock.module('../../src/components/ui/tooltip', () => ({
 }));
 
 const { TranscriptProvider, useTranscripts } = await import('../../src/contexts/TranscriptContext');
-const { TranscriptPanel } = await import('../../src/app/_components/TranscriptPanel');
+const { TranscriptPanel } = await import('../../src/app/(main)/_components/TranscriptPanel');
 
 let ctx: ReturnType<typeof useTranscripts>;
 const Probe = () => { ctx = useTranscripts(); return null; };
