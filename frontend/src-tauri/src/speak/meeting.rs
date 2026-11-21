@@ -12,7 +12,13 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::clips::{plan_clip, ClipTarget};
 use super::session::{MeetingContext, MeetingHook, SpokenLine};
+
+/// Today's folder name for clips spoken without a recording.
+fn clip_date() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
 
 pub const SPOKEN_FILE: &str = "speak_lines.json";
 /// Meeting lines sent as context with each request.
@@ -30,6 +36,9 @@ pub struct SavedSpokenLine {
     /// Wall-clock time when it was first saved, "HH:MM:SS" (UTC, like the meeting
     /// transcript's `timestamp`).
     pub timestamp: String,
+    /// The sentence's audio, relative to the meeting folder (`speak_audio/…`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_clip: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -58,6 +67,9 @@ pub fn save_spoken_line(folder: &Path, line: &SpokenLine, now: f64) -> Result<f6
         Some(existing) => {
             existing.arabic = line.arabic.clone();
             existing.english = line.english.clone();
+            if line.audio_clip.is_some() {
+                existing.audio_clip = line.audio_clip.clone();
+            }
             existing.audio_start_time
         }
         None => {
@@ -69,6 +81,7 @@ pub fn save_spoken_line(folder: &Path, line: &SpokenLine, now: f64) -> Result<f6
                 english: line.english.clone(),
                 audio_start_time: at,
                 timestamp: chrono::Utc::now().format("%H:%M:%S").to_string(),
+                audio_clip: line.audio_clip.clone(),
             });
             at
         }
@@ -80,13 +93,32 @@ pub fn save_spoken_line(folder: &Path, line: &SpokenLine, now: f64) -> Result<f6
     Ok(saved_at)
 }
 
+/// A live spoken line with its clip's absolute path (to play it).
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct LiveSpokenLine {
+    #[serde(flatten)]
+    pub line: SavedSpokenLine,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_clip_path: Option<String>,
+}
+
+pub fn live_lines(folder: &Path) -> Vec<LiveSpokenLine> {
+    read_spoken_lines(folder)
+        .into_iter()
+        .map(|line| {
+            let audio_clip_path = line.audio_clip.as_ref().map(|c| folder.join(c).to_string_lossy().to_string());
+            LiveSpokenLine { line, audio_clip_path }
+        })
+        .collect()
+}
+
 /// Spoken lines of the recording in progress (the meeting page reads them when it
 /// mounts mid-recording, so they survive navigating away and back).
 #[tauri::command]
-pub async fn get_live_spoken_lines() -> Result<Vec<SavedSpokenLine>, String> {
+pub async fn get_live_spoken_lines() -> Result<Vec<LiveSpokenLine>, String> {
     let folder = crate::audio::recording_commands::speak_meeting_info(0).and_then(|i| i.folder);
     Ok(match folder {
-        Some(folder) => tokio::task::spawn_blocking(move || read_spoken_lines(&folder)).await.map_err(|e| e.to_string())?,
+        Some(folder) => tokio::task::spawn_blocking(move || live_lines(&folder)).await.map_err(|e| e.to_string())?,
         None => Vec::new(),
     })
 }
@@ -95,11 +127,18 @@ pub async fn get_live_spoken_lines() -> Result<Vec<SavedSpokenLine>, String> {
 /// while a recording is active. No meeting context (used where none is needed).
 pub struct FolderMeetingHook<F: Fn() -> Option<(PathBuf, f64)> + Send + Sync> {
     current: F,
+    app_data: Option<PathBuf>,
 }
 
 impl<F: Fn() -> Option<(PathBuf, f64)> + Send + Sync> FolderMeetingHook<F> {
     pub fn new(current: F) -> Self {
-        Self { current }
+        Self { current, app_data: None }
+    }
+
+    /// Clips spoken without a recording go under this folder.
+    pub fn with_app_data(mut self, app_data: PathBuf) -> Self {
+        self.app_data = Some(app_data);
+        self
     }
 }
 
@@ -116,10 +155,18 @@ impl<F: Fn() -> Option<(PathBuf, f64)> + Send + Sync> MeetingHook for FolderMeet
         let (folder, at) = (self.current)()?;
         save_spoken_line(&folder, line, at).ok()
     }
+
+    fn clip_target(&self, session: u64, id: u64) -> Option<ClipTarget> {
+        let folder = (self.current)().map(|(f, _)| f);
+        plan_clip(folder.as_deref(), self.app_data.as_deref(), session, id, &clip_date())
+    }
 }
 
-/// Production hook: the recording in progress (`recording_commands`).
-pub struct RecordingMeetingHook;
+/// Production hook: the recording in progress (`recording_commands`); clips without a
+/// recording go under `app_data`.
+pub struct RecordingMeetingHook {
+    pub app_data: Option<PathBuf>,
+}
 
 impl MeetingHook for RecordingMeetingHook {
     fn context(&self) -> MeetingContext {
@@ -147,5 +194,10 @@ impl MeetingHook for RecordingMeetingHook {
                 None
             }
         }
+    }
+
+    fn clip_target(&self, session: u64, id: u64) -> Option<ClipTarget> {
+        let folder = crate::audio::recording_commands::speak_meeting_info(0).and_then(|i| i.folder);
+        plan_clip(folder.as_deref(), self.app_data.as_deref(), session, id, &clip_date())
     }
 }

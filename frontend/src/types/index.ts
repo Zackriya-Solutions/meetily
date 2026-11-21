@@ -24,6 +24,8 @@ export interface Transcript {
   improved_text?: string | null;
   enhancement_level?: string | null;
   enrichments?: Enrichment[] | null;
+  /** A "Me (translated)" line's audio, relative to the meeting folder. */
+  audio_clip?: string | null;
 }
 
 export interface TranscriptUpdate {
@@ -157,6 +159,8 @@ export interface TranscriptSegmentData {
   translation?: { text: string; status: 'ok' | 'pending' | 'failed' };
   /** A line you spoke with "Speak translated": `text` is your Arabic, `translation` the English that was spoken. */
   spoken?: boolean;
+  /** A spoken line's audio (▶): absolute, or relative to `folder`. */
+  audioClip?: { path: string; folder?: string | null };
   /** Set when `text` is the improved line: the line as transcribed, shown in a tooltip. */
   originalText?: string;
   /** Enrichment proposals of the line (all statuses; the view hides rejected and low ones). */

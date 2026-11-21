@@ -77,23 +77,27 @@ export function TranscriptPanel({
   const convertedSegments = useMemo(() => {
     const withDecisions = (list: TranscriptSegmentData[]) =>
       Object.keys(decided).length === 0 ? list : list.map(s => (decided[s.id] ? { ...s, enrichments: decided[s.id] } : s));
+    // A spoken line's clip is relative to this meeting's folder.
+    const withFolder = (list: TranscriptSegmentData[]) => list.map(s =>
+      (s.audioClip && s.audioClip.folder == null ? { ...s, audioClip: meetingFolderPath ? { ...s.audioClip, folder: meetingFolderPath } : undefined } : s));
     if (usePagination && segments) {
       // Your spoken lines keep their English: it is what the meeting heard, not a reading aid.
-      return withDecisions(showTranslation ? segments : segments.map(s => (s.translation && !s.spoken ? { ...s, translation: undefined } : s)));
+      return withFolder(withDecisions(showTranslation ? segments : segments.map(s => (s.translation && !s.spoken ? { ...s, translation: undefined } : s))));
     }
     // Convert transcripts to segments for virtualization
-    return withDecisions(transcripts.map(t => ({
+    return withFolder(withDecisions(transcripts.map(t => ({
       id: t.id,
       timestamp: t.audio_start_time ?? 0,
       endTime: t.audio_end_time,
       confidence: t.confidence,
       ...(isSpokenLine(t) ? { spoken: true } : {}),
+      ...(isSpokenLine(t) && t.audio_clip ? { audioClip: { path: t.audio_clip } } : {}),
       translation: (showTranslation || isSpokenLine(t)) && t.translation?.trim()
         ? { text: t.translation, status: 'ok' as const }
         : undefined,
       ...savedLineDisplay(t),
-    })));
-  }, [transcripts, usePagination, segments, showTranslation, decided]);
+    }))));
+  }, [transcripts, usePagination, segments, showTranslation, decided, meetingFolderPath]);
 
   return (
     <div className="flex h-full min-w-0 w-full bg-white flex-col relative @container">

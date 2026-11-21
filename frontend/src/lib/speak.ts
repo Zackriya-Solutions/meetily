@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { Enrichment } from '@/lib/enhancement';
@@ -64,6 +64,10 @@ export interface Utterance {
   stages?: Stages;
   /** English heard by the microphone: maybe another participant (click-only, expires). */
   maybeOther?: boolean;
+  /** The audio that reached the meeting, relative to its folder (set once spoken). */
+  audioClip?: string;
+  /** The same clip as an absolute path (what ▶ plays). */
+  audioClipPath?: string;
 }
 
 /** `speak-levels` (0..1). */
@@ -576,6 +580,9 @@ export interface LiveSpokenLine {
   english: string;
   /** Recording seconds when it was first spoken. */
   audio_start_time: number;
+  /** Its audio, relative to the meeting folder, and as an absolute path. */
+  audio_clip?: string | null;
+  audio_clip_path?: string | null;
 }
 export const SPEAK_SPOKEN_LINE_EVENT = 'speak-spoken-line';
 
@@ -595,6 +602,7 @@ export function withSpokenLines(segments: TranscriptSegmentData[], lines: LiveSp
       text: l.arabic,
       translation: { text: l.english, status: 'ok' as const },
       spoken: true,
+      ...(l.audio_clip_path ? { audioClip: { path: l.audio_clip_path } } : {}),
     }));
   const merged: TranscriptSegmentData[] = [];
   let i = 0;
@@ -684,4 +692,112 @@ export function speakErrorToast(message: string): { description: string; action?
   return isVoiceIdError(message)
     ? { description: message, action: { label: 'Open settings', onClick: requestSpeakSettings } }
     : { description: message };
+}
+
+// ---------------------------------------------------------------------------------------
+// Batch 2: the audio of each sent sentence (▶ / ■), one clip at a time
+// ---------------------------------------------------------------------------------------
+
+/** A clip to play: an absolute `path`, or `path` relative to a saved meeting's `folder`. */
+export interface ClipRef { path: string; folder?: string | null }
+/** `{ gen }`: the playback `play_speak_clip` returned has ended or was stopped. */
+export const SPEAK_CLIP_ENDED_EVENT = 'speak-clip-ended';
+export const clipKey = (c: ClipRef) => `${c.folder ?? ''}|${c.path}`;
+
+interface ClipState { key: string | null; gen: number | null }
+let clipApi: SpeakApi = defaultSpeakApi;
+let clipState: ClipState = { key: null, gen: null };
+let clipListening: Promise<void> | null = null;
+const clipListeners = new Set<() => void>();
+const setClipState = (next: ClipState) => { clipState = next; clipListeners.forEach(fn => fn()); };
+
+/** Tests: the native side the clip player uses. */
+export function setSpeakClipApi(api: SpeakApi) {
+  clipApi = api;
+  clipListening = null;
+  clipState = { key: null, gen: null };
+}
+
+function listenClipEnds() {
+  if (!clipListening) {
+    clipListening = clipApi.listen<{ gen?: number }>(SPEAK_CLIP_ENDED_EVENT, p => {
+      if (typeof p?.gen === 'number' && p.gen === clipState.gen) setClipState({ key: null, gen: null });
+    }).then(() => {}, () => {});
+  }
+  return clipListening;
+}
+
+/** Plays `clip` on the default output (the native side stops any other clip first). */
+export async function playClip(clip: ClipRef): Promise<void> {
+  await listenClipEnds();
+  const key = clipKey(clip);
+  setClipState({ key, gen: null });
+  try {
+    const gen = await clipApi.invoke<number>('play_speak_clip', { path: clip.path, folder: clip.folder ?? null });
+    if (clipState.key === key) setClipState({ key, gen: typeof gen === 'number' ? gen : null });
+  } catch (e) {
+    if (clipState.key === key) setClipState({ key: null, gen: null });
+    throw e;
+  }
+}
+
+export async function stopClip(): Promise<void> {
+  setClipState({ key: null, gen: null });
+  await clipApi.invoke('stop_speak_clip').catch(() => {});
+}
+
+/** True while `clip` is the one playing. */
+export function useClipPlaying(clip: ClipRef | null | undefined): boolean {
+  const key = clip ? clipKey(clip) : null;
+  const playing = useSyncExternalStore(
+    fn => { clipListeners.add(fn); return () => { clipListeners.delete(fn); }; },
+    () => clipState.key,
+    () => null,
+  );
+  return key !== null && playing === key;
+}
+
+// ---------------------------------------------------------------------------------------
+// Batch 2: the card list follows the latest sentence
+// ---------------------------------------------------------------------------------------
+
+/** Within this many px of the bottom counts as "at the bottom". */
+export const STICK_THRESHOLD_PX = 40;
+
+/**
+ * Stick-to-bottom for a scrolling list: on each change of `dep` the list scrolls to the
+ * end while the user is at the bottom; scrolled up, it stays put and `showLatest` turns
+ * on (a "↓ Latest" pill calls `toLatest`). "At the bottom" is decided by the scroll
+ * handler, before new content grows the list.
+ */
+export function useStickToBottom(dep: unknown) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const stuck = useRef(true);
+  const [showLatest, setShowLatest] = useState(false);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    if (stuck.current) {
+      el.scrollTop = el.scrollHeight;
+      setShowLatest(false);
+    } else {
+      setShowLatest(true);
+    }
+  }, [dep]);
+  const onScroll = useCallback(() => {
+    const el = ref.current;
+    if (!el) return;
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight <= STICK_THRESHOLD_PX;
+    stuck.current = near;
+    if (near) setShowLatest(false);
+  }, []);
+  const toLatest = useCallback(() => {
+    const el = ref.current;
+    stuck.current = true;
+    setShowLatest(false);
+    if (!el) return;
+    if (typeof el.scrollTo === 'function') el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    else el.scrollTop = el.scrollHeight;
+  }, []);
+  return { ref, onScroll, showLatest, toLatest };
 }

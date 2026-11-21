@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { MAYBE_OTHER_LABEL, speakClock, STATUS_LABEL, stageLine, takeCardClick, type Utterance } from '@/lib/speak';
 import type { SpeakController } from '@/lib/speak';
+import { ClipButton } from './ClipButton';
 
 type Actions = Pick<SpeakController, 'send' | 'discard' | 'edit' | 'retry' | 'acceptEnrichment' | 'rejectEnrichment'>;
 
@@ -150,8 +151,11 @@ export function UtteranceCard({ utterance: u, actions, compact = false, onEdit, 
         </div>
       )}
 
-      {stage ? (
-        <p className={`${tag} ${stage.done ? 'text-green-700' : 'text-blue-700'}`}>{stage.text}</p>
+      {stage || (!compact && u.audioClipPath) ? (
+        <div className="flex items-center gap-2">
+          {!compact && u.audioClipPath && <ClipButton clip={{ path: u.audioClipPath }} />}
+          {stage && <p className={`${tag} ${stage.done ? 'text-green-700' : 'text-blue-700'}`}>{stage.text}</p>}
+        </div>
       ) : null}
 
       {!editing && (canEdit || u.status === 'interrupted' || (!stage && STATUS_LABEL[u.status])) && (

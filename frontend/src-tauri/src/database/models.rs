@@ -43,6 +43,9 @@ pub struct Transcript {
     pub improved_text: Option<String>,
     pub enhancement_level: Option<String>,
     pub enrichments: Option<String>,
+    // "Speak translated" line: its saved audio, relative to the meeting folder
+    #[sqlx(default)]
+    pub audio_clip: Option<String>,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]

@@ -5,6 +5,7 @@
 
 pub mod activity;
 pub mod capture;
+pub mod clips;
 pub mod commands;
 pub mod cost;
 pub mod devices;

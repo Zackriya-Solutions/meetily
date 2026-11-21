@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch, Notify};
 
+use super::clips::{ClipTarget, ClipWriter};
 use super::cost::CostCounter;
 use super::output::OutputSink;
 use super::tts::{TtsError, TtsProvider};
@@ -21,6 +22,8 @@ pub enum QueueEvent {
     Failed(u64, String),
     /// The output device stopped playing (a device fault, not a voice failure).
     Stalled(u64),
+    /// The item's audio was saved there (sent just before its `Spoken`).
+    ClipSaved(u64, ClipTarget),
 }
 
 /// What the queue needs from the output device (implemented by `OutputSink`).
@@ -104,9 +107,34 @@ pub async fn speak_text(
     Ok(())
 }
 
+/// Copies what is pushed to the meeting output into the item's clip. A cut (stop,
+/// failure, stall) abandons the clip: only a fully spoken item keeps its audio.
+struct ClipTap<'a> {
+    sink: &'a dyn SpeechSink,
+    clip: Mutex<Option<ClipWriter>>,
+}
+
+impl SpeechSink for ClipTap<'_> {
+    fn push_speech(&self, samples: &[f32], rate: u32) {
+        self.sink.push_speech(samples, rate);
+        if let Some(c) = self.clip.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            c.push(samples, rate);
+        }
+    }
+    fn cut_speech(&self) {
+        self.sink.cut_speech();
+        self.clip.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+    fn pending_samples(&self) -> usize {
+        self.sink.pending_samples()
+    }
+}
+
+type Item = (u64, String, Option<ClipTarget>);
+
 #[derive(Default)]
 struct State {
-    pending: VecDeque<(u64, String)>,
+    pending: VecDeque<Item>,
     generation: u64,
 }
 
@@ -138,7 +166,7 @@ impl SpeakQueue {
                         let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
                         s.pending.pop_front().map(|item| (item, s.generation))
                     };
-                    let ((id, text), gen) = match next {
+                    let ((id, text, target), gen) = match next {
                         Some(n) => n,
                         None => {
                             wake.notified().await;
@@ -146,21 +174,29 @@ impl SpeakQueue {
                         }
                     };
                     let _ = events.send(QueueEvent::Speaking(id));
-                    let run = speak_text(tts.as_ref(), sink.as_ref(), Some(cost.as_ref()), &text);
-                    tokio::select! {
-                        r = run => {
-                            let _ = events.send(match r {
-                                Ok(()) => QueueEvent::Spoken(id),
-                                Err(TtsError::OutputStalled) => QueueEvent::Stalled(id),
-                                Err(e) => QueueEvent::Failed(id, e.to_string()),
-                            });
-                        }
-                        _ = gen_rx.wait_for(|g| *g != gen) => {
-                            // Stopped: the future is dropped; cut again in case a chunk was
-                            // pushed between the caller's cut and the drop.
-                            sink.cut_speech();
+                    let tap = ClipTap { sink: sink.as_ref(), clip: Mutex::new(target.clone().map(ClipWriter::start)) };
+                    let run = speak_text(tts.as_ref(), &tap, Some(cost.as_ref()), &text);
+                    let outcome = tokio::select! {
+                        r = run => Some(r),
+                        _ = gen_rx.wait_for(|g| *g != gen) => None,
+                    };
+                    let Some(r) = outcome else {
+                        // Stopped: the future is dropped; cut again in case a chunk was
+                        // pushed between the caller's cut and the drop (also abandons the clip).
+                        tap.cut_speech();
+                        continue;
+                    };
+                    let clip = tap.clip.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    if let (Ok(()), Some(clip), Some(target)) = (&r, clip, target) {
+                        if clip.finish().await {
+                            let _ = events.send(QueueEvent::ClipSaved(id, target));
                         }
                     }
+                    let _ = events.send(match r {
+                        Ok(()) => QueueEvent::Spoken(id),
+                        Err(TtsError::OutputStalled) => QueueEvent::Stalled(id),
+                        Err(e) => QueueEvent::Failed(id, e.to_string()),
+                    });
                 }
             })
         };
@@ -168,7 +204,12 @@ impl SpeakQueue {
     }
 
     pub fn enqueue(&self, id: u64, text: String) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).pending.push_back((id, text));
+        self.enqueue_clip(id, text, None)
+    }
+
+    /// Like `enqueue`, keeping the item's audio at `clip` once fully spoken.
+    pub fn enqueue_clip(&self, id: u64, text: String, clip: Option<ClipTarget>) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).pending.push_back((id, text, clip));
         self.wake.notify_one();
     }
 
@@ -391,6 +432,38 @@ mod tests {
         assert!(matches!(r, Err(TtsError::Network)));
         assert_eq!(sink.pushed.lock().unwrap().len(), 30, "playback had started");
         assert_eq!(sink.cuts.load(Ordering::SeqCst), 1, "and is cut at once");
+    }
+
+    /// The clip of a sentence: exactly the samples handed to the meeting output, saved
+    /// only when it was fully spoken, reported before `Spoken`.
+    #[tokio::test]
+    async fn spoken_sentence_keeps_its_clip_and_a_stopped_one_does_not() {
+        use crate::speak::clips::{plan_clip, read_clip};
+        let dir = tempfile::tempdir().unwrap();
+        let (_tts, sink, _cost, q, mut rx) = setup();
+        let a = plan_clip(Some(dir.path()), None, 1, 1, "d").unwrap();
+        let b = plan_clip(Some(dir.path()), None, 1, 2, "d").unwrap();
+        let c = plan_clip(Some(dir.path()), None, 1, 3, "d").unwrap();
+        q.enqueue_clip(1, "one".into(), Some(a.clone()));
+        assert_eq!(next(&mut rx).await, QueueEvent::Speaking(1));
+        assert_eq!(next(&mut rx).await, QueueEvent::ClipSaved(1, a.clone()));
+        assert_eq!(next(&mut rx).await, QueueEvent::Spoken(1));
+        let (samples, rate) = read_clip(&a.abs).unwrap();
+        assert_eq!(rate, 20, "the TTS rate");
+        assert_eq!(samples.len(), sink.pushed.lock().unwrap().len(), "what the meeting got");
+
+        // Stopped mid-sentence: nothing kept.
+        q.enqueue_clip(2, "stall two".into(), Some(b.clone()));
+        assert_eq!(next(&mut rx).await, QueueEvent::Speaking(2));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        q.stop();
+        // Failed: nothing kept.
+        q.enqueue_clip(3, "fail".into(), Some(c.clone()));
+        assert_eq!(next(&mut rx).await, QueueEvent::Speaking(3));
+        assert!(matches!(next(&mut rx).await, QueueEvent::Failed(3, _)));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let left: Vec<_> = std::fs::read_dir(dir.path().join("speak_audio")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("1-1.wav")]);
     }
 
     #[tokio::test]

@@ -982,6 +982,8 @@ pub fn run() {
             speak::commands::speak_stop,
             speak::commands::speak_stop_audio,
             speak::commands::speak_send,
+            speak::commands::play_speak_clip,
+            speak::commands::stop_speak_clip,
             speak::commands::speak_discard,
             speak::commands::speak_edit,
             speak::commands::speak_type,

@@ -272,8 +272,8 @@ impl TranscriptsRepository {
         let mut inserted = 0;
         for line in lines.iter().filter(|l| !l.english.trim().is_empty()) {
             sqlx::query(
-                "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration, translation, translation_lang, translation_provider, speaker)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'en', 'speak', ?)",
+                "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration, translation, translation_lang, translation_provider, speaker, audio_clip)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'en', 'speak', ?, ?)",
             )
             .bind(format!("transcript-{}", Uuid::new_v4()))
             .bind(meeting_id)
@@ -284,6 +284,7 @@ impl TranscriptsRepository {
             .bind(0.0_f64)
             .bind(&line.english)
             .bind(crate::speak::session::SPEAKER_LABEL)
+            .bind(&line.audio_clip)
             .execute(pool)
             .await?;
             inserted += 1;
@@ -704,5 +705,48 @@ mod tests {
         let arabic = format!("x{} \u{0645}\u{064A}\u{0632}\u{0627}\u{0646}\u{064A}\u{0629} {}", "\u{0628}".repeat(60), "\u{062A}".repeat(60));
         let ctx = TranscriptsRepository::get_match_context(&arabic, "\u{0645}\u{064A}\u{0632}\u{0627}\u{0646}\u{064A}\u{0629}");
         assert!(ctx.contains("\u{0645}\u{064A}\u{0632}\u{0627}\u{0646}\u{064A}\u{0629}"), "{ctx}");
+    }
+
+    /// Batch 2: the clip of a spoken line is saved with the meeting, read back with its
+    /// transcript, and its folder `speak_audio/` goes with the meeting (the recording
+    /// stays).
+    #[tokio::test]
+    async fn spoken_clip_saved_with_the_meeting_and_removed_with_it() {
+        use crate::database::repositories::meeting::MeetingsRepository;
+        use crate::speak::meeting::{read_spoken_lines, SavedSpokenLine};
+        let pool = test_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        // An older file without clips still reads.
+        std::fs::write(
+            dir.path().join("speak_lines.json"),
+            r#"{"lines":[{"session":1,"id":1,"arabic":"a","english":"A","audio_start_time":2.0,"timestamp":"10:00:00"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(read_spoken_lines(dir.path())[0].audio_clip, None);
+
+        std::fs::create_dir_all(dir.path().join("speak_audio")).unwrap();
+        std::fs::write(dir.path().join("speak_audio/1-2.wav"), b"x").unwrap();
+        std::fs::write(dir.path().join("audio.mp4"), b"x").unwrap();
+        let folder = dir.path().to_string_lossy().to_string();
+        let meeting_id = TranscriptsRepository::save_transcript(&pool, "M", &[], Some(folder)).await.unwrap();
+        let line = SavedSpokenLine {
+            session: 1,
+            id: 2,
+            arabic: "b".into(),
+            english: "B".into(),
+            audio_start_time: 3.0,
+            timestamp: "10:00:01".into(),
+            audio_clip: Some("speak_audio/1-2.wav".into()),
+        };
+        TranscriptsRepository::insert_spoken_lines(&pool, &meeting_id, &[line]).await.unwrap();
+
+        let details = MeetingsRepository::get_meeting(&pool, &meeting_id).await.unwrap().unwrap();
+        assert_eq!(details.transcripts[0].audio_clip.as_deref(), Some("speak_audio/1-2.wav"));
+        let (page, _) = MeetingsRepository::get_meeting_transcripts_paginated(&pool, &meeting_id, 10, 0).await.unwrap();
+        assert_eq!(page[0].audio_clip.as_deref(), Some("speak_audio/1-2.wav"));
+
+        assert!(MeetingsRepository::delete_meeting(&pool, &meeting_id).await.unwrap());
+        assert!(!dir.path().join("speak_audio").exists(), "clips deleted with the meeting");
+        assert!(dir.path().join("audio.mp4").exists(), "the recording is untouched");
     }
 }

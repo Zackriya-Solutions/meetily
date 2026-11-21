@@ -39,6 +39,7 @@ export function convertTranscriptsToSegments(transcripts: Transcript[]): Transcr
         endTime: t.audio_end_time,
         confidence: t.confidence,
         ...(isSpokenLine(t) ? { spoken: true } : {}),
+        ...(isSpokenLine(t) && t.audio_clip ? { audioClip: { path: t.audio_clip } } : {}),
         translation: t.translation?.trim() ? { text: t.translation, status: 'ok' as const } : undefined,
         ...savedLineDisplay(t),
     }));

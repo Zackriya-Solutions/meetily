@@ -95,6 +95,11 @@ impl DeviceBuffer {
         g.hold = 0;
     }
 
+    /// Append everything (a clip being listened to; never the meeting buffers).
+    pub fn extend(&self, data: &[f32]) {
+        self.samples.lock().unwrap_or_else(|e| e.into_inner()).queue.extend(data.iter().copied());
+    }
+
     /// Everything queued so far (used by tests as the "device").
     pub fn take_all(&self) -> Vec<f32> {
         self.samples.lock().unwrap_or_else(|e| e.into_inner()).queue.drain(..).collect()

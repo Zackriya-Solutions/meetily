@@ -22,6 +22,13 @@ impl MeetingsRepository {
             ));
         }
 
+        // The folder is read first: the row is gone after the delete.
+        let folder: Option<(Option<String>,)> = sqlx::query_as("SELECT folder_path FROM meetings WHERE id = ?")
+            .bind(meeting_id)
+            .fetch_optional(pool)
+            .await?;
+        let folder = folder.and_then(|(f,)| f).filter(|f| !f.trim().is_empty());
+
         let mut conn = pool.acquire().await?;
         let mut transaction = conn.begin().await?;
 
@@ -29,6 +36,17 @@ impl MeetingsRepository {
             Ok(success) => {
                 if success {
                     transaction.commit().await?;
+                    // The audio of the sentences spoken with "speak translated" goes with
+                    // the meeting (the recording itself is left as before).
+                    if let Some(folder) = folder {
+                        let clips = std::path::Path::new(&folder).join(crate::speak::clips::CLIP_DIR);
+                        if clips.is_dir() {
+                            let removed = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(clips)).await;
+                            if !matches!(removed, Ok(Ok(()))) {
+                                error!("Could not remove the spoken sentence clips of a deleted meeting");
+                            }
+                        }
+                    }
                     info!(
                         "Successfully deleted meeting {} and all associated data",
                         meeting_id
@@ -97,6 +115,7 @@ impl MeetingsRepository {
                     improved_text: t.improved_text,
                     enhancement_level: t.enhancement_level,
                     enrichments: t.enrichments.as_deref().and_then(|j| serde_json::from_str(j).ok()),
+                    audio_clip: t.audio_clip,
                 })
                 .collect::<Vec<_>>();
 

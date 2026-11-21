@@ -173,6 +173,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
     onEnrichmentDecision,
     enrichmentDecisionHint,
     spoken,
+    audioClip,
 }: {
     id: string;
     timestamp: number;
@@ -194,6 +195,8 @@ const TranscriptSegment = memo(function TranscriptSegment({
     enrichmentDecisionHint?: string;
     /** A line spoken with "Speak translated": Arabic text, English translation. */
     spoken?: boolean;
+    /** Its audio (▶). */
+    audioClip?: { path: string; folder?: string | null };
 }) {
     if (kind === 'gap') {
         return (
@@ -243,7 +246,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
                     </TooltipContent>
                 </Tooltip>
                 <div className="flex-1">
-                    {spoken && <SpokenLineBadge />}
+                    {spoken && <SpokenLineBadge clip={audioClip} />}
                     {isStreaming ? (
                         <div className="bg-gray-100 border border-gray-200 rounded-lg px-3 py-2">
                             <p dir="auto" className="text-base text-gray-800 leading-relaxed">{body}{marker}</p>
@@ -522,6 +525,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         onEnrichmentDecision={onEnrichmentDecision}
                                         enrichmentDecisionHint={enrichmentDecisionHint}
                                         spoken={segment.spoken}
+                                        audioClip={segment.audioClip}
                                     />
                                 </div>
                             );
@@ -591,6 +595,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         onEnrichmentDecision={onEnrichmentDecision}
                                         enrichmentDecisionHint={enrichmentDecisionHint}
                                         spoken={segment.spoken}
+                                        audioClip={segment.audioClip}
                                     />
                                 </motion.div>
                             );

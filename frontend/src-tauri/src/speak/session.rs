@@ -227,6 +227,13 @@ pub struct Utterance {
     /// `OTHER_VOICE_TIMEOUT` unless sent or edited.
     #[serde(default, rename = "maybeOther")]
     pub maybe_other: bool,
+    /// The audio that reached the meeting, relative to its folder (meeting folder or app
+    /// data); set once fully spoken.
+    #[serde(default, rename = "audioClip", skip_serializing_if = "Option::is_none")]
+    pub audio_clip: Option<String>,
+    /// The same clip as an absolute path (to play it).
+    #[serde(default, rename = "audioClipPath", skip_serializing_if = "Option::is_none")]
+    pub audio_clip_path: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -345,6 +352,8 @@ pub struct SpokenLine {
     pub english: String,
     /// Recording seconds when it started playing (None: use the time of saving).
     pub at: Option<f64>,
+    /// Its audio, relative to the meeting folder.
+    pub audio_clip: Option<String>,
 }
 
 pub trait MeetingHook: Send + Sync {
@@ -354,6 +363,10 @@ pub trait MeetingHook: Send + Sync {
     /// Save (or update) a spoken line: the recording seconds it is saved at (an existing
     /// line keeps its time). None when no recording is active or the save failed.
     fn save_spoken(&self, line: &SpokenLine) -> Option<f64>;
+    /// Where the audio of sentence `id` of session `session` is kept (None: not kept).
+    fn clip_target(&self, _session: u64, _id: u64) -> Option<super::clips::ClipTarget> {
+        None
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -926,6 +939,8 @@ impl Actor {
             error: None,
             stages: Stages { heard: Some(now_ms()), ..Stages::default() },
             maybe_other: false,
+            audio_clip: None,
+            audio_clip_path: None,
         };
         self.utts.insert(
             id,
@@ -1256,7 +1271,8 @@ impl Actor {
         let qid = self.next_qid;
         self.next_qid += 1;
         self.in_queue.insert(qid, (id, None));
-        self.queue.enqueue(qid, text);
+        let clip = self.meeting.clip_target(self.session_key, id);
+        self.queue.enqueue_clip(qid, text, clip);
         for eid in accepted {
             self.enqueue_addition(id, &eid);
         }
@@ -1298,6 +1314,7 @@ impl Actor {
             arabic: u.u.said.clone(),
             english: enrich::render_line_for_export(heard, None, &spoken),
             at: self.started_at.get(&id).copied(),
+            audio_clip: u.u.audio_clip.clone().filter(|c| super::clips::is_meeting_clip(c)),
         };
         if let Some(at) = self.meeting.save_spoken(&line) {
             self.events.emit_json(
@@ -1308,6 +1325,8 @@ impl Actor {
                     "arabic": line.arabic,
                     "english": line.english,
                     "audio_start_time": at,
+                    "audio_clip": line.audio_clip,
+                    "audio_clip_path": line.audio_clip.as_ref().and(u.u.audio_clip_path.clone()),
                 }),
             );
         }
@@ -1315,6 +1334,20 @@ impl Actor {
 
     fn on_queue(&mut self, event: QueueEvent) {
         match event {
+            QueueEvent::ClipSaved(qid, target) => {
+                let id = match self.in_queue.get(&qid) {
+                    Some(&(id, None)) if matches!(self.status(id), Some(UtteranceStatus::Queued | UtteranceStatus::Speaking)) => id,
+                    _ => {
+                        // Stopped meanwhile: the sentence did not reach the meeting.
+                        let _ = std::fs::remove_file(&target.abs);
+                        return;
+                    }
+                };
+                if let Some(u) = self.utts.get_mut(&id) {
+                    u.u.audio_clip = Some(target.rel);
+                    u.u.audio_clip_path = Some(target.abs.to_string_lossy().to_string());
+                }
+            }
             QueueEvent::Speaking(qid) => {
                 self.emit_cost();
                 if let Some(&(id, None)) = self.in_queue.get(&qid) {
@@ -2648,6 +2681,57 @@ mod tests {
         assert!(!h.events.0.lock().unwrap().iter().any(|(e, _)| e == SPOKEN_LINE_EVENT));
     }
 
+    /// Batch 2: each sentence that reached the meeting keeps its audio: in the meeting
+    /// folder during a recording (also saved with its line), else under app data by
+    /// date. A stopped sentence keeps nothing.
+    #[tokio::test]
+    async fn spoken_sentences_keep_their_audio_clip() {
+        use crate::speak::meeting::{read_spoken_lines, FolderMeetingHook};
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("meeting");
+        std::fs::create_dir_all(&folder).unwrap();
+        let data = dir.path().join("data");
+        let f = folder.clone();
+        let rec = Arc::new(FolderMeetingHook::new(move || Some((f.clone(), 12.5))).with_app_data(data.clone()));
+        let h = harness_with(config("auto", "correct"), MockTranslator::default(), rec);
+        let id = h.session.type_text("a".into()).await.unwrap();
+        let u = wait_status(&h, id, UtteranceStatus::Spoken).await;
+        settle().await;
+        let lines = read_spoken_lines(&folder);
+        let session = lines[0].session;
+        let rel = format!("speak_audio/{session}-{id}.wav");
+        assert_eq!(u.audio_clip.as_deref(), Some(rel.as_str()));
+        let abs = folder.join(&rel);
+        assert_eq!(u.audio_clip_path.as_deref(), Some(abs.to_string_lossy().as_ref()));
+        assert_eq!(crate::speak::clips::read_clip(&abs).unwrap().0.len(), 4, "the samples sent to the meeting");
+        assert_eq!(lines[0].audio_clip.as_deref(), Some(rel.as_str()));
+        let wire = serde_json::to_value(&u).unwrap();
+        assert_eq!(wire["audioClip"], rel.as_str());
+        let event = h.events.0.lock().unwrap().iter().find(|(e, _)| e == SPOKEN_LINE_EVENT).unwrap().1.clone();
+        assert_eq!(event["audio_clip"], rel.as_str());
+        assert_eq!(event["audio_clip_path"], abs.to_string_lossy().as_ref());
+
+        // Stopped while speaking: no clip.
+        let stop = h.session.type_text("stall b".into()).await.unwrap();
+        wait_status(&h, stop, UtteranceStatus::Speaking).await;
+        h.session.stop_audio().await.unwrap();
+        let u = wait_status(&h, stop, UtteranceStatus::Interrupted).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(u.audio_clip, None);
+        assert!(!folder.join(format!("speak_audio/{session}-{stop}.wav")).exists());
+        assert_eq!(std::fs::read_dir(folder.join("speak_audio")).unwrap().count(), 1, "no part file left");
+
+        // No recording: under app data, by date; no meeting line.
+        let rec = Arc::new(FolderMeetingHook::new(|| None).with_app_data(data.clone()));
+        let h = harness_with(config("auto", "correct"), MockTranslator::default(), rec);
+        let id = h.session.type_text("a".into()).await.unwrap();
+        let u = wait_status(&h, id, UtteranceStatus::Spoken).await;
+        let rel = u.audio_clip.clone().expect("clip");
+        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        assert!(rel.starts_with(&format!("speak_sessions/{date}/")) && rel.ends_with(&format!("-{id}.wav")), "{rel}");
+        assert!(data.join(&rel).exists());
+    }
+
     #[tokio::test]
     async fn stages_recorded() {
         let h = harness("review", "correct");
@@ -2959,8 +3043,11 @@ mod tests {
             error: None,
             stages: Stages::default(),
             maybe_other: false,
+            audio_clip: None,
+            audio_clip_path: None,
         };
         let v = serde_json::to_value(&u).unwrap();
+        assert!(v.get("audioClip").is_none());
         assert_eq!(v["maybeOther"], false);
         assert_eq!(v["stages"], serde_json::json!({ "heard": null, "translated": null, "sent": null, "reached": null }));
         assert_eq!(v["status"], "pending_review");

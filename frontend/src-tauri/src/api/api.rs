@@ -177,6 +177,9 @@ pub struct MeetingTranscript {
     /// Enrichment proposals with their status; only accepted ones go into exports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrichments: Option<Vec<crate::translation::enrich::Enrichment>>,
+    /// A "speak translated" line's audio, relative to the meeting folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_clip: Option<String>,
 }
 
 /// Meeting metadata without transcripts (for pagination)
@@ -937,6 +940,7 @@ pub async fn api_get_meeting_transcripts<R: Runtime>(
                     improved_text: t.improved_text,
                     enhancement_level: t.enhancement_level,
                     enrichments: t.enrichments.as_deref().and_then(|j| serde_json::from_str(j).ok()),
+                    audio_clip: t.audio_clip,
                 })
                 .collect::<Vec<_>>();
 

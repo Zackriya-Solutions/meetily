@@ -291,7 +291,7 @@ async fn build_running<R: Runtime>(
             )),
             output: output.clone(),
             events: Arc::new(app.clone()),
-            meeting: Arc::new(RecordingMeetingHook),
+            meeting: Arc::new(RecordingMeetingHook { app_data: app.path().app_data_dir().ok() }),
             cost: Arc::new(CostCounter::new()),
             faults: Some(faults.clone()),
             others: Some(Arc::new(super::activity::SystemAudioGate { headphones })),
@@ -506,6 +506,61 @@ pub async fn speak_talk_cancel<R: Runtime>(app: AppHandle<R>) -> Result<(), Stri
 #[tauri::command]
 pub async fn speak_stop_audio<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     with_session(&app, |s| async move { s.stop_audio().await }).await
+}
+
+/// Plays a sentence's saved audio on the system default output (never the meeting
+/// device); a second play stops the first. `folder`: a saved meeting's folder, `path`
+/// relative to it; else `path` is absolute. Returns the playback's number, sent back in
+/// `speak-clip-ended { gen }` when it ends or is stopped.
+#[tauri::command]
+pub async fn play_speak_clip<R: Runtime>(app: AppHandle<R>, path: String, folder: Option<String>) -> Result<u64, String> {
+    use super::clips::{self, CLIP_ENDED_EVENT};
+    let app_data = app.path().app_data_dir().ok();
+    let meeting_output = match app.try_state::<crate::state::AppState>() {
+        Some(state) => settings::load_speak_settings(state.db_manager.pool()).await.ok().and_then(|s| s.output_device),
+        None => None,
+    };
+    let (gen, buffer) = tokio::task::spawn_blocking(move || {
+        let file = clips::resolve_clip(&path, folder.as_deref(), app_data.as_deref())?;
+        let (samples, rate) = clips::read_clip(&file)?;
+        let previous = clips::player().playing();
+        let r = clips::player().play(&super::output::CpalBackend { faults: None }, &samples, rate, meeting_output.as_deref());
+        Ok::<_, String>((r, previous))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .and_then(|(r, previous)| {
+        if let (Some(p), Ok(_)) = (previous, &r) {
+            let _ = app.emit(CLIP_ENDED_EVENT, serde_json::json!({ "gen": p }));
+        }
+        r
+    })?;
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            if clips::player().playing() != Some(gen) {
+                return; // stopped or replaced (already reported)
+            }
+            if buffer.len() == 0 {
+                // Let the device play its last buffer before releasing it.
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                if clips::player().ended(gen) {
+                    let _ = app2.emit(CLIP_ENDED_EVENT, serde_json::json!({ "gen": gen }));
+                }
+                return;
+            }
+        }
+    });
+    Ok(gen)
+}
+
+#[tauri::command]
+pub async fn stop_speak_clip<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    if let Some(gen) = super::clips::player().stop() {
+        let _ = app.emit(super::clips::CLIP_ENDED_EVENT, serde_json::json!({ "gen": gen }));
+    }
+    Ok(())
 }
 
 #[tauri::command]

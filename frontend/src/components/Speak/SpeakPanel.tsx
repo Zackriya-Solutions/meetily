@@ -17,6 +17,7 @@ import {
   startBlockedReason,
   useLevels,
   useSpeak,
+  useStickToBottom,
   useWidgetHidden,
   type LevelStore,
   type SpeakApi,
@@ -65,6 +66,8 @@ export function SpeakPanel({ api = defaultSpeakApi, variant = 'page', onCollapse
   const [editRequest, setEditRequest] = useState<{ id: number; n: number } | null>(null);
   const { settings, state, utterances, cost, error, levelStore, partial } = speak;
   const column = variant === 'column';
+  // The newest card stays in view unless the user scrolled up to read older ones.
+  const list = useStickToBottom(utterances);
 
   // ⌨ in the widget: focus the type box (also when the panel opens because of it).
   useEffect(() => {
@@ -127,7 +130,9 @@ export function SpeakPanel({ api = defaultSpeakApi, variant = 'page', onCollapse
         )}
       </div>
 
-      <div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-5 py-4" aria-live="polite">
+      <div className="relative flex min-h-0 flex-1 flex-col">
+      <div ref={list.ref} onScroll={list.onScroll} data-speak-list=""
+        className="min-h-0 flex-1 space-y-2 overflow-y-auto px-5 py-4" aria-live="polite">
         {utterances.length === 0 ? (
           <p className="text-sm text-gray-500">
             {state === 'off' ? 'Press Start, then speak Arabic. Your sentences appear here.' : 'Listening… speak Arabic or type below.'}
@@ -138,6 +143,13 @@ export function SpeakPanel({ api = defaultSpeakApi, variant = 'page', onCollapse
               editRequest={editRequest?.id === u.id ? editRequest.n : undefined} />
           ))
         )}
+      </div>
+      {list.showLatest && (
+        <button type="button" onClick={list.toLatest} title="Show the latest sentence"
+          className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full border border-gray-300 bg-white px-3 py-1 text-xs text-gray-700 shadow hover:bg-gray-50">
+          ↓ Latest
+        </button>
+      )}
       </div>
 
       <div className="space-y-2 border-t border-gray-100 px-5 pb-4 pt-2">
