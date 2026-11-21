@@ -7,6 +7,8 @@ import {
   defaultSpeakApi,
   formatSpeakCost,
   HEADPHONES_HINT,
+  isVoiceIdError,
+  requestSpeakSettings,
   MEET_SILENT_HINT,
   meetIsSilent,
   onCardEditRequest,
@@ -114,6 +116,9 @@ export function SpeakPanel({ api = defaultSpeakApi, variant = 'page', onCollapse
         {partial && <p dir="rtl" className="mt-3 text-sm text-gray-500">يسمع: {partial}…</p>}
         {blocked && <p role="note" className="mt-2 text-sm text-amber-700">{blocked}</p>}
         {error && <p role="alert" className="mt-2 text-sm text-red-600">{error}</p>}
+        {(isVoiceIdError(blocked) || isVoiceIdError(error)) && (
+          <button type="button" className={`${btn} mt-2`} onClick={requestSpeakSettings}>Open settings</button>
+        )}
         {meetIsSilent(state, settings) && <p role="note" className="mt-2 text-sm text-amber-700">{MEET_SILENT_HINT}</p>}
         {wantsHeadphonesHint(settings) && <p role="note" className="mt-2 text-sm text-amber-700">{HEADPHONES_HINT}</p>}
         {state !== 'off' && widgetHidden && (

@@ -641,3 +641,47 @@ export function useLiveSpokenLines(isRecording: boolean, api: SpeakApi = default
   }, [api, isRecording]);
   return useMemo(() => [...lines.values()].sort((a, b) => a.audio_start_time - b.audio_start_time), [lines]);
 }
+
+// ---------------------------------------------------------------------------------------
+// E: "Enter a voice ID" → Open settings (Speak translated tab, voice ID focused)
+// ---------------------------------------------------------------------------------------
+
+/** Any of the "no voice ID" messages (native and panel wordings). */
+export function isVoiceIdError(message: string | null | undefined): boolean {
+  return !!message && /voice id|choose a voice/i.test(message);
+}
+
+let settingsTabRequested = false;
+let voiceIdFocusRequested = false;
+const settingsListeners = new Set<() => void>();
+
+/** Open Settings on the Speak translated tab with the voice ID field focused. */
+export function requestSpeakSettings() {
+  settingsTabRequested = true;
+  voiceIdFocusRequested = true;
+  settingsListeners.forEach(fn => fn());
+}
+/** The main window's listener navigates to Settings. */
+export function onSpeakSettingsRequest(fn: () => void): Unlisten {
+  settingsListeners.add(fn);
+  return () => { settingsListeners.delete(fn); };
+}
+/** The settings page: open the Speak translated tab (once). */
+export function consumeSpeakSettingsTabRequest(): boolean {
+  const was = settingsTabRequested;
+  settingsTabRequested = false;
+  return was;
+}
+/** The Speak translated settings: focus the voice ID field (once). */
+export function consumeVoiceIdFocusRequest(): boolean {
+  const was = voiceIdFocusRequested;
+  voiceIdFocusRequested = false;
+  return was;
+}
+
+/** Toast options for a failed start: an "Open settings" action when the voice ID is missing. */
+export function speakErrorToast(message: string): { description: string; action?: { label: string; onClick: () => void } } {
+  return isVoiceIdError(message)
+    ? { description: message, action: { label: 'Open settings', onClick: requestSpeakSettings } }
+    : { description: message };
+}

@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import {
   defaultSpeakApi,
+  onSpeakSettingsRequest,
   requestCardEdit,
   requestTypeBoxFocus,
   shouldToastNotice,
@@ -50,6 +51,8 @@ export function SpeakGlobalListener({ api = defaultSpeakApi }: { api?: SpeakApi 
       requestCardEdit(p.id);
       goToPanel();
     }));
+    // "Open settings" on a voice ID error: the settings page opens the Speak translated tab.
+    unlisteners.push(onSpeakSettingsRequest(() => router.push('/settings')));
     return () => { cancelled = true; unlisteners.forEach(un => un()); };
   }, [api, router]);
 

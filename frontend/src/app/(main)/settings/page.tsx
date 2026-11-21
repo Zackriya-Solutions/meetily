@@ -11,6 +11,7 @@ import { PreferenceSettings } from '@/components/PreferenceSettings';
 import { SummaryModelSettings } from '@/components/SummaryModelSettings';
 import { BetaSettings } from '@/components/BetaSettings';
 import { SpeakSettings } from '@/components/Speak/SpeakSettings';
+import { consumeSpeakSettingsTabRequest, onSpeakSettingsRequest } from '@/lib/speak';
 import { useConfig } from '@/contexts/ConfigContext';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 
@@ -29,7 +30,9 @@ export default function SettingsPage() {
   const { transcriptModelConfig, setTranscriptModelConfig } = useConfig();
 
   // Animation state for tabs
-  const [activeTab, setActiveTab] = useState('general');
+  // "Open settings" from a voice ID error lands on the Speak translated tab.
+  const [activeTab, setActiveTab] = useState(() => (consumeSpeakSettingsTabRequest() ? 'speak' : 'general'));
+  useEffect(() => onSpeakSettingsRequest(() => { if (consumeSpeakSettingsTabRequest()) setActiveTab('speak'); }), []);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const [underlineStyle, setUnderlineStyle] = useState({ left: 0, width: 0 });
 

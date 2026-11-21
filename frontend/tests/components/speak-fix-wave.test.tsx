@@ -410,3 +410,43 @@ describe('listening settings', () => {
     expect(f.called('save_speak_settings')[0][1].settings).toMatchObject({ listenMode: 'always', alsoSpeakEnglish: true });
   });
 });
+
+describe('E: the voice ID error opens the settings', () => {
+  test('voice ID errors are recognised (all the native wordings)', async () => {
+    const { isVoiceIdError, speakErrorToast } = await import('../../src/lib/speak');
+    for (const m of [
+      'Enter a voice ID before turning on speaking.',
+      'Choose a voice first (voice ID is empty).',
+      'Enter a voice ID first.',
+      'Choose a voice in the Speak translated settings first.',
+    ]) expect(isVoiceIdError(m)).toBe(true);
+    expect(isVoiceIdError('No microphone is available.')).toBe(false);
+    const t = speakErrorToast('Enter a voice ID before turning on speaking.');
+    expect(t.description).toBe('Enter a voice ID before turning on speaking.');
+    expect(t.action?.label).toBe('Open settings');
+    expect(speakErrorToast('No microphone is available.').action).toBeUndefined();
+  });
+
+  test('Open settings in the panel asks for the Speak translated tab with the voice ID focused', async () => {
+    const lib = await import('../../src/lib/speak');
+    const asked: number[] = [];
+    const un = lib.onSpeakSettingsRequest(() => asked.push(1));
+    const f = fakeApi({ get_speak_settings: { ...SETTINGS, voiceId: '' } });
+    await mount(<SpeakPanel api={f.api} variant="column" />);
+    await act(async () => { button('Open settings').props.onClick(); });
+    un();
+    expect(asked.length).toBe(1);
+    expect(lib.consumeSpeakSettingsTabRequest()).toBe(true);
+    expect(lib.consumeSpeakSettingsTabRequest()).toBe(false);
+    // The settings tab then focuses the voice ID field.
+    let focused = 0;
+    await act(async () => {
+      renderer!.unmount();
+      renderer = create(<SpeakSettings api={f.api} />, {
+        createNodeMock: (el: any) => (el.props['aria-label'] === 'Voice ID' ? { focus: () => { focused += 1; } } : {}),
+      });
+    });
+    await flush();
+    expect(focused).toBe(1);
+  });
+});

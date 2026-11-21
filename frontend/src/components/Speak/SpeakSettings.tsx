@@ -1,9 +1,10 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Switch } from '../ui/switch';
 import { Button } from '../ui/button';
 import {
+  consumeVoiceIdFocusRequest,
   defaultSpeakApi,
   HEADPHONES_HINT,
   isLoopbackInput,
@@ -46,6 +47,12 @@ export function SpeakSettings({ api = defaultSpeakApi }: { api?: SpeakApi }) {
   const [status, setStatus] = useState<{ ok: boolean; message: string } | null>(null);
   const [voiceStatus, setVoiceStatus] = useState<{ ok: boolean; message: string } | null>(null);
   const [access, setAccess] = useState<{ ok: boolean; message: string } | null>(null);
+  const voiceRef = useRef<HTMLInputElement>(null);
+  const loaded = draft !== null;
+  // "Open settings" from a voice ID error: focus the field once it is shown.
+  useEffect(() => {
+    if (loaded && consumeVoiceIdFocusRequest()) voiceRef.current?.focus?.();
+  }, [loaded]);
 
   useEffect(() => {
     let cancelled = false;
@@ -169,7 +176,7 @@ export function SpeakSettings({ api = defaultSpeakApi }: { api?: SpeakApi }) {
       <div className="space-y-2">
         <label className="space-y-1 text-sm font-medium text-gray-700">
           <span>Voice ID (ElevenLabs)</span>
-          <input aria-label="Voice ID" className="block h-9 w-full max-w-md rounded-md border border-gray-300 px-3 text-sm"
+          <input ref={voiceRef} aria-label="Voice ID" className="block h-9 w-full max-w-md rounded-md border border-gray-300 px-3 text-sm"
             value={draft.voiceId} onChange={e => patch({ voiceId: e.target.value })} />
         </label>
         <label className="space-y-1 text-sm font-medium text-gray-700">
