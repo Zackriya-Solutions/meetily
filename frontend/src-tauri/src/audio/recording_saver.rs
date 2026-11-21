@@ -29,6 +29,12 @@ pub struct TranscriptSegment {
     pub translation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub translation_provider: Option<String>,
+    /// Corrected / rephrased line (live enhancement); `text` keeps the original.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub improved_text: Option<String>,
+    /// "correct" | "rephrase": the level `improved_text` was made with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enhancement_level: Option<String>,
 }
 
 /// Serialize `metadata`, keeping the `glossary` a user set on the existing file
@@ -93,6 +99,8 @@ pub struct RecordingSaver {
     transcript_segments: Arc<Mutex<Vec<TranscriptSegment>>>,
     /// Translations that arrived before their segment: sequence_id -> (text, provider).
     pending_translations: Arc<Mutex<std::collections::HashMap<u64, (String, Option<String>)>>>,
+    /// Improvements that arrived before their segment: sequence_id -> (text, level).
+    pending_improvements: Arc<Mutex<std::collections::HashMap<u64, (String, String)>>>,
     is_saving: Arc<Mutex<bool>>,
 }
 
@@ -109,6 +117,7 @@ impl RecordingSaver {
             translation_changes: Vec::new(),
             transcript_segments: Arc::new(Mutex::new(Vec::new())),
             pending_translations: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            pending_improvements: Arc::new(Mutex::new(std::collections::HashMap::new())),
             is_saving: Arc::new(Mutex::new(false)),
         }
     }
@@ -172,6 +181,10 @@ impl RecordingSaver {
                     segment.translation = existing.translation.take();
                     segment.translation_provider = existing.translation_provider.take();
                 }
+                if segment.improved_text.is_none() {
+                    segment.improved_text = existing.improved_text.take();
+                    segment.enhancement_level = existing.enhancement_level.take();
+                }
                 *existing = segment.clone();
                 info!("Updated transcript segment {} (seq: {}) - total segments: {}",
                       segment.id, segment.sequence_id, segments.len());
@@ -186,6 +199,17 @@ impl RecordingSaver {
                     {
                         segment.translation = Some(text);
                         segment.translation_provider = provider;
+                    }
+                }
+                if segment.improved_text.is_none() {
+                    if let Some((text, level)) = self
+                        .pending_improvements
+                        .lock()
+                        .ok()
+                        .and_then(|mut p| p.remove(&segment.sequence_id))
+                    {
+                        segment.improved_text = Some(text);
+                        segment.enhancement_level = Some(level);
                     }
                 }
                 segments.push(segment.clone());
@@ -235,6 +259,37 @@ impl RecordingSaver {
         }
     }
 
+    /// Attach an improved (corrected / rephrased) text to the segment with this sequence
+    /// id and rewrite transcripts.json; the original `text` is untouched. One that arrives
+    /// before its segment is kept and attached when the segment is added.
+    pub fn set_segment_improved(&self, sequence_id: u64, text: String, level: String) {
+        let attached = match self.transcript_segments.lock() {
+            Ok(mut segments) => match segments.iter_mut().find(|s| s.sequence_id == sequence_id) {
+                Some(segment) => {
+                    segment.improved_text = Some(text.clone());
+                    segment.enhancement_level = Some(level.clone());
+                    true
+                }
+                None => false,
+            },
+            Err(_) => {
+                error!("Failed to lock transcript segments for an improved line");
+                return;
+            }
+        };
+        if !attached {
+            if let Ok(mut pending) = self.pending_improvements.lock() {
+                pending.insert(sequence_id, (text, level));
+            }
+            return;
+        }
+        if let Some(folder) = &self.meeting_folder {
+            if self.write_transcripts_json(folder).is_err() {
+                warn!("Failed to write transcript improvement update");
+            }
+        }
+    }
+
     /// Legacy method for backward compatibility - converts text to basic segment
     pub fn add_transcript_chunk(&self, text: String) {
         let segment = TranscriptSegment {
@@ -248,6 +303,8 @@ impl RecordingSaver {
             sequence_id: 0,
             translation: None,
             translation_provider: None,
+            improved_text: None,
+            enhancement_level: None,
         };
         self.add_transcript_segment(segment);
     }
@@ -663,6 +720,8 @@ mod metadata_live_tests {
             sequence_id: seq,
             translation: None,
             translation_provider: None,
+            improved_text: None,
+            enhancement_level: None,
         }
     }
 
@@ -703,6 +762,31 @@ mod metadata_live_tests {
             "duration": 1.0, "display_time": "[00:00]", "confidence": 1.0, "sequence_id": 0
         })).unwrap();
         assert!(old.translation.is_none());
+    }
+
+    #[test]
+    fn segment_improvement_written_and_kept_across_upserts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut saver = RecordingSaver::new();
+        saver.meeting_folder = Some(dir.path().to_path_buf());
+
+        saver.add_transcript_segment(seg(1, 0.0));
+        saver.set_segment_improved(1, "Let's review the numbers.".to_string(), "rephrase".to_string());
+        let json = written(dir.path());
+        assert_eq!(json["segments"][0]["improved_text"], "Let's review the numbers.");
+        assert_eq!(json["segments"][0]["enhancement_level"], "rephrase");
+        assert_eq!(json["segments"][0]["text"], "Let us review the numbers", "original kept");
+
+        // The transcript upsert knows nothing of improvements: they survive it.
+        saver.add_transcript_segment(seg(1, 0.0));
+        assert_eq!(written(dir.path())["segments"][0]["improved_text"], "Let's review the numbers.");
+
+        // An improvement that beats its segment is attached when the segment arrives.
+        saver.set_segment_improved(2, "Second.".to_string(), "correct".to_string());
+        saver.add_transcript_segment(seg(2, 3.0));
+        let json = written(dir.path());
+        assert_eq!(json["segments"][1]["improved_text"], "Second.");
+        assert_eq!(json["segments"][1]["enhancement_level"], "correct");
     }
 
     #[test]

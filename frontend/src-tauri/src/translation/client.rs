@@ -9,13 +9,20 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::Deserialize;
 
-use super::prompt::{build_user_prompt, parse_batch_output, SYSTEM_PROMPT};
-use super::worker::{LineToTranslate, TranslateError, Translator};
+use super::prompt::{
+    build_enhance_user_prompt, build_user_prompt, enhance_system_blocks, parse_batch_output,
+    parse_enhanced_output, EnhanceContext, EnhanceLevel, Enhanced, SYSTEM_PROMPT,
+};
+use super::worker::{LineToTranslate, TranslateError, Translator, WorkItem};
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 const SINGLE_MAX_TOKENS: u32 = 1024;
 const PER_LINE_MAX_TOKENS: u32 = 512;
+/// Improved line + translation: about twice the output of a translation.
+const ENHANCE_PER_LINE_MAX_TOKENS: u32 = 1024;
+/// Floor for an enhancement request (one long line plus the JSON wrapper must not be cut).
+const ENHANCE_MIN_MAX_TOKENS: u32 = 2048;
 const MAX_TOKENS_CAP: u32 = 8192;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -116,12 +123,51 @@ impl ClaudeTranslator {
 
     fn request_body(&self, lines: &[LineToTranslate], context: &[(String, String)]) -> serde_json::Value {
         // No temperature/top_p/thinking: Opus 5.5 rejects them.
-        let mut body = serde_json::json!({
+        let body = serde_json::json!({
             "model": self.model,
             "max_tokens": Self::max_tokens_for(lines.len()),
             "system": SYSTEM_PROMPT,
             "messages": [{ "role": "user", "content": build_user_prompt(lines, context) }],
         });
+        self.with_model_params(body)
+    }
+
+    /// Enhancement request: the fixed prefix (instructions, rolling summary, glossary) as
+    /// system blocks with one cache breakpoint on the last of them; recent and new lines
+    /// in an uncached user message.
+    fn enhance_body(
+        &self,
+        level: EnhanceLevel,
+        items: &[WorkItem],
+        recent: &[String],
+        context: &EnhanceContext,
+    ) -> serde_json::Value {
+        let blocks = enhance_system_blocks(level, context);
+        let last = blocks.len().saturating_sub(1);
+        let system: Vec<serde_json::Value> = blocks
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| {
+                if i == last {
+                    serde_json::json!({ "type": "text", "text": text, "cache_control": { "type": "ephemeral" } })
+                } else {
+                    serde_json::json!({ "type": "text", "text": text })
+                }
+            })
+            .collect();
+        let max_tokens = ENHANCE_PER_LINE_MAX_TOKENS
+            .saturating_mul(items.len() as u32)
+            .clamp(ENHANCE_MIN_MAX_TOKENS, MAX_TOKENS_CAP);
+        let body = serde_json::json!({
+            "model": self.model,
+            "max_tokens": max_tokens,
+            "system": system,
+            "messages": [{ "role": "user", "content": build_enhance_user_prompt(items, recent) }],
+        });
+        self.with_model_params(body)
+    }
+
+    fn with_model_params(&self, mut body: serde_json::Value) -> serde_json::Value {
         let support = model_support(&self.model);
         if support.effort {
             body["output_config"] = serde_json::json!({ "effort": "low" });
@@ -147,6 +193,38 @@ impl Translator for ClaudeTranslator {
         if lines.is_empty() {
             return Ok(Vec::new());
         }
+        let text = self.send(&self.request_body(lines, context)).await?;
+        let text = text.trim();
+
+        if lines.len() == 1 {
+            if text.is_empty() {
+                return Err(TranslateError::BadShape);
+            }
+            Ok(vec![text.to_string()])
+        } else {
+            parse_batch_output(text, lines.len())
+        }
+    }
+
+    async fn enhance(
+        &self,
+        level: EnhanceLevel,
+        items: &[WorkItem],
+        recent: &[String],
+        context: &EnhanceContext,
+    ) -> Result<Vec<Enhanced>, TranslateError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let text = self.send(&self.enhance_body(level, items, recent, context)).await?;
+        let wants: Vec<bool> = items.iter().map(|i| i.translate).collect();
+        parse_enhanced_output(&text, &wants)
+    }
+}
+
+impl ClaudeTranslator {
+    /// POST one Messages request; the concatenated text blocks, or the classified error.
+    async fn send(&self, body: &serde_json::Value) -> Result<String, TranslateError> {
         let key = reqwest::header::HeaderValue::from_str(&self.api_key).map_err(|_| TranslateError::Auth)?;
         let mut request = self
             .http
@@ -158,7 +236,7 @@ impl Translator for ClaudeTranslator {
             request = request.header("anthropic-beta", FALLBACK_BETA);
         }
         let response = request
-            .json(&self.request_body(lines, context))
+            .json(body)
             .send()
             .await
             // without_url: keep error text free of anything but the failure kind.
@@ -196,16 +274,7 @@ impl Translator for ClaudeTranslator {
             .filter(|b| b.block_type == "text")
             .filter_map(|b| b.text.as_deref())
             .collect();
-        let text = text.trim();
-
-        if lines.len() == 1 {
-            if text.is_empty() {
-                return Err(TranslateError::BadShape);
-            }
-            Ok(vec![text.to_string()])
-        } else {
-            parse_batch_output(text, lines.len())
-        }
+        Ok(text)
     }
 }
 
@@ -267,36 +336,39 @@ impl OllamaTranslator {
     }
 
     fn request_body(&self, lines: &[LineToTranslate], context: &[(String, String)]) -> serde_json::Value {
+        self.chat_body(SYSTEM_PROMPT, &build_user_prompt(lines, context))
+    }
+
+    /// Same prompt as Claude's enhancement request, as one system string (no caching).
+    fn enhance_body(
+        &self,
+        level: EnhanceLevel,
+        items: &[WorkItem],
+        recent: &[String],
+        context: &EnhanceContext,
+    ) -> serde_json::Value {
+        let system = enhance_system_blocks(level, context).join("\n\n");
+        self.chat_body(&system, &build_enhance_user_prompt(items, recent))
+    }
+
+    fn chat_body(&self, system: &str, user: &str) -> serde_json::Value {
         serde_json::json!({
             "model": self.model,
             "stream": false,
             "messages": [
-                { "role": "system", "content": SYSTEM_PROMPT },
-                { "role": "user", "content": build_user_prompt(lines, context) },
+                { "role": "system", "content": system },
+                { "role": "user", "content": user },
             ],
             "options": { "temperature": 0.2 },
         })
     }
-}
 
-#[async_trait]
-impl Translator for OllamaTranslator {
-    fn provider_name(&self) -> String {
-        "ollama".to_string()
-    }
-
-    async fn translate(
-        &self,
-        lines: &[LineToTranslate],
-        context: &[(String, String)],
-    ) -> Result<Vec<String>, TranslateError> {
-        if lines.is_empty() {
-            return Ok(Vec::new());
-        }
+    /// POST one chat request; the answer without `<think>` blocks, or the classified error.
+    async fn chat(&self, body: &serde_json::Value) -> Result<String, TranslateError> {
         let response = self
             .http
             .post(format!("{}/api/chat", self.endpoint))
-            .json(&self.request_body(lines, context))
+            .json(body)
             .send()
             .await
             .map_err(|e| {
@@ -319,7 +391,25 @@ impl Translator for OllamaTranslator {
             .json()
             .await
             .map_err(|_| TranslateError::Transient("unreadable response".to_string()))?;
-        let text = strip_think(&parsed.message.map(|m| m.content).unwrap_or_default());
+        Ok(strip_think(&parsed.message.map(|m| m.content).unwrap_or_default()))
+    }
+}
+
+#[async_trait]
+impl Translator for OllamaTranslator {
+    fn provider_name(&self) -> String {
+        "ollama".to_string()
+    }
+
+    async fn translate(
+        &self,
+        lines: &[LineToTranslate],
+        context: &[(String, String)],
+    ) -> Result<Vec<String>, TranslateError> {
+        if lines.is_empty() {
+            return Ok(Vec::new());
+        }
+        let text = self.chat(&self.request_body(lines, context)).await?;
         let text = text.trim();
 
         if lines.len() == 1 {
@@ -330,6 +420,21 @@ impl Translator for OllamaTranslator {
         } else {
             parse_batch_output(text, lines.len())
         }
+    }
+
+    async fn enhance(
+        &self,
+        level: EnhanceLevel,
+        items: &[WorkItem],
+        recent: &[String],
+        context: &EnhanceContext,
+    ) -> Result<Vec<Enhanced>, TranslateError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let text = self.chat(&self.enhance_body(level, items, recent, context)).await?;
+        let wants: Vec<bool> = items.iter().map(|i| i.translate).collect();
+        parse_enhanced_output(&text, &wants)
     }
 }
 
@@ -412,6 +517,26 @@ mod ollama_tests {
             .await;
         let t = OllamaTranslator::new(Some(&server.uri()), "m".into());
         assert_eq!(t.translate(&[l(1)], &[]).await, Err(TranslateError::BadShape));
+    }
+
+    #[tokio::test]
+    async fn ollama_enhance_uses_one_system_string_without_cache_control() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(chat_body(
+                "{\"items\": [{\"n\": 1, \"improved\": \"fixed\", \"translation\": \"مصحح\"}]}",
+            )))
+            .mount(&server)
+            .await;
+        let t = OllamaTranslator::new(Some(&server.uri()), "m".into());
+        let ctx = EnhanceContext { rolling_summary: Some("Summary".into()), glossary: vec!["Term".into()] };
+        let items = [WorkItem { line: l(1), translate: true, level: Some(EnhanceLevel::Correct) }];
+        let out = t.enhance(EnhanceLevel::Correct, &items, &[], &ctx).await.unwrap();
+        assert_eq!(out, vec![Enhanced { improved: Some("fixed".into()), translation: Some("مصحح".into()) }]);
+        let body: Value = serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("Summary") && system.contains("Term"));
+        assert!(!body.to_string().contains("cache_control"));
     }
 
     #[test]

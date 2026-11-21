@@ -47,6 +47,14 @@ pub fn needs_translation(text: &str) -> bool {
     latin_words >= MIN_LATIN_WORDS
 }
 
+/// Minimum number of words for a line (any script) to be worth improving.
+pub const MIN_ENHANCE_WORDS: usize = 3;
+
+/// True when the line has enough words to be worth correcting or rephrasing.
+pub fn worth_enhancing(text: &str) -> bool {
+    text.split_whitespace().filter(|w| w.chars().any(char::is_alphabetic)).count() >= MIN_ENHANCE_WORDS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

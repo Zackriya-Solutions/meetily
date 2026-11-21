@@ -150,6 +150,9 @@ static TRANSCRIPT_LISTENER_ID: Mutex<Option<tauri::EventId>> = Mutex::new(None);
 /// `translation-update` listener that writes translations into the recording saver.
 /// Removed after the translation drain at stop (late translations still arrive then).
 static TRANSLATION_LISTENER_ID: Mutex<Option<tauri::EventId>> = Mutex::new(None);
+/// `transcript-enhanced` listener that writes improved lines into the recording saver.
+/// Removed with the translation listener at stop.
+static ENHANCED_LISTENER_ID: Mutex<Option<tauri::EventId>> = Mutex::new(None);
 
 const TRANSCRIPTION_RUNTIME_START_ERROR_CODE: &str =
     "TRANSCRIPTION_RUNTIME_INITIALIZATION_FAILED";
@@ -682,6 +685,8 @@ fn activate_recording_session<R: Runtime>(
                     sequence_id: update.sequence_id,
                     translation: None,
                     translation_provider: None,
+                    improved_text: None,
+                    enhancement_level: None,
                 };
 
                 if !update.is_partial {
@@ -719,6 +724,86 @@ fn activate_recording_session<R: Runtime>(
             }
         });
         *TRANSLATION_LISTENER_ID.lock().unwrap() = Some(listener_id);
+    }
+
+    // Persist improved lines (correct / rephrase) as they arrive, beside the original.
+    {
+        use tauri::Listener;
+        if let Some(old) = ENHANCED_LISTENER_ID.lock().unwrap().take() {
+            app.unlisten(old);
+        }
+        let listener_id = app.listen(crate::translation::worker::TRANSCRIPT_ENHANCED_EVENT, move |event: tauri::Event| {
+            let Some((sequence_id, text, level)) = parse_transcript_enhanced(event.payload()) else {
+                return;
+            };
+            if let Ok(manager_guard) = RECORDING_MANAGER.lock() {
+                if let Some(manager) = manager_guard.as_ref() {
+                    manager.set_segment_improved(sequence_id, text, level);
+                }
+            }
+        });
+        *ENHANCED_LISTENER_ID.lock().unwrap() = Some(listener_id);
+    }
+}
+
+/// `(sequence_id, improved text, level)` from a `transcript-enhanced` payload.
+fn parse_transcript_enhanced(payload: &str) -> Option<(u64, String, String)> {
+    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let text = value["improved_text"].as_str()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some((value["sequence_id"].as_u64()?, text.to_string(), value["level"].as_str()?.to_string()))
+}
+
+/// Apply the saved enhancement level and glossary to the current recording's live
+/// session, and start the worker for enhancement-only requests when a level is set,
+/// translation is off and live transcription is on. Enhancement sends transcript text
+/// out like translation does, so it needs the same readiness (consent + key for
+/// Claude); when that is missing it stays off silently: the user never asked for
+/// translation. No recording: nothing to do.
+pub(crate) async fn refresh_live_enhancement<R: Runtime>(app: &AppHandle<R>) {
+    let Ok((slot, session, translation)) = current_live_session() else {
+        return;
+    };
+    let Some(state) = app.try_state::<crate::state::AppState>() else {
+        return;
+    };
+    let pool = state.db_manager.pool();
+    let settings = crate::translation::enhancement::load_enhancement_settings(pool)
+        .await
+        .unwrap_or_else(|_| crate::translation::enhancement::EnhancementSettings::defaults());
+    translation.set_level(crate::translation::prompt::EnhanceLevel::from_setting(&settings.enhancement_level));
+    let global = crate::translation::enhancement::normalize_glossary(&settings.glossary);
+    let meeting = current_recording_folder_and_time()
+        .map(|(folder, _)| crate::translation::enhancement::read_meeting_glossary(&folder))
+        .unwrap_or_default();
+    let mut glossary = meeting;
+    for term in global {
+        if !glossary.iter().any(|t| t.eq_ignore_ascii_case(&term)) {
+            glossary.push(term);
+        }
+    }
+    translation.set_glossary(glossary);
+
+    if !translation.needs_enhancement_worker() || slot.current().await.is_none() {
+        return;
+    }
+    let translator = match build_live_translator(app).await {
+        Ok(translator) => translator,
+        Err(_) => {
+            info!("Live enhancement not started: translation provider not ready");
+            return;
+        }
+    };
+    if !session_live(&session) {
+        return;
+    }
+    let live_on = slot.current().await.is_some();
+    match translation.start_enhancement(live_on, translator, app.clone()) {
+        Ok(true) => info!("Live enhancement on (translation off)"),
+        Ok(false) => {}
+        Err(e) => warn!("Live enhancement not started: {}", e),
     }
 }
 
@@ -883,6 +968,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     if translation_on {
         let _ = app.emit(LIVE_TRANSLATION_CHANGED_EVENT, serde_json::json!({ "enabled": true }));
     }
+    refresh_live_enhancement(&app).await;
 
     // Emit success event
     app.emit("recording-started", serde_json::json!({
@@ -1033,6 +1119,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     if translation_on {
         let _ = app.emit(LIVE_TRANSLATION_CHANGED_EVENT, serde_json::json!({ "enabled": true }));
     }
+    refresh_live_enhancement(&app).await;
 
     // Emit success event
     app.emit("recording-started", serde_json::json!({
@@ -1284,11 +1371,17 @@ async fn stop_recording_for_session<R: Runtime>(
                     manager.set_segment_translation(sequence_id, text, Some(provider.clone()));
                 }
             }
+            for (sequence_id, (text, level)) in translation.improvements() {
+                manager.set_segment_improved(sequence_id, text, level);
+            }
         }
     }
     {
         use tauri::Listener;
         if let Some(listener_id) = TRANSLATION_LISTENER_ID.lock().unwrap().take() {
+            app.unlisten(listener_id);
+        }
+        if let Some(listener_id) = ENHANCED_LISTENER_ID.lock().unwrap().take() {
             app.unlisten(listener_id);
         }
     }
@@ -1696,6 +1789,10 @@ pub async fn set_live_transcription<R: Runtime>(
     if translation.on_live_switched(selection.is_some()) {
         info!("Live translation off (live transcription turned off) at {:.1}s", at_audio_time);
         let _ = app.emit(LIVE_TRANSLATION_CHANGED_EVENT, serde_json::json!({ "enabled": false }));
+    }
+    // Live on again: the enhancement level resumes (translation does not).
+    if selection.is_some() && translation.needs_enhancement_worker() {
+        refresh_live_enhancement(&app).await;
     }
     Ok(())
 }

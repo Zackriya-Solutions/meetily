@@ -5,6 +5,11 @@
 // through `forward` (never blocks, never awaits the translator); the
 // `set_live_translation` command turns it on/off; stop drains it with a
 // deadline. Translation never touches transcription or recording.
+//
+// One worker serves both translation and enhancement (correct / rephrase): it
+// runs while translation is on OR an enhancement level is set. Each line is
+// stamped at `forward` with the level in force then, so a level change applies
+// to new lines only.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -14,11 +19,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio::task::JoinHandle;
 
-use super::detect::needs_translation;
+use super::detect::{needs_translation, worth_enhancing};
+use super::prompt::EnhanceLevel;
 use super::settings::{TranslationSettings, TRANSLATION_PROVIDER_CLAUDE, TRANSLATION_PROVIDER_OLLAMA};
 use super::worker::{
-    spawn_translation_worker, LineToTranslate, TranslationSink, TranslationStatus, TranslationUpdate,
-    Translator,
+    spawn_worker_with_context, LineToTranslate, SharedEnhanceContext, TranslationSink, TranslationStatus,
+    TranslationUpdate, Translator, WorkItem, TRANSCRIPT_ENHANCED_EVENT,
 };
 
 /// How long stop waits for queued translations before failing the rest.
@@ -99,9 +105,16 @@ pub fn check_translation_ready(
 pub type Clock = Arc<dyn Fn() -> f64 + Send + Sync>;
 
 struct State {
-    /// Some while translation is on. Only the session holds the sender, so
-    /// taking it closes the worker's channel (the worker then drains and exits).
-    sender: Option<UnboundedSender<LineToTranslate>>,
+    /// Some while a worker runs (translation on or an enhancement level set). Only
+    /// the session holds the sender, so taking it closes the worker's channel (the
+    /// worker then drains and exits).
+    sender: Option<UnboundedSender<WorkItem>>,
+    /// The translation switch.
+    translate_on: bool,
+    /// Enhancement level for lines forwarded from now on (None = off).
+    level: Option<EnhanceLevel>,
+    /// Improved text and level per line, from `transcript-enhanced`.
+    improved: BTreeMap<u64, (String, String)>,
     sink: Option<Arc<dyn TranslationSink>>,
     provider: String,
     /// Every worker spawned this session (one per enable), awaited at stop.
@@ -118,17 +131,54 @@ struct State {
 struct Inner {
     clock: Clock,
     state: Mutex<State>,
+    /// Rolling summary + glossary read by the worker for every enhancement request.
+    context: SharedEnhanceContext,
 }
 
 impl Inner {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Translation switch off (user). The worker keeps running for enhancement when a
+    /// level is set; otherwise its channel closes. Returns true if translation was on.
     fn disable(&self) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(sender) = state.sender.take() else {
+        let mut state = self.lock();
+        if !state.translate_on {
             return false;
-        };
-        drop(sender);
+        }
+        state.translate_on = false;
+        if state.level.is_none() {
+            drop(state.sender.take());
+        }
         state.changes.push(TranslationChange { audio_time: (self.clock)(), enabled: false });
         true
+    }
+
+    /// Stop everything (live off, or a fatal provider error): translation off and the
+    /// worker's channel closed; the level stays for when live comes back. Returns true if
+    /// translation was on.
+    fn stop_all(&self) -> bool {
+        let mut state = self.lock();
+        drop(state.sender.take());
+        if !state.translate_on {
+            return false;
+        }
+        state.translate_on = false;
+        state.changes.push(TranslationChange { audio_time: (self.clock)(), enabled: false });
+        true
+    }
+
+    /// A worker emitted `transcript-enhanced`: keep it for the stop-time settle.
+    fn track_enhanced(&self, payload: &serde_json::Value) {
+        let (Some(sequence_id), Some(text), Some(level)) = (
+            payload.get("sequence_id").and_then(|v| v.as_u64()),
+            payload.get("improved_text").and_then(|v| v.as_str()),
+            payload.get("level").and_then(|v| v.as_str()),
+        ) else {
+            return;
+        };
+        self.lock().improved.insert(sequence_id, (text.to_string(), level.to_string()));
     }
 
     /// A worker emitted an update: drop finals from the unresolved set.
@@ -160,8 +210,12 @@ impl LiveTranslation {
         Self {
             inner: Arc::new(Inner {
                 clock,
+                context: SharedEnhanceContext::default(),
                 state: Mutex::new(State {
                     sender: None,
+                    translate_on: false,
+                    level: None,
+                    improved: BTreeMap::new(),
                     sink: None,
                     provider: String::new(),
                     workers: Vec::new(),
@@ -175,15 +229,27 @@ impl LiveTranslation {
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.inner.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.lock()
     }
 
+    /// The translation switch (not whether a worker runs for enhancement).
     pub fn is_enabled(&self) -> bool {
-        self.state().sender.is_some()
+        self.state().translate_on
     }
 
-    /// Turn translation on with a fresh worker. Errors when live transcription
-    /// is off; returns Ok(false) (no second worker) when already on.
+    fn spawn_worker(&self, state: &mut State, translator: Arc<dyn Translator>, sink: impl TranslationSink) {
+        let sink: Arc<dyn TranslationSink> = Arc::new(sink);
+        let (tx, rx) = unbounded_channel::<WorkItem>();
+        let tracking = TrackingSink { session: Arc::downgrade(&self.inner), sink: sink.clone() };
+        state.provider = translator.provider_name();
+        state.workers.push(spawn_worker_with_context(rx, translator, tracking, self.inner.context.clone()));
+        state.sender = Some(tx);
+        state.sink = Some(sink);
+    }
+
+    /// Turn translation on, with a fresh worker unless one already runs for
+    /// enhancement (built from the same settings). Errors when live transcription
+    /// is off; returns Ok(false) when translation is already on.
     pub fn enable(
         &self,
         live_on: bool,
@@ -194,68 +260,133 @@ impl LiveTranslation {
             return Err(ERR_LIVE_OFF.to_string());
         }
         let mut state = self.state();
-        if state.sender.is_some() {
+        if state.translate_on {
             return Ok(false);
         }
-        let sink: Arc<dyn TranslationSink> = Arc::new(sink);
-        let (tx, rx) = unbounded_channel();
-        let tracking = TrackingSink { session: Arc::downgrade(&self.inner), sink: sink.clone() };
-        state.provider = translator.provider_name();
-        state.workers.push(spawn_translation_worker(rx, translator, tracking));
-        state.sender = Some(tx);
-        state.sink = Some(sink);
+        if state.sender.is_none() {
+            self.spawn_worker(&mut state, translator, sink);
+        }
+        state.translate_on = true;
         state.changes.push(TranslationChange { audio_time: (self.inner.clock)(), enabled: true });
         Ok(true)
     }
 
     /// Turn translation off (user switch). Lines already forwarded are still
-    /// translated by the old worker. Returns true if it was on.
+    /// translated by the worker. Returns true if it was on.
     pub fn disable(&self) -> bool {
         self.inner.disable()
     }
 
-    /// Live transcription was switched: off turns translation off (returns
-    /// true if it was on); on never re-enables it.
+    /// Live transcription was switched: off turns translation off and stops the
+    /// worker (returns true if translation was on); on never re-enables
+    /// translation (the enhancement worker is restarted by the caller, see
+    /// `needs_enhancement_worker`).
     pub fn on_live_switched(&self, live_on: bool) -> bool {
         if live_on {
             false
         } else {
-            self.disable()
+            self.inner.stop_all()
         }
     }
 
-    /// Transcription worker: queue a final line for translation if translation
-    /// is on and the line is English. Never blocks on the translator (an
-    /// unbounded send). Returns true if the line was queued.
-    pub fn forward(&self, sequence_id: u64, text: &str, audio_start_time: f64) -> bool {
-        if !needs_translation(text) {
-            return false;
+    /// Set the enhancement level for lines forwarded from now on. Off with
+    /// translation off lets the worker wind down; a level with no worker needs
+    /// `start_enhancement`.
+    pub fn set_level(&self, level: Option<EnhanceLevel>) {
+        let mut state = self.state();
+        state.level = level;
+        if level.is_none() && !state.translate_on {
+            drop(state.sender.take());
         }
+    }
+
+    pub fn level(&self) -> Option<EnhanceLevel> {
+        self.state().level
+    }
+
+    /// A level is set but no worker runs (translation off).
+    pub fn needs_enhancement_worker(&self) -> bool {
+        let state = self.state();
+        state.level.is_some() && state.sender.is_none()
+    }
+
+    /// Start the worker for enhancement-only requests. Ok(false) when a worker
+    /// already runs or no level is set.
+    pub fn start_enhancement(
+        &self,
+        live_on: bool,
+        translator: Arc<dyn Translator>,
+        sink: impl TranslationSink,
+    ) -> Result<bool, String> {
+        if !live_on {
+            return Err(ERR_LIVE_OFF.to_string());
+        }
+        let mut state = self.state();
+        if state.sender.is_some() || state.level.is_none() {
+            return Ok(false);
+        }
+        self.spawn_worker(&mut state, translator, sink);
+        Ok(true)
+    }
+
+    /// Meeting context for enhancement requests (rolling summary, glossary).
+    pub fn enhance_context(&self) -> SharedEnhanceContext {
+        self.inner.context.clone()
+    }
+
+    pub fn set_glossary(&self, glossary: Vec<String>) {
+        if let Ok(mut c) = self.inner.context.lock() {
+            c.glossary = glossary;
+        }
+    }
+
+    pub fn set_rolling_summary(&self, summary: Option<String>) {
+        if let Ok(mut c) = self.inner.context.lock() {
+            c.rolling_summary = summary;
+        }
+    }
+
+    /// Transcription worker: queue a final line. It wants a translation when
+    /// translation is on and the line is English; it is improved when a level is
+    /// set and the line is long enough (English or Arabic). Never blocks on the
+    /// translator (an unbounded send). Returns true if the line was queued.
+    pub fn forward(&self, sequence_id: u64, text: &str, audio_start_time: f64) -> bool {
         let mut state = self.state();
         let Some(sender) = &state.sender else {
             return false;
         };
+        let translate = state.translate_on && needs_translation(text);
+        let level = state.level.filter(|_| worth_enhancing(text));
+        if !translate && level.is_none() {
+            return false;
+        }
         let line = LineToTranslate { sequence_id, text: text.to_string(), audio_start_time };
-        if sender.send(line.clone()).is_err() {
+        if sender.send(WorkItem { line: line.clone(), translate, level }).is_err() {
             return false; // worker gone (cannot happen while we hold its sender)
         }
-        state.lines.insert(sequence_id, line);
-        // Same critical section as the send: the worker's final update for
-        // this line takes the lock too, so it always finds the entry.
-        state.unresolved.insert(sequence_id);
+        if translate {
+            state.lines.insert(sequence_id, line);
+            // Same critical section as the send: the worker's final update for
+            // this line takes the lock too, so it always finds the entry.
+            state.unresolved.insert(sequence_id);
+        }
         true
     }
 
-    /// Queue a line that failed (or was never answered) again. Needs translation
-    /// on; a line already in flight or already translated is left alone.
+    /// Queue a line that failed (or was never answered) again, translation only
+    /// (it is never improved twice). Needs translation on; a line already in
+    /// flight or already translated is left alone.
     pub fn retry(&self, sequence_id: u64) -> Result<(), String> {
         let mut state = self.state();
+        if !state.translate_on {
+            return Err(ERR_TRANSLATION_OFF.to_string());
+        }
         let sender = state.sender.clone().ok_or_else(|| ERR_TRANSLATION_OFF.to_string())?;
         let line = state.lines.get(&sequence_id).cloned().ok_or_else(|| ERR_UNKNOWN_LINE.to_string())?;
         if state.unresolved.contains(&sequence_id) || matches!(state.outcomes.get(&sequence_id), Some(Some(_))) {
             return Ok(());
         }
-        sender.send(line).map_err(|_| ERR_TRANSLATION_OFF.to_string())?;
+        sender.send(WorkItem::from(line)).map_err(|_| ERR_TRANSLATION_OFF.to_string())?;
         state.outcomes.remove(&sequence_id);
         state.unresolved.insert(sequence_id);
         Ok(())
@@ -269,6 +400,7 @@ impl LiveTranslation {
         let mut workers = {
             let mut state = self.state();
             drop(state.sender.take());
+            state.translate_on = false;
             std::mem::take(&mut state.workers)
         };
         let deadline = tokio::time::Instant::now() + timeout;
@@ -315,6 +447,11 @@ impl LiveTranslation {
         }
     }
 
+    /// Improved text and level per improved line.
+    pub fn improvements(&self) -> BTreeMap<u64, (String, String)> {
+        self.state().improved.clone()
+    }
+
     /// Final result per forwarded line: Some(arabic) when translated, None when failed.
     pub fn outcomes(&self) -> BTreeMap<u64, Option<String>> {
         self.state().outcomes.clone()
@@ -349,8 +486,11 @@ impl TranslationSink for TrackingSink {
         if let Some(session) = self.session.upgrade() {
             match event {
                 "translation-update" => session.track_update(&payload),
+                TRANSCRIPT_ENHANCED_EVENT => session.track_enhanced(&payload),
+                // Fatal provider error: the worker stopped all requests, translation
+                // and enhancement alike.
                 "translation-error" if payload.get("kind").and_then(|v| v.as_str()) == Some("auth") => {
-                    switched_off = session.disable();
+                    switched_off = session.stop_all();
                 }
                 _ => {}
             }
@@ -366,7 +506,8 @@ impl TranslationSink for TrackingSink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::translation::worker::TranslateError;
+    use crate::translation::prompt::{EnhanceContext, EnhanceLevel, Enhanced};
+    use crate::translation::worker::{TranslateError, WorkItem};
     use async_trait::async_trait;
     use serde_json::Value;
 
@@ -412,6 +553,25 @@ mod tests {
                 return Err(e.clone());
             }
             Ok(lines.iter().map(|l| format!("ar:{}", l.text)).collect())
+        }
+        async fn enhance(
+            &self,
+            _level: EnhanceLevel,
+            items: &[WorkItem],
+            _recent: &[String],
+            _context: &EnhanceContext,
+        ) -> Result<Vec<Enhanced>, TranslateError> {
+            tokio::time::sleep(self.delay).await;
+            if let Some(e) = &self.error {
+                return Err(e.clone());
+            }
+            Ok(items
+                .iter()
+                .map(|i| Enhanced {
+                    improved: Some(format!("fixed:{}", i.line.text)),
+                    translation: i.translate.then(|| format!("ar:{}", i.line.text)),
+                })
+                .collect())
         }
         fn provider_name(&self) -> String {
             "fake".to_string()
@@ -651,5 +811,74 @@ mod tests {
         assert_eq!(s.retry(1), Ok(()));
         s.finish(STOP_DRAIN_TIMEOUT).await;
         assert_eq!(rec.finals().len(), 2);
+    }
+
+    const AR: &str = "تمام خلينا نراجع الأرقام الحين";
+
+    #[tokio::test(start_paused = true)]
+    async fn enhancement_runs_without_translation_and_shares_the_worker() {
+        let s = session();
+        let rec = Recorder::default();
+        // Level set, translation off: a worker is needed for enhancement-only requests.
+        s.set_level(Some(EnhanceLevel::Correct));
+        assert!(s.needs_enhancement_worker());
+        assert_eq!(s.start_enhancement(false, fast(), rec.clone()), Err(ERR_LIVE_OFF.to_string()));
+        assert_eq!(s.start_enhancement(true, fast(), rec.clone()), Ok(true));
+        assert_eq!(s.start_enhancement(true, fast(), rec.clone()), Ok(false), "one worker");
+        assert!(!s.needs_enhancement_worker());
+        assert!(!s.is_enabled(), "translation stays off");
+        assert!(s.changes().is_empty(), "translation history untouched");
+
+        assert!(s.forward(1, EN, 0.0));
+        assert!(s.forward(2, AR, 1.0), "Arabic lines are improved too");
+        assert!(!s.forward(3, "OK thanks", 2.0), "too short to improve");
+
+        // Translation on reuses the running worker; off keeps it for enhancement.
+        assert_eq!(s.enable(true, fast(), rec.clone()), Ok(true));
+        assert!(s.forward(4, EN, 3.0));
+        assert!(s.forward(5, AR, 4.0));
+        assert!(s.disable());
+        assert!(!s.is_enabled());
+        assert!(s.forward(6, EN, 5.0));
+        // Level off with translation off: the worker winds down, nothing is forwarded.
+        s.set_level(None);
+        assert!(!s.forward(7, EN, 6.0));
+        s.finish(STOP_DRAIN_TIMEOUT).await;
+
+        // Only line 4 (English, translation on) has a translation.
+        assert_eq!(rec.finals(), vec![(4, "ok".to_string())]);
+        assert_eq!(s.outcomes(), BTreeMap::from([(4, Some(format!("ar:{EN}")))]));
+        let improved: Vec<u64> = rec.events("transcript-enhanced").iter().map(|p| p["sequence_id"].as_u64().unwrap()).collect();
+        assert_eq!(improved, vec![1, 2, 4, 5, 6]);
+        let kept = s.improvements();
+        assert_eq!(kept.len(), 5);
+        assert_eq!(kept[&2], (format!("fixed:{AR}"), "correct".to_string()));
+        assert_eq!(s.changes().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn level_off_with_translation_is_todays_behaviour() {
+        let s = session();
+        let rec = Recorder::default();
+        s.enable(true, fast(), rec.clone()).unwrap();
+        assert!(!s.needs_enhancement_worker());
+        assert!(!s.forward(1, AR, 0.0), "Arabic is skipped as today");
+        assert!(s.forward(2, EN, 1.0));
+        s.finish(STOP_DRAIN_TIMEOUT).await;
+        assert_eq!(rec.finals(), vec![(2, "ok".to_string())]);
+        assert!(rec.events("transcript-enhanced").is_empty());
+        assert!(s.improvements().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_off_stops_the_enhancement_worker() {
+        let s = session();
+        let rec = Recorder::default();
+        s.set_level(Some(EnhanceLevel::Rephrase));
+        s.start_enhancement(true, fast(), rec.clone()).unwrap();
+        assert!(!s.on_live_switched(false), "translation was not on");
+        assert!(!s.forward(1, EN, 0.0));
+        assert!(s.needs_enhancement_worker(), "restarted when live comes back");
+        s.finish(STOP_DRAIN_TIMEOUT).await;
     }
 }

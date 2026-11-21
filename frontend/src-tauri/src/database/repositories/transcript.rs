@@ -115,9 +115,42 @@ impl TranscriptsRepository {
         Ok(result.rows_affected())
     }
 
-    /// Fill translations from `<folder>/transcripts.json` into the saved rows (the file is
-    /// written as translations arrive, so it holds ones the UI never saw). Returns how many
-    /// rows were updated; a missing or unreadable file updates nothing.
+    /// Late improvement (live correct / rephrase): set `improved_text` and
+    /// `enhancement_level` of the row matched like `apply_late_translation`. The original
+    /// `transcript` column is never touched. Returns the number of rows updated.
+    pub async fn apply_late_enhancement(
+        pool: &SqlitePool,
+        folder_path: &str,
+        audio_start_time: f64,
+        improved_text: &str,
+        level: &str,
+    ) -> Result<u64, SqlxError> {
+        let result = sqlx::query(
+            "UPDATE transcripts
+             SET improved_text = ?, enhancement_level = ?
+             WHERE id = (
+                 SELECT t.id FROM transcripts t
+                 JOIN meetings m ON m.id = t.meeting_id
+                 WHERE m.folder_path = ?
+                   AND t.audio_start_time IS NOT NULL
+                   AND ABS(t.audio_start_time - ?) <= 0.05
+                 ORDER BY ABS(t.audio_start_time - ?) ASC
+                 LIMIT 1
+             )",
+        )
+        .bind(improved_text)
+        .bind(level)
+        .bind(folder_path)
+        .bind(audio_start_time)
+        .bind(audio_start_time)
+        .execute(pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Fill translations and improved lines from `<folder>/transcripts.json` into the saved
+    /// rows (the file is written as they arrive, so it holds ones the UI never saw). Returns
+    /// how many row updates were made; a missing or unreadable file updates nothing.
     pub async fn apply_translations_from_folder(
         pool: &SqlitePool,
         folder_path: &str,
@@ -131,6 +164,13 @@ impl TranscriptsRepository {
         };
         let mut updated = 0;
         for segment in json["segments"].as_array().into_iter().flatten() {
+            if let (Some(start), Some(improved), Some(level)) = (
+                segment["audio_start_time"].as_f64(),
+                segment["improved_text"].as_str().filter(|t| !t.trim().is_empty()),
+                segment["enhancement_level"].as_str(),
+            ) {
+                updated += Self::apply_late_enhancement(pool, folder_path, start, improved, level).await? as usize;
+            }
             let (Some(start), Some(translation)) = (
                 segment["audio_start_time"].as_f64(),
                 segment["translation"].as_str().filter(|t| !t.trim().is_empty()),
@@ -372,6 +412,63 @@ mod tests {
         assert_eq!(rows[1].1, Some("موجود".to_string()));
         // A folder without a file is fine.
         assert_eq!(TranscriptsRepository::apply_translations_from_folder(&pool, "/no/such").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn improved_persisted_with_level() {
+        let pool = test_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_string_lossy().to_string();
+        TranscriptsRepository::save_transcript(
+            &pool,
+            "Improved",
+            &[segment("a", 1.0, None), segment("b", 5.0, None)],
+            Some(folder.clone()),
+        )
+        .await
+        .unwrap();
+        // The UI saved before the late improvements arrived; transcripts.json has them.
+        std::fs::write(
+            dir.path().join("transcripts.json"),
+            serde_json::json!({"version": "1.0", "segments": [
+                {"audio_start_time": 1.0, "text": "a", "improved_text": "A, fixed", "enhancement_level": "rephrase",
+                 "translation": "أ", "translation_provider": "claude"},
+                {"audio_start_time": 5.0, "text": "b"}
+            ]}).to_string(),
+        )
+        .unwrap();
+        let n = TranscriptsRepository::apply_translations_from_folder(&pool, &folder).await.unwrap();
+        assert_eq!(n, 2, "one translation + one improvement");
+
+        let rows: Vec<(String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT transcript, improved_text, enhancement_level, translation FROM transcripts ORDER BY audio_start_time",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        // The original text column is never overwritten.
+        assert_eq!(
+            rows[0],
+            ("English a".to_string(), Some("A, fixed".to_string()), Some("rephrase".to_string()), Some("أ".to_string()))
+        );
+        assert_eq!(rows[1], ("English b".to_string(), None, None, None));
+
+        // Direct late update by folder + time, same tolerance as translations.
+        assert_eq!(
+            TranscriptsRepository::apply_late_enhancement(&pool, &folder, 5.02, "B fixed", "correct").await.unwrap(),
+            1
+        );
+        assert_eq!(
+            TranscriptsRepository::apply_late_enhancement(&pool, "/rec/none", 5.0, "x", "correct").await.unwrap(),
+            0
+        );
+        let b: (String, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT transcript, improved_text, enhancement_level FROM transcripts WHERE audio_start_time = 5.0",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(b, ("English b".to_string(), Some("B fixed".to_string()), Some("correct".to_string())));
     }
 
     #[tokio::test]

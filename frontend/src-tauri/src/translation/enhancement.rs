@@ -214,26 +214,38 @@ pub mod commands {
         super::load_enhancement_settings(state.db_manager.pool()).await
     }
 
+    /// Saving while recording applies the level (to lines from now on) and the glossary
+    /// to the live session.
     #[tauri::command]
-    pub async fn save_enhancement_settings(
+    pub async fn save_enhancement_settings<R: tauri::Runtime>(
+        app: tauri::AppHandle<R>,
         state: tauri::State<'_, crate::state::AppState>,
         settings: EnhancementSettings,
     ) -> Result<(), String> {
-        super::save_enhancement_settings(state.db_manager.pool(), &settings).await
+        super::save_enhancement_settings(state.db_manager.pool(), &settings).await?;
+        crate::audio::recording_commands::refresh_live_enhancement(&app).await;
+        Ok(())
     }
 
     /// Set the glossary of one meeting: `meeting_id` of a saved meeting, or omitted for the
     /// recording in progress. Returns the normalized terms.
     #[tauri::command]
-    pub async fn set_meeting_glossary(
+    pub async fn set_meeting_glossary<R: tauri::Runtime>(
+        app: tauri::AppHandle<R>,
         state: tauri::State<'_, crate::state::AppState>,
         meeting_id: Option<String>,
         glossary: String,
     ) -> Result<Vec<String>, String> {
+        let recording = meeting_id.is_none();
         let folder = super::meeting_folder(state.db_manager.pool(), meeting_id.as_deref()).await?;
-        tokio::task::spawn_blocking(move || super::write_meeting_glossary(&folder, &glossary))
+        let terms = tokio::task::spawn_blocking(move || super::write_meeting_glossary(&folder, &glossary))
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())??;
+        if recording {
+            // The recording in progress: its enhancement requests use the new glossary.
+            crate::audio::recording_commands::refresh_live_enhancement(&app).await;
+        }
+        Ok(terms)
     }
 
     /// The glossary stored with a meeting (saved id, or the recording in progress).

@@ -582,6 +582,12 @@ impl RecordingManager {
         self.recording_saver.add_transcript_segment(segment);
     }
 
+    /// Attach an improved (corrected / rephrased) line to a transcript line
+    /// (persisted to transcripts.json; the original text is kept).
+    pub fn set_segment_improved(&self, sequence_id: u64, text: String, level: String) {
+        self.recording_saver.set_segment_improved(sequence_id, text, level);
+    }
+
     /// Attach a live translation to a transcript line (persisted to transcripts.json).
     pub fn set_segment_translation(&self, sequence_id: u64, text: String, provider: Option<String>) {
         self.recording_saver.set_segment_translation(sequence_id, text, provider);
