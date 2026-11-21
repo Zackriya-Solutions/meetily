@@ -75,6 +75,8 @@ export function TalkButton({ speak, compact = false }: Props) {
   const end = () => { if (phaseRef.current !== 'idle') { setPhase('idle'); setDragX(0); void speak.talkEnd(); } };
   const cancel = () => { if (phaseRef.current !== 'idle') { setPhase('idle'); setDragX(0); void speak.talkCancel(); } };
 
+  // A hold from ⌥Space: its timer starts now.
+  useEffect(() => { if (speak.holding && phaseRef.current === 'idle') setSince(speakClock.now()); }, [speak.holding]);
   // The session stopped or paused: no hold is left open here.
   useEffect(() => { if (!enabled) { phaseRef.current = 'idle'; setPhaseState('idle'); } }, [enabled]);
   // The window lost focus mid-press (not locked): the press is over, send it.
@@ -118,7 +120,7 @@ export function TalkButton({ speak, compact = false }: Props) {
       {active && (
         <div className={`flex min-w-0 flex-1 items-center gap-2 ${compact ? 'text-xs' : 'text-sm'}`}>
           <span aria-hidden className="h-2.5 w-2.5 shrink-0 animate-pulse rounded-full bg-red-500" />
-          <HoldTimer since={remote ? speakClock.now() : since} />
+          <HoldTimer since={since} />
           <Waveform store={speak.levelStore} />
           {phase === 'holding' && (
             <span className="shrink-0 text-gray-500" style={{ transform: `translateX(${dragX / 2}px)` }}>‹ Slide to cancel</span>
