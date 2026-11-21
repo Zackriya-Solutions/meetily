@@ -3,7 +3,8 @@
 //! Rust owns the lifecycle so it works with the main window hidden: the window
 //! opens when a recording starts (if `widgetEnabled`), ✕ hides it for the
 //! current recording only, every new recording shows it again, and it closes
-//! when the recording ends. The "visible" state is broadcast as
+//! when the recording ends. A "speak translated" session also opens it (without
+//! a recording) and keeps it open until both have ended. The "visible" state is broadcast as
 //! `widget-visibility-changed { visible, recording }` and mirrored in the tray menu.
 
 pub mod commands;
@@ -141,6 +142,22 @@ pub fn hide<R: Runtime>(app: &AppHandle<R>) {
 /// The Settings switch was turned off during a recording: hide it now.
 pub fn on_disabled<R: Runtime>(app: &AppHandle<R>) {
     LIFECYCLE.disabled(&TauriHost(app));
+}
+
+/// A speak translated session started: open the widget if no recording has it open.
+pub fn on_speak_started<R: Runtime>(app: &AppHandle<R>) {
+    let Some(token) = LIFECYCLE.speak_begin() else { return };
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let settings = load_settings(&app).await;
+        LIFECYCLE.speak_finish(&TauriHost(&app), token, &settings);
+    });
+}
+
+/// The speak session ended (off, disabled, device fault): close the widget unless a
+/// recording keeps it.
+pub fn on_speak_ended<R: Runtime>(app: &AppHandle<R>) {
+    LIFECYCLE.speak_end(&TauriHost(app));
 }
 
 /// "Show widget" (main window) / tray. Errors when no recording is active.

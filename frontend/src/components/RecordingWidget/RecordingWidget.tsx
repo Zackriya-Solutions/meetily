@@ -34,7 +34,9 @@ const iconBtn =
 
 /**
  * Floating recording widget (window `recording-widget`). Reads everything from the native
- * side (clock, snapshot, events), so it works while the main window is hidden.
+ * side (clock, snapshot, events), so it works while the main window is hidden. It also
+ * opens for a "speak translated" session without a recording: the clock then reads
+ * `stopped`, and only the speak controls are shown.
  */
 export function RecordingWidget({ deps: depsOverride }: { deps?: Partial<WidgetDeps> }) {
   const depsRef = useRef<WidgetDeps>({ ...defaultWidgetDeps, ...depsOverride });
@@ -96,6 +98,7 @@ export function RecordingWidget({ deps: depsOverride }: { deps?: Partial<WidgetD
   }, [notice]);
 
   const shown = lastTwoLines(lineState);
+  const recordingLive = clock.state !== 'stopped';
 
   // Window height follows the card (translation shown/hidden, wrapped lines); only
   // changes reach the native side, not every clock tick.
@@ -170,21 +173,31 @@ export function RecordingWidget({ deps: depsOverride }: { deps?: Partial<WidgetD
             onClick={() => void deps.showMain().catch(() => {})}
             className="flex shrink-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-sm font-semibold tabular-nums hover:bg-white/15"
           >
-            <span aria-hidden className={clock.state === 'recording' ? 'animate-pulse' : undefined}>{STATE_ICON[clock.state]}</span>
-            <span>{formatClock(clock.seconds)}</span>
+            {recordingLive ? (
+              <>
+                <span aria-hidden className={clock.state === 'recording' ? 'animate-pulse' : undefined}>{STATE_ICON[clock.state]}</span>
+                <span>{formatClock(clock.seconds)}</span>
+              </>
+            ) : (
+              <span>Meetily</span>
+            )}
           </button>
 
           <div className="min-w-0 flex-1 truncate px-1 text-xs" data-tauri-drag-region role="status">
             {notice && <span className={notice.error ? 'text-red-300' : 'text-emerald-300'}>{notice.text}</span>}
           </div>
 
-          <button type="button" aria-label="Take screenshot" title="Take screenshot" disabled={capturing}
-            onClick={() => void capture()} className={iconBtn}>📷</button>
-          <button type="button" aria-label="Summary so far" title={summaryTip} disabled={!canSummarize}
-            onClick={summarize} className={iconBtn}>✨</button>
-          <button type="button" aria-label={showTranslation ? 'Hide translation' : 'Show translation'}
-            title={showTranslation ? 'Hide translation' : 'Show translation'} aria-pressed={showTranslation}
-            onClick={() => void toggleTranslation()} className={`${iconBtn} ${showTranslation ? '' : 'opacity-40'}`}>🌐</button>
+          {recordingLive && (
+            <>
+              <button type="button" aria-label="Take screenshot" title="Take screenshot" disabled={capturing}
+                onClick={() => void capture()} className={iconBtn}>📷</button>
+              <button type="button" aria-label="Summary so far" title={summaryTip} disabled={!canSummarize}
+                onClick={summarize} className={iconBtn}>✨</button>
+              <button type="button" aria-label={showTranslation ? 'Hide translation' : 'Show translation'}
+                title={showTranslation ? 'Hide translation' : 'Show translation'} aria-pressed={showTranslation}
+                onClick={() => void toggleTranslation()} className={`${iconBtn} ${showTranslation ? '' : 'opacity-40'}`}>🌐</button>
+            </>
+          )}
           <button type="button" aria-label="Hide widget" title="Hide widget"
             onClick={() => void deps.hide().catch(() => {})} className={`${iconBtn} text-white/70`}>✕</button>
         </div>
@@ -196,7 +209,7 @@ export function RecordingWidget({ deps: depsOverride }: { deps?: Partial<WidgetD
           onNotice={text => setNotice({ text, error: true })}
         />
 
-        {showTranslation && (
+        {recordingLive && showTranslation && (
           <div className="space-y-1 border-t border-white/10 px-3 py-2 text-[15px] leading-snug" data-tauri-drag-region="deep">
             {shown.off ? (
               <p className="text-sm text-white/50">Live transcription is off</p>

@@ -1,6 +1,8 @@
 //! Lifecycle rules of the recording widget, independent of Tauri so they are
 //! testable: "hidden for this recording", the recording generation that drops
 //! stale work, and what happens when opening the window fails or races a stop.
+//! A "speak translated" session also keeps the widget open without a recording
+//! (its own counter, so the recording generation and its guards are unchanged).
 //! The window side goes through [`WidgetHost`]; `super::TauriHost` is the real one.
 
 use std::sync::Mutex;
@@ -12,11 +14,32 @@ use super::settings::WidgetSettings;
 pub struct Visibility {
     recording: bool,
     hidden: bool,
+    /// A speak translated session runs (the widget carries its controls).
+    speak: bool,
 }
 
 impl Visibility {
     pub const fn new() -> Self {
-        Self { recording: false, hidden: false }
+        Self { recording: false, hidden: false, speak: false }
+    }
+
+    fn active(&self) -> bool {
+        self.recording || self.speak
+    }
+
+    /// A speak session started; a fresh one shows the widget unless a recording owns it.
+    pub fn begin_speak(&mut self) {
+        if !self.active() {
+            self.hidden = false;
+        }
+        self.speak = true;
+    }
+
+    pub fn end_speak(&mut self) {
+        self.speak = false;
+        if !self.recording {
+            self.hidden = false;
+        }
     }
 
     /// Every new recording shows the widget again (the setting may hide it next).
@@ -30,17 +53,19 @@ impl Visibility {
         self.hidden = true;
     }
 
-    /// "Show widget" / tray: false when no recording is active.
+    /// "Show widget" / tray: false when neither a recording nor a speak session runs.
     pub fn show(&mut self) -> bool {
-        if self.recording {
+        if self.active() {
             self.hidden = false;
         }
-        self.recording
+        self.active()
     }
 
     pub fn end_recording(&mut self) {
         self.recording = false;
-        self.hidden = false;
+        if !self.speak {
+            self.hidden = false;
+        }
     }
 
     pub fn is_recording(&self) -> bool {
@@ -48,7 +73,7 @@ impl Visibility {
     }
 
     pub fn visible(&self) -> bool {
-        self.recording && !self.hidden
+        self.active() && !self.hidden
     }
 }
 
@@ -71,6 +96,8 @@ struct State {
     /// recording (a slow settings read, a window being built) never acts on another.
     generation: u64,
     visibility: Visibility,
+    /// Bumped at every speak start and end (drops a stale speak open).
+    speak_gen: u64,
 }
 
 pub struct Lifecycle {
@@ -81,7 +108,7 @@ pub const NO_RECORDING: &str = "No recording is active";
 
 impl Lifecycle {
     pub const fn new() -> Self {
-        Self { state: Mutex::new(State { generation: 0, visibility: Visibility::new() }) }
+        Self { state: Mutex::new(State { generation: 0, visibility: Visibility::new(), speak_gen: 0 }) }
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
@@ -148,8 +175,64 @@ impl Lifecycle {
             s.visibility.end_recording();
             s.visibility
         });
-        host.close_window();
+        // A speak session still running keeps the window (and its controls).
+        if !visibility.speak {
+            host.close_window();
+        }
         host.notify(visibility, false);
+    }
+
+    /// A speak session started. Returns the token for [`Self::speak_finish`] when the
+    /// window must be opened for it (no recording, not already running).
+    pub fn speak_begin(&self) -> Option<u64> {
+        self.with(|s| {
+            let opens = !s.visibility.active();
+            s.visibility.begin_speak();
+            s.speak_gen += 1;
+            opens.then_some(s.speak_gen)
+        })
+    }
+
+    /// After the settings read: open the window for the speak session, unless it
+    /// already ended or a recording took over. Respects the widget switch.
+    pub fn speak_finish(&self, host: &impl WidgetHost, token: u64, settings: &WidgetSettings) {
+        let visible = self.with(|s| {
+            if s.speak_gen != token || !s.visibility.speak || s.visibility.recording {
+                return None;
+            }
+            if !settings.widget_enabled {
+                s.visibility.hide();
+            }
+            Some(s.visibility.visible())
+        });
+        let Some(visible) = visible else { return };
+        if visible {
+            if let Err(e) = host.open(settings, true) {
+                log::error!("Recording widget: failed to open for speak: {}", e);
+                self.with(|s| if s.speak_gen == token { s.visibility.hide() });
+            } else if self.with(|s| s.speak_gen != token && !s.visibility.visible()) {
+                host.close_window();
+                return;
+            }
+        }
+        host.notify(self.visibility(), true);
+    }
+
+    /// The speak session ended: closes the window unless a recording keeps it.
+    pub fn speak_end(&self, host: &impl WidgetHost) {
+        let (was, visibility) = self.with(|s| {
+            let was = s.visibility.speak;
+            s.visibility.end_speak();
+            s.speak_gen += 1;
+            (was, s.visibility)
+        });
+        if !was {
+            return;
+        }
+        if !visibility.recording {
+            host.close_window();
+        }
+        host.notify(visibility, true);
     }
 
     /// ✕ (or a close request on the widget window): hidden for this recording.
@@ -362,6 +445,70 @@ mod tests {
         host.take();
         assert_eq!(lc.finish_show(&host, g, &enabled()), Err(NO_RECORDING.to_string()));
         assert!(host.take().is_empty());
+    }
+
+    #[test]
+    fn speak_session_without_a_recording_opens_and_closes_the_widget() {
+        let lc = Lifecycle::new();
+        let host = FakeHost::default();
+        let t = lc.speak_begin().expect("opens for speak");
+        lc.speak_finish(&host, t, &enabled());
+        assert_eq!(host.take(), ["open reload=true", "notify visible=true recording=false tray=true"]);
+        assert!(lc.is_visible());
+        // "Show widget" works while speaking.
+        lc.hide(&host);
+        host.take();
+        let g = lc.request_show().expect("speak session counts");
+        lc.finish_show(&host, g, &enabled()).unwrap();
+        assert!(lc.is_visible());
+        host.take();
+        // Speak off, no recording: closed.
+        lc.speak_end(&host);
+        assert_eq!(host.take(), ["close_window", "notify visible=false recording=false tray=true"]);
+        assert!(!lc.is_visible());
+        assert_eq!(lc.request_show(), None);
+    }
+
+    #[test]
+    fn widget_stays_while_speak_runs_and_recording_ends_and_vice_versa() {
+        let lc = Lifecycle::new();
+        let host = FakeHost::default();
+        let g = lc.begin();
+        lc.finish_start(&host, g, &enabled());
+        // Speak starts during a recording: the window is already there.
+        assert_eq!(lc.speak_begin(), None);
+        host.take();
+        // The recording ends while speaking: the window stays.
+        lc.end(&host);
+        assert_eq!(host.take(), ["notify visible=true recording=false tray=false"]);
+        assert!(lc.is_visible());
+        // Speak goes off: now it closes.
+        lc.speak_end(&host);
+        assert_eq!(host.take(), ["close_window", "notify visible=false recording=false tray=true"]);
+
+        // Speak off during a recording: the recording keeps it.
+        let g = lc.begin();
+        lc.finish_start(&host, g, &enabled());
+        let _ = lc.speak_begin();
+        host.take();
+        lc.speak_end(&host);
+        assert_eq!(host.take(), ["notify visible=true recording=true tray=true"]);
+        assert!(lc.is_visible());
+    }
+
+    #[test]
+    fn speak_open_that_lost_the_race_opens_nothing() {
+        let lc = Lifecycle::new();
+        let host = FakeHost::default();
+        let t = lc.speak_begin().unwrap();
+        lc.speak_end(&host);
+        host.take();
+        lc.speak_finish(&host, t, &enabled());
+        assert!(host.take().is_empty(), "speak already off: no window");
+        // Widget turned off in the settings: speak does not force it open.
+        let t = lc.speak_begin().unwrap();
+        lc.speak_finish(&host, t, &disabled());
+        assert_eq!(host.take(), ["notify visible=false recording=false tray=true"]);
     }
 
     #[test]

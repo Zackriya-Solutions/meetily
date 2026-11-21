@@ -33,7 +33,7 @@ export interface SpeakDevices {
 
 export type UtteranceStatus =
   | 'transcribing' | 'translating' | 'pending_review' | 'queued'
-  | 'speaking' | 'spoken' | 'failed' | 'discarded';
+  | 'speaking' | 'spoken' | 'failed' | 'discarded' | 'interrupted';
 
 export interface Utterance {
   id: number;
@@ -76,6 +76,20 @@ export const SPEAK_SHORTCUTS = [
   { keys: '⌥⌫', action: 'discard the sentence' },
 ] as const;
 export const HEADPHONES_HINT = 'Use headphones — speakers can feed the spoken English back into your microphone.';
+/** Meet's microphone is BlackHole: nothing reaches it unless a session is running. */
+export const MEET_SILENT_HINT = "Meet hears nothing from you — start Speak translated or switch Meet's microphone";
+export const SPEAK_SETTINGS_CHANGED_EVENT = 'speak-settings-changed';
+export const SPEAK_NOTICE_EVENT = 'speak-notice';
+
+/** Speakers can feed other voices (or our own English) back in: warn with monitor and in Auto. */
+export function wantsHeadphonesHint(s: Pick<SpeakSettingsData, 'monitor' | 'mode'> | null): boolean {
+  return !!s && (s.monitor || s.mode === 'auto');
+}
+
+/** Off with BlackHole as the output: the meeting hears nothing from the user. */
+export function meetIsSilent(state: SpeakStateName, s: SpeakSettingsData | null): boolean {
+  return state === 'off' && (s?.outputDevice ?? '').toLowerCase().includes('blackhole');
+}
 export const BLACKHOLE_INSTALL_COMMAND = 'brew install blackhole-2ch';
 
 export const STATUS_LABEL: Record<UtteranceStatus, string> = {
@@ -87,6 +101,7 @@ export const STATUS_LABEL: Record<UtteranceStatus, string> = {
   spoken: 'Spoken',
   failed: 'Failed — Retry',
   discarded: '',
+  interrupted: 'Stopped',
 };
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -127,6 +142,29 @@ export function oldestPending(list: Utterance[]): Utterance | undefined {
   return list.filter(u => u.status === 'pending_review').sort((a, b) => a.id - b.id)[0];
 }
 
+/** The newest sentence cut by Stop audio / Pause (offered as "Send again"). */
+export function latestInterrupted(list: Utterance[]): Utterance | undefined {
+  return list.filter(u => u.status === 'interrupted').sort((a, b) => b.id - a.id)[0];
+}
+
+export interface SpeakWidgetStatus { text: string; tone: 'muted' | 'active' | 'error' }
+
+/**
+ * The widget's one-line state: a failure of the newest sentence first, then speaking,
+ * waiting for review, translating, a stopped sentence, then the session state.
+ */
+export function speakWidgetStatus(state: SpeakStateName, list: Utterance[]): SpeakWidgetStatus {
+  if (state === 'off') return { text: 'Speak translated: off', tone: 'muted' };
+  const latest = [...list].sort((a, b) => b.id - a.id)[0];
+  if (latest?.status === 'failed') return { text: 'Failed — open Meetily', tone: 'error' };
+  const has = (st: UtteranceStatus) => list.some(u => u.status === st);
+  if (has('speaking') || has('queued')) return { text: 'Speaking', tone: 'active' };
+  if (has('pending_review')) return { text: 'Waiting for review', tone: 'active' };
+  if (has('translating')) return { text: 'Translating…', tone: 'active' };
+  if (latest?.status === 'interrupted') return { text: 'Stopped — send again or discard', tone: 'muted' };
+  return { text: state === 'listening' ? 'Listening' : 'Paused', tone: 'muted' };
+}
+
 // A "focus the type box" request made while the panel is not mounted (the widget's ⌨).
 let focusRequested = false;
 const FOCUS_WINDOW_EVENT = 'speak-focus-request';
@@ -157,10 +195,12 @@ export interface SpeakController {
   stopAudio(): Promise<void>;
   /** Turn the session fully off. */
   off(): Promise<void>;
-  send(id?: number): Promise<void>;
-  discard(id?: number): Promise<void>;
+  /** Send (or send again) this sentence. */
+  send(id: number): Promise<void>;
+  discard(id: number): Promise<void>;
   edit(id: number, edit: { english?: string; arabic?: string }): Promise<void>;
-  type(text: string): Promise<void>;
+  /** True when the text was accepted (the type box clears only then). */
+  type(text: string): Promise<boolean>;
   retry(id: number): Promise<void>;
   acceptEnrichment(id: number, enrichmentId: string): Promise<void>;
   rejectEnrichment(id: number, enrichmentId: string): Promise<void>;
@@ -178,6 +218,8 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
   const [cost, setCost] = useState<SpeakCost>({ sttSeconds: 0, ttsChars: 0 });
   const [error, setError] = useState<string | null>(null);
   const stateRef = useRef<SpeakStateName>('off');
+  // A state event already received is newer than the snapshot read after subscribing.
+  const stateEventSeen = useRef(false);
   const seen = useRef(new Set<number>());
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
@@ -203,9 +245,11 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
 
     void Promise.all([
       on<{ state: SpeakStateName; error?: string }>('speak-state', p => {
+        stateEventSeen.current = true;
         setSessionState(p.state);
         setError(p.error ?? null);
       }),
+      on<SpeakSettingsData>(SPEAK_SETTINGS_CHANGED_EVENT, s => { if (s) setSettings(s); }),
       on<Utterance>('speak-utterance', u => {
         seen.current.add(u.id);
         setUtterances(list => applyUtterance(list, u));
@@ -214,8 +258,10 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
     ]).then(() => Promise.all([
       api.invoke<SpeakSnapshot>('get_speak_state').then(snap => {
         if (disposed || !snap) return;
-        stateRef.current = snap.state;
-        setState(snap.state);
+        if (!stateEventSeen.current) {
+          stateRef.current = snap.state;
+          setState(snap.state);
+        }
         setUtterances(list => {
           let next = list;
           for (const u of snap.utterances ?? []) if (!seen.current.has(u.id)) next = applyUtterance(next, u);
@@ -229,16 +275,19 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
     return () => { disposed = true; unlisteners.forEach(un => un()); };
   }, [api]);
 
-  const run = useCallback(async (command: string, args?: Record<string, unknown>) => {
+  const run = useCallback(async (command: string, args?: Record<string, unknown>): Promise<boolean> => {
     try {
       await api.invoke(command, args);
       setError(null);
+      return true;
     } catch (e) {
       const message = errorText(e);
       setError(message);
       onErrorRef.current?.(message);
+      return false;
     }
   }, [api]);
+  const act = (command: string, args?: Record<string, unknown>) => run(command, args).then(() => undefined);
 
   const setMode = useCallback(async (mode: SpeakMode) => {
     if (!settings) return;
@@ -256,17 +305,17 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
 
   return {
     settings, state, utterances, cost, error,
-    start: () => run('speak_start'),
-    pause: () => run('speak_pause'),
-    stopAudio: () => run('speak_stop_audio'),
-    off: () => run('speak_stop'),
-    send: id => run('speak_send', id === undefined ? undefined : { id }),
-    discard: id => run('speak_discard', id === undefined ? undefined : { id }),
-    edit: (id, edit) => run('speak_edit', { id, ...edit }),
+    start: () => act('speak_start'),
+    pause: () => act('speak_pause'),
+    stopAudio: () => act('speak_stop_audio'),
+    off: () => act('speak_stop'),
+    send: id => act('speak_send', { id }),
+    discard: id => act('speak_discard', { id }),
+    edit: (id, edit) => act('speak_edit', { id, ...edit }),
     type: text => run('speak_type', { text }),
-    retry: id => run('speak_retry', { id }),
-    acceptEnrichment: (id, enrichmentId) => run('speak_accept_enrichment', { id, enrichmentId }),
-    rejectEnrichment: (id, enrichmentId) => run('speak_reject_enrichment', { id, enrichmentId }),
+    retry: id => act('speak_retry', { id }),
+    acceptEnrichment: (id, enrichmentId) => act('speak_accept_enrichment', { id, enrichmentId }),
+    rejectEnrichment: (id, enrichmentId) => act('speak_reject_enrichment', { id, enrichmentId }),
     setMode,
   };
 }

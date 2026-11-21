@@ -52,6 +52,8 @@ pub async fn save_speak_settings<R: Runtime>(
         .outputs;
     settings.validate(&outputs)?;
     settings::save_speak_settings(state.db_manager.pool(), &settings).await?;
+    // The panel and the widget read the settings once: tell them (contains no secrets).
+    let _ = app.emit("speak-settings-changed", &settings);
     if settings.enabled {
         shortcuts::register_toggle(&app);
         if let Some(session) = current_session(&app).await {
@@ -324,6 +326,7 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
             shortcuts::register_toggle(app);
             follow_review_shortcuts(app, review);
             follow_device_faults(app, session, fault_rx);
+            crate::widget::on_speak_started(app);
             Ok(())
         }
         Err(message) => {
@@ -356,6 +359,7 @@ fn follow_device_faults<R: Runtime>(
         running.session.shutdown_with_error(message).await;
         drop(running);
         shortcuts::set_review(&app, false);
+        crate::widget::on_speak_ended(&app);
     });
 }
 
@@ -366,6 +370,7 @@ pub async fn stop<R: Runtime>(app: &AppHandle<R>) {
     if let Some(running) = running {
         running.session.shutdown().await;
         drop(running);
+        crate::widget::on_speak_ended(app);
     }
     shortcuts::set_review(app, false);
 }

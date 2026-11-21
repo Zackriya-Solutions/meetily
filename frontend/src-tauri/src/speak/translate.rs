@@ -181,6 +181,16 @@ pub fn extract_closed_field(partial_json: &str, key: &str) -> Option<String> {
         i
     };
     let mut i = skip_ws(0);
+    // Skip a leading Markdown code fence (```json): the field is still found early.
+    if chars.get(i) == Some(&'`') {
+        while chars.get(i) == Some(&'`') {
+            i += 1;
+        }
+        while chars.get(i).is_some_and(|c| *c != '{' && *c != '\n') {
+            i += 1;
+        }
+        i = skip_ws(i);
+    }
     if *chars.get(i)? != '{' {
         return None;
     }
@@ -432,6 +442,12 @@ mod tests {
             Some("We need three days this week.".to_string())
         );
         assert_eq!(extract_closed_field("{\"translat", "translation"), None);
+        // A leading code fence (```json) does not delay the early speech.
+        assert_eq!(
+            extract_closed_field("```json\n{\"translation\":\"Hi.\",\"impro", "translation"),
+            Some("Hi.".into())
+        );
+        assert_eq!(extract_closed_field("```", "translation"), None);
         assert_eq!(extract_closed_field("", "translation"), None);
         // A later key is found after earlier ones.
         assert_eq!(extract_closed_field("{\"a\":\"x\",\"b\":\"y\"}", "b"), Some("y".into()));

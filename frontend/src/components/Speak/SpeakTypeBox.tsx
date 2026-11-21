@@ -4,7 +4,8 @@ import { forwardRef, useState } from 'react';
 
 interface Props {
   disabled?: boolean;
-  onSend: (text: string) => void;
+  /** Resolves true when the text was accepted; the box clears only then. */
+  onSend: (text: string) => Promise<boolean> | boolean | void;
 }
 
 /** Type Arabic (or English) to be spoken as English. Enter sends, Shift+Enter is a new line. */
@@ -26,8 +27,7 @@ export const SpeakTypeBox = forwardRef<HTMLTextAreaElement, Props>(function Spea
         e.preventDefault();
         const value = text.trim();
         if (!value) return;
-        onSend(value);
-        setText('');
+        void Promise.resolve(onSend(value)).then(ok => { if (ok !== false) setText(t => (t.trim() === value ? '' : t)); });
       }}
     />
   );

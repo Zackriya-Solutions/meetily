@@ -6,7 +6,7 @@ import { SpeakSettings } from '../../src/components/Speak/SpeakSettings';
 import { SpeakWidgetControls } from '../../src/components/Speak/SpeakWidgetControls';
 import { Switch } from '../../src/components/ui/switch';
 import type { SpeakApi, SpeakSettingsData, Utterance } from '../../src/lib/speak';
-import { formatSpeakCost } from '../../src/lib/speak';
+import { formatSpeakCost, MEET_SILENT_HINT, speakWidgetStatus } from '../../src/lib/speak';
 
 let renderer: ReactTestRenderer | undefined;
 afterEach(async () => { if (renderer) await act(async () => renderer!.unmount()); renderer = undefined; });
@@ -212,6 +212,63 @@ describe('speak panel', () => {
     expect(formatSpeakCost({ sttSeconds: 59.9, ttsChars: 0 })).toBe('This session: 0:59 sent · 0 characters spoken');
   });
 
+  test('an interrupted sentence shows Stopped with Send again, edit and discard', async () => {
+    const f = fakeApi({ get_speak_state: { state: 'listening', utterances: [], cost: { sttSeconds: 0, ttsChars: 0 } } });
+    await mount(<SpeakPanel api={f.api} />);
+    f.fire('speak-utterance', utt(3, { status: 'interrupted' }));
+    expect(all()).toContain('Stopped');
+    await act(async () => { button('↻ Send again').props.onClick(); });
+    expect(f.called('speak_send')[0][1]).toEqual({ id: 3 });
+    expect(button('✎ Edit')).toBeDefined();
+    await act(async () => { byAria('Discard').props.onClick(); });
+    expect(f.called('speak_discard')[0][1]).toEqual({ id: 3 });
+  });
+
+  test('headphones hint whenever Auto is selected, not only with monitor', async () => {
+    const f = fakeApi({ get_speak_settings: { ...SETTINGS, mode: 'auto', monitor: false } });
+    await mount(<SpeakPanel api={f.api} />);
+    expect(all()).toContain('Use headphones');
+    renderer!.unmount(); renderer = undefined;
+    const g = fakeApi();
+    await mount(<SpeakPanel api={g.api} />);
+    expect(all()).not.toContain('Use headphones');
+  });
+
+  test('while off with BlackHole as output, the panel says Meet hears nothing', async () => {
+    const f = fakeApi();
+    await mount(<SpeakPanel api={f.api} />);
+    expect(all()).toContain(MEET_SILENT_HINT);
+    f.fire('speak-state', { state: 'listening' });
+    expect(all()).not.toContain(MEET_SILENT_HINT);
+    renderer!.unmount(); renderer = undefined;
+    const g = fakeApi({ get_speak_settings: { ...SETTINGS, outputDevice: 'Speakers' } });
+    await mount(<SpeakPanel api={g.api} />);
+    expect(all()).not.toContain(MEET_SILENT_HINT);
+  });
+
+  test('a late snapshot does not overwrite a newer state event', async () => {
+    let resolveSnap: (v: unknown) => void = () => {};
+    const f = fakeApi({ get_speak_state: () => new Promise(r => { resolveSnap = r; }) });
+    await mount(<SpeakPanel api={f.api} />);
+    f.fire('speak-state', { state: 'paused' });
+    await act(async () => { resolveSnap({ state: 'listening', utterances: [], cost: { sttSeconds: 0, ttsChars: 0 } }); });
+    await flush();
+    expect(button('Resume')).toBeDefined();
+  });
+
+  test('typed text is kept when speak_type fails', async () => {
+    const f = fakeApi({
+      get_speak_state: { state: 'listening', utterances: [], cost: { sttSeconds: 0, ttsChars: 0 } },
+      speak_type: new Error('Start speak translated first.'),
+    });
+    await mount(<SpeakPanel api={f.api} />);
+    const box = () => root().findAll(n => n.type === 'textarea' && n.props['aria-label'] === 'Type to speak')[0];
+    await act(async () => { box().props.onChange({ target: { value: 'مرحبا' } }); });
+    await act(async () => { box().props.onKeyDown({ key: 'Enter', shiftKey: false, preventDefault: () => {}, nativeEvent: {} }); });
+    await flush();
+    expect(box().props.value).toBe('مرحبا');
+  });
+
   test('initial state is read from get_speak_state', async () => {
     const f = fakeApi({ get_speak_state: { state: 'paused', utterances: [utt(1)], cost: { sttSeconds: 3, ttsChars: 9 } } });
     await mount(<SpeakPanel api={f.api} />);
@@ -247,6 +304,25 @@ describe('speak settings', () => {
     await flush();
     const saved = f.called('save_speak_settings')[0][1].settings;
     expect(saved).toEqual({ ...SETTINGS, mode: 'auto', level: 'rephrase', voiceId: 'newVoice', outputDevice: 'Speakers' });
+  });
+
+  test('Auto mode shows the headphones hint', async () => {
+    const f = fakeApi();
+    await mount(<SpeakSettings api={f.api} />);
+    expect(all()).not.toContain('Use headphones');
+    await act(async () => { select('Mode').props.onChange({ target: { value: 'auto' } }); });
+    expect(all()).toContain('Use headphones');
+  });
+
+  test('a saved microphone that is not connected is kept on save', async () => {
+    const f = fakeApi({ get_speak_settings: { ...SETTINGS, inputDevice: 'USB Mic' }, save_speak_settings: undefined });
+    await mount(<SpeakSettings api={f.api} />);
+    expect(select('Microphone').props.value).toBe('USB Mic');
+    expect(all()).toContain('USB Mic (not connected)');
+    await act(async () => { input('Voice ID').props.onChange({ target: { value: 'v2' } }); });
+    await act(async () => { button('Save').props.onClick(); });
+    await flush();
+    expect(f.called('save_speak_settings')[0][1].settings.inputDevice).toBe('USB Mic');
   });
 
   test('blackhole hint with brew command only when not installed; monitor shows headphones hint', async () => {
@@ -341,6 +417,59 @@ describe('speak widget controls', () => {
     const g = fakeApi({ get_speak_settings: { ...SETTINGS, enabled: false } });
     await mount(<SpeakWidgetControls {...props(g).p} />);
     expect(byAria('Speak translated')).toBeUndefined();
+  });
+
+  test('status line follows the sentences', () => {
+    const s = (state: any, list: any[]) => speakWidgetStatus(state, list);
+    expect(s('off', [])).toEqual({ text: 'Speak translated: off', tone: 'muted' });
+    expect(s('listening', [])).toEqual({ text: 'Listening', tone: 'muted' });
+    expect(s('paused', [])).toEqual({ text: 'Paused', tone: 'muted' });
+    expect(s('listening', [utt(1, { status: 'translating' })]).text).toBe('Translating…');
+    expect(s('listening', [utt(1, { status: 'translating' }), utt(2)]).text).toBe('Waiting for review');
+    expect(s('listening', [utt(1), utt(2, { status: 'speaking' })]).text).toBe('Speaking');
+    expect(s('listening', [utt(1, { status: 'speaking' }), utt(2, { status: 'failed' })])).toEqual({ text: 'Failed — open Meetily', tone: 'error' });
+    // An older failure no longer dominates once newer sentences came.
+    expect(s('listening', [utt(1, { status: 'failed' }), utt(2, { status: 'spoken' })]).text).toBe('Listening');
+    expect(s('listening', [utt(1, { status: 'interrupted' })]).text).toBe('Stopped — send again or discard');
+  });
+
+  test('widget shows speak states, notices and the Meet warning', async () => {
+    const f = fakeApi();
+    const { log, p } = props(f);
+    await mount(<SpeakWidgetControls {...p} />);
+    expect(all()).toContain(MEET_SILENT_HINT);
+    f.fire('speak-state', { state: 'listening' });
+    expect(all()).not.toContain(MEET_SILENT_HINT);
+    f.fire('speak-utterance', utt(1, { status: 'translating' }));
+    expect(all()).toContain('Translating…');
+    f.fire('speak-utterance', utt(1, { status: 'speaking' }));
+    expect(all()).toContain('Speaking');
+    f.fire('speak-utterance', utt(1, { status: 'failed', error: 'x' }));
+    expect(all()).toContain('Failed — open Meetily');
+    f.fire('speak-notice', { message: 'Resume speaking first.' });
+    expect(log).toContain('notice:Resume speaking first.');
+  });
+
+  test('widget offers Send again for an interrupted sentence when none is pending', async () => {
+    const f = fakeApi({ get_speak_state: { state: 'listening', utterances: [], cost: { sttSeconds: 0, ttsChars: 0 } } });
+    const { p } = props(f);
+    await mount(<SpeakWidgetControls {...p} />);
+    f.fire('speak-utterance', utt(4, { status: 'interrupted', heard: 'cut one' }));
+    expect(all()).toContain('cut one');
+    await act(async () => { byAria('Send sentence again').props.onClick(); });
+    expect(f.called('speak_send')[0][1]).toEqual({ id: 4 });
+    // A pending sentence takes the card.
+    f.fire('speak-utterance', utt(5, { heard: 'new one' }));
+    expect(all()).toContain('new one');
+    expect(byAria('Send sentence again')).toBeUndefined();
+  });
+
+  test('enabling the feature elsewhere shows the widget controls', async () => {
+    const f = fakeApi({ get_speak_settings: { ...SETTINGS, enabled: false } });
+    await mount(<SpeakWidgetControls {...props(f).p} />);
+    expect(byAria('Speak translated')).toBeUndefined();
+    f.fire('speak-settings-changed', { ...SETTINGS, enabled: true });
+    expect(byAria('Speak translated')).toBeDefined();
   });
 
   test('widget start error becomes a notice', async () => {

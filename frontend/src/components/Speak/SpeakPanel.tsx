@@ -6,7 +6,10 @@ import {
   defaultSpeakApi,
   formatSpeakCost,
   HEADPHONES_HINT,
+  MEET_SILENT_HINT,
+  meetIsSilent,
   onTypeBoxFocusRequest,
+  wantsHeadphonesHint,
   startBlockedReason,
   useSpeak,
   type SpeakApi,
@@ -62,7 +65,8 @@ export function SpeakPanel({ api = defaultSpeakApi }: { api?: SpeakApi }) {
 
       {blocked && <p role="note" className="text-sm text-amber-700">{blocked}</p>}
       {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
-      {settings?.monitor && <p role="note" className="text-sm text-amber-700">{HEADPHONES_HINT}</p>}
+      {meetIsSilent(state, settings) && <p role="note" className="text-sm text-amber-700">{MEET_SILENT_HINT}</p>}
+      {wantsHeadphonesHint(settings) && <p role="note" className="text-sm text-amber-700">{HEADPHONES_HINT}</p>}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <SpeakShortcuts />
         <span className="text-xs text-gray-500">{formatSpeakCost(cost)}</span>
@@ -78,7 +82,7 @@ export function SpeakPanel({ api = defaultSpeakApi }: { api?: SpeakApi }) {
         )}
       </div>
 
-      <SpeakTypeBox ref={typeRef} disabled={state === 'off'} onSend={text => void speak.type(text)} />
+      <SpeakTypeBox ref={typeRef} disabled={state === 'off'} onSend={text => speak.type(text)} />
     </div>
   );
 }

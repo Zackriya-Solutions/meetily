@@ -79,6 +79,24 @@ describe('recording widget', () => {
   let f: ReturnType<typeof fakeDeps>;
   beforeEach(() => { f = fakeDeps(); cardHeight = 80; });
 
+  test('without a recording (speak session only) the recording controls are hidden', async () => {
+    f.state.clock = { state: 'stopped', seconds: 0 };
+    const w = await render(f);
+    expect(w.byLabel('Take screenshot')).toBeUndefined();
+    expect(w.byLabel('Summary so far')).toBeUndefined();
+    expect(w.byLabel('Hide translation')).toBeUndefined();
+    expect(w.lines()).toEqual([]);
+    expect(w.all()).not.toContain('Waiting for speech…');
+    expect(w.byLabel('Open Meetily')).toBeDefined();
+    expect(w.byLabel('Hide widget')).toBeDefined();
+    // The recording starts: everything is back.
+    f.state.clock = { state: 'recording', seconds: 3 };
+    f.ticks.forEach(t => t());
+    await flush();
+    expect(w.byLabel('Take screenshot')).toBeDefined();
+    act(() => w.r.unmount());
+  });
+
   test('shows state and duration from clock', async () => {
     const w = await render(f);
     expect(w.textOf(w.byLabel('Open Meetily'))).toBe('🔴12:40');

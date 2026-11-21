@@ -27,7 +27,7 @@ export function UtteranceCard({ utterance: u, actions }: { utterance: Utterance;
     setEditing(false);
   };
 
-  const canEdit = u.status === 'pending_review' || u.status === 'failed' || u.status === 'translating';
+  const canEdit = u.status === 'pending_review' || u.status === 'failed' || u.status === 'translating' || u.status === 'interrupted';
   const additions = u.enrichments.filter(e => e.status !== 'rejected');
 
   return (
@@ -94,8 +94,11 @@ export function UtteranceCard({ utterance: u, actions }: { utterance: Utterance;
         {u.status === 'pending_review' && !editing && (
           <button type="button" className={`${btn} border-green-300 text-green-800`} onClick={() => void actions.send(u.id)}>✓ Send</button>
         )}
+        {u.status === 'interrupted' && !editing && (
+          <button type="button" className={`${btn} border-green-300 text-green-800`} onClick={() => void actions.send(u.id)}>↻ Send again</button>
+        )}
         {canEdit && !editing && <button type="button" className={btn} onClick={beginEdit}>✎ Edit</button>}
-        {(u.status === 'pending_review' || u.status === 'failed' || u.status === 'translating') && (
+        {(u.status === 'pending_review' || u.status === 'failed' || u.status === 'translating' || u.status === 'interrupted') && (
           <button type="button" aria-label="Discard" className={btn} onClick={() => void actions.discard(u.id)}>✕</button>
         )}
       </div>

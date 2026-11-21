@@ -7,6 +7,7 @@ import {
   defaultSpeakApi,
   HEADPHONES_HINT,
   isLoopbackInput,
+  wantsHeadphonesHint,
   type SpeakApi,
   type SpeakDevices,
   type SpeakSettingsData,
@@ -63,7 +64,11 @@ export function SpeakSettings({ api = defaultSpeakApi }: { api?: SpeakApi }) {
 
   const patch = (p: Partial<SpeakSettingsData>) => { setDraft({ ...draft, ...p }); setStatus(null); };
   const inputs = (devices?.inputs ?? []).filter(n => !isLoopbackInput(n, draft.outputDevice));
-  const inputValue = draft.inputDevice && inputs.includes(draft.inputDevice) ? draft.inputDevice : '';
+  // A saved microphone that is not plugged in (or not listed yet) is kept, never wiped
+  // on save; a loopback one is never offered or saved.
+  const missingInput = draft.inputDevice && !inputs.includes(draft.inputDevice)
+    && !isLoopbackInput(draft.inputDevice, draft.outputDevice) ? draft.inputDevice : null;
+  const inputValue = draft.inputDevice && (inputs.includes(draft.inputDevice) || missingInput) ? draft.inputDevice : '';
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
 
   const save = async () => {
@@ -138,6 +143,7 @@ export function SpeakSettings({ api = defaultSpeakApi }: { api?: SpeakApi }) {
           <select aria-label="Microphone" className={`${SELECT} block w-full`} value={inputValue}
             onChange={e => patch({ inputDevice: e.target.value === '' ? null : e.target.value })}>
             <option value="">System default</option>
+            {missingInput && <option value={missingInput}>{`${missingInput} (not connected)`}</option>}
             {inputs.map(n => <option key={n} value={n}>{n}</option>)}
           </select>
         </label>
@@ -177,7 +183,7 @@ export function SpeakSettings({ api = defaultSpeakApi }: { api?: SpeakApi }) {
       <Row title="Hear the spoken English on this Mac" hint="Plays the English on the default output as well.">
         <Switch aria-label="Hear the spoken English on this Mac" checked={draft.monitor} onCheckedChange={v => patch({ monitor: v })} />
       </Row>
-      {draft.monitor && <p role="note" className="text-sm text-amber-700">{HEADPHONES_HINT}</p>}
+      {wantsHeadphonesHint(draft) && <p role="note" className="text-sm text-amber-700">{HEADPHONES_HINT}</p>}
 
       <Row title="Direct (Eleven Realtime Translation) — coming later">
         <div className="flex items-center gap-2">
