@@ -53,7 +53,7 @@ pub async fn save_speak_settings<R: Runtime>(
     settings.validate(&outputs)?;
     settings::save_speak_settings(state.db_manager.pool(), &settings).await?;
     if settings.enabled {
-        shortcuts::register(&app);
+        shortcuts::register_toggle(&app);
         if let Some(session) = current_session(&app).await {
             let _ = session.configure(session_config(&settings)).await;
         }
@@ -281,7 +281,22 @@ async fn build_running<R: Runtime>(app: &AppHandle<R>) -> Result<Running, String
     }
 }
 
-/// Start, or resume when paused. Registers the shortcuts.
+/// ⌥⏎ / ⌥⌫ follow "a sentence waits for review" for as long as the session runs.
+fn follow_review_shortcuts<R: Runtime>(app: &AppHandle<R>, mut review: tokio::sync::watch::Receiver<bool>) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let on = *review.borrow_and_update();
+            shortcuts::set_review(&app, on);
+            if review.changed().await.is_err() {
+                break; // session gone (its shutdown already sent `false`)
+            }
+        }
+    });
+}
+
+/// Start, or resume when paused. ⌥⇧S stays registered; the review shortcuts follow the
+/// pending sentences.
 pub async fn start<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     let manager = app.try_state::<SpeakManager>().ok_or("The app is still starting.")?;
     let mut guard = manager.running.lock().await;
@@ -290,9 +305,11 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     }
     match build_running(app).await {
         Ok(running) => {
+            let review = running.session.review_watch();
             *guard = Some(running);
             drop(guard);
-            shortcuts::register(app);
+            shortcuts::register_toggle(app);
+            follow_review_shortcuts(app, review);
             Ok(())
         }
         Err(message) => {
@@ -310,6 +327,7 @@ pub async fn stop<R: Runtime>(app: &AppHandle<R>) {
         running.session.shutdown().await;
         drop(running);
     }
+    shortcuts::set_review(app, false);
 }
 
 /// ⌥⇧S: off -> start, listening -> pause, paused -> resume.
@@ -346,12 +364,12 @@ pub async fn speak_stop_audio<R: Runtime>(app: AppHandle<R>) -> Result<(), Strin
 }
 
 #[tauri::command]
-pub async fn speak_send<R: Runtime>(app: AppHandle<R>, id: Option<u64>) -> Result<(), String> {
+pub async fn speak_send<R: Runtime>(app: AppHandle<R>, id: u64) -> Result<(), String> {
     with_session(&app, |s| async move { s.send(id).await }).await
 }
 
 #[tauri::command]
-pub async fn speak_discard<R: Runtime>(app: AppHandle<R>, id: Option<u64>) -> Result<(), String> {
+pub async fn speak_discard<R: Runtime>(app: AppHandle<R>, id: u64) -> Result<(), String> {
     with_session(&app, |s| async move { s.discard(id).await }).await
 }
 

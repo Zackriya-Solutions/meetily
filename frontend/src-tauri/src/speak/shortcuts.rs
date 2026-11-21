@@ -1,10 +1,11 @@
 // speak/shortcuts.rs
 //
-// Global shortcuts for "speak translated", registered from Rust only while the feature
-// is enabled (no JS access, so no capability permission is needed):
-//   ⌥⇧S  start / pause / resume
-//   ⌥⏎   send the oldest sentence waiting for review
-//   ⌥⌫   discard the oldest sentence waiting for review
+// Global shortcuts for "speak translated", registered from Rust (no JS access, so no
+// capability permission is needed):
+//   ⌥⇧S  start / pause / resume — while the feature is enabled
+//   ⌥⏎   send the oldest sentence waiting for review   — only while one waits
+//   ⌥⌫   discard the oldest sentence waiting for review — only while one waits
+// The session ignores a review press within its debounce or on a sentence just shown.
 // Handlers act on key press only (the plugin also reports the release) and only post
 // to the session. A shortcut another app holds yields a `speak-notice`, not an error.
 
@@ -27,9 +28,12 @@ fn notice<R: Runtime>(app: &AppHandle<R>, message: &str) {
 async fn run<R: Runtime>(app: AppHandle<R>, action: Action) {
     let result = match action {
         Action::Toggle => super::commands::toggle(&app).await,
-        Action::SendOldest => super::commands::with_session(&app, |s| async move { s.send(None).await }).await,
+        // A press that is ignored (debounce, sentence just shown) stays silent.
+        Action::SendOldest => {
+            super::commands::with_session(&app, |s| async move { s.send_oldest().await.map(|_| ()) }).await
+        }
         Action::DiscardOldest => {
-            super::commands::with_session(&app, |s| async move { s.discard(None).await }).await
+            super::commands::with_session(&app, |s| async move { s.discard_oldest().await.map(|_| ()) }).await
         }
     };
     if let Err(message) = result {
@@ -42,17 +46,22 @@ mod imp {
     use super::*;
     use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
-    fn all() -> [(Shortcut, Action, &'static str); 3] {
+    type Entry = (Shortcut, Action, &'static str);
+
+    fn toggle() -> [Entry; 1] {
+        [(Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyS), Action::Toggle, "⌥⇧S")]
+    }
+
+    fn review() -> [Entry; 2] {
         [
-            (Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyS), Action::Toggle, "⌥⇧S"),
             (Shortcut::new(Some(Modifiers::ALT), Code::Enter), Action::SendOldest, "⌥⏎"),
             (Shortcut::new(Some(Modifiers::ALT), Code::Backspace), Action::DiscardOldest, "⌥⌫"),
         ]
     }
 
-    pub fn register<R: Runtime>(app: &AppHandle<R>) {
+    fn register_entries<R: Runtime>(app: &AppHandle<R>, entries: &[Entry]) {
         let gs = app.global_shortcut();
-        for (shortcut, action, label) in all() {
+        for &(shortcut, action, label) in entries {
             if gs.is_registered(shortcut) {
                 continue;
             }
@@ -68,28 +77,53 @@ mod imp {
         }
     }
 
-    pub fn unregister<R: Runtime>(app: &AppHandle<R>) {
+    fn unregister_entries<R: Runtime>(app: &AppHandle<R>, entries: &[Entry]) {
         let gs = app.global_shortcut();
-        for (shortcut, _, _) in all() {
+        for &(shortcut, _, _) in entries {
             if gs.is_registered(shortcut) {
                 let _ = gs.unregister(shortcut);
             }
         }
+    }
+
+    pub fn register_toggle<R: Runtime>(app: &AppHandle<R>) {
+        register_entries(app, &toggle());
+    }
+
+    pub fn set_review<R: Runtime>(app: &AppHandle<R>, on: bool) {
+        if on {
+            register_entries(app, &review());
+        } else {
+            unregister_entries(app, &review());
+        }
+    }
+
+    pub fn unregister<R: Runtime>(app: &AppHandle<R>) {
+        unregister_entries(app, &toggle());
+        unregister_entries(app, &review());
     }
 }
 
 #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 mod imp {
     use super::*;
-    pub fn register<R: Runtime>(_app: &AppHandle<R>) {}
+    pub fn register_toggle<R: Runtime>(_app: &AppHandle<R>) {}
+    pub fn set_review<R: Runtime>(_app: &AppHandle<R>, _on: bool) {}
     pub fn unregister<R: Runtime>(_app: &AppHandle<R>) {}
 }
 
-/// Register the shortcuts (those already registered are left alone).
-pub fn register<R: Runtime>(app: &AppHandle<R>) {
-    imp::register(app)
+/// ⌥⇧S, registered while the feature is enabled (left alone when already registered).
+pub fn register_toggle<R: Runtime>(app: &AppHandle<R>) {
+    imp::register_toggle(app)
 }
 
+/// ⌥⏎ / ⌥⌫, registered only while a sentence waits for review: they would otherwise
+/// take Option+Enter / Option+Backspace from every app.
+pub fn set_review<R: Runtime>(app: &AppHandle<R>, on: bool) {
+    imp::set_review(app, on)
+}
+
+/// All speak shortcuts (feature disabled).
 pub fn unregister<R: Runtime>(app: &AppHandle<R>) {
     imp::unregister(app)
 }
@@ -103,7 +137,7 @@ pub fn register_at_startup<R: Runtime>(app: &AppHandle<R>) {
             if let Some(state) = app.try_state::<crate::state::AppState>() {
                 if let Ok(s) = super::settings::load_speak_settings(state.db_manager.pool()).await {
                     if s.enabled {
-                        register(&app);
+                        register_toggle(&app);
                     }
                 }
                 return;

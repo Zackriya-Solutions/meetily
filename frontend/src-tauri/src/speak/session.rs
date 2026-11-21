@@ -11,11 +11,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::capture::CaptureEvent;
 use super::cost::{CostCounter, SpeakCost};
@@ -38,6 +39,26 @@ pub const SPEAKER_LABEL: &str = "Me (translated)";
 /// Shorter VAD segments are noise, not speech (same floor as the meeting pipeline: 50 ms).
 const MIN_SEGMENT_SAMPLES: usize = 800;
 const STT_RATE: f64 = 16_000.0;
+/// ⌥⏎ / ⌥⌫ are ignored this soon after any send or discard (click or shortcut): a double
+/// tap, a key repeat or a click followed by the shortcut never reaches the next sentence.
+pub const SHORTCUT_DEBOUNCE: Duration = Duration::from_millis(700);
+/// ⌥⏎ / ⌥⌫ act only on a sentence shown for at least this long (the user has seen it).
+pub const MIN_PENDING_AGE: Duration = Duration::from_millis(500);
+
+/// The sentence the review shortcuts act on: the oldest waiting for review (by id), once
+/// it has waited `MIN_PENDING_AGE`, and not within `SHORTCUT_DEBOUNCE` of the last send
+/// or discard. `pending` = `(id, waiting since)` of every sentence waiting for review.
+pub fn shortcut_target(
+    pending: impl Iterator<Item = (u64, Instant)>,
+    last_review_action: Option<Instant>,
+    now: Instant,
+) -> Option<u64> {
+    if last_review_action.is_some_and(|t| now.saturating_duration_since(t) < SHORTCUT_DEBOUNCE) {
+        return None;
+    }
+    let (id, since) = pending.min_by_key(|(id, _)| *id)?;
+    (now.saturating_duration_since(since) >= MIN_PENDING_AGE).then_some(id)
+}
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -50,6 +71,9 @@ pub enum UtteranceStatus {
     Spoken,
     Failed,
     Discarded,
+    /// Cut by Stop audio or Pause while queued or speaking. Shown with "Send again";
+    /// never the target of the review shortcuts.
+    Interrupted,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,8 +258,11 @@ enum Command {
     Pause,
     Resume,
     StopAudio,
-    Send(Option<u64>),
-    Discard(Option<u64>),
+    Send(u64),
+    Discard(u64),
+    /// ⌥⏎ / ⌥⌫: see `shortcut_target`.
+    SendOldest,
+    DiscardOldest,
     Edit { id: u64, english: Option<String>, arabic: Option<String> },
     Type(String),
     Retry(u64),
@@ -243,12 +270,13 @@ enum Command {
     Reject(u64, String),
     Snapshot,
     Configure(SessionConfig),
-    Shutdown,
+    Shutdown(Option<String>),
 }
 
 enum Reply {
     Unit,
     Id(u64),
+    Target(Option<u64>),
     Snapshot(SpeakSnapshot),
 }
 
@@ -271,6 +299,7 @@ pub struct SpeakSession {
     stt_tx: mpsc::UnboundedSender<CaptureEvent>,
     paused: Arc<AtomicBool>,
     pass_through: Arc<AtomicBool>,
+    review: watch::Receiver<bool>,
 }
 
 impl SpeakSession {
@@ -282,6 +311,7 @@ impl SpeakSession {
         let (queue_tx, mut queue_rx) = mpsc::unbounded_channel::<QueueEvent>();
         let paused = Arc::new(AtomicBool::new(false));
         let pass_through = Arc::new(AtomicBool::new(config.pass_through_when_paused));
+        let (review_tx, review) = watch::channel(false);
         let queue = SpeakQueue::new(
             deps.tts.clone(),
             Arc::new(QueueSink(deps.output.clone())),
@@ -330,11 +360,13 @@ impl SpeakSession {
             enqueued: HashSet::new(),
             spoken_additions: HashSet::new(),
             started_at: HashMap::new(),
+            review_tx,
+            last_review_action: None,
         };
         actor.output.set_source(OutputSource::Silence);
         actor.emit_state(None);
         tokio::spawn(actor.run(rx));
-        SpeakSession { tx, stt_tx, paused, pass_through }
+        SpeakSession { tx, stt_tx, paused, pass_through, review }
     }
 
     /// From the capture thread: never blocks.
@@ -369,13 +401,31 @@ impl SpeakSession {
     pub async fn stop_audio(&self) -> Result<(), String> {
         self.unit(Command::StopAudio).await
     }
-    /// `None`: the oldest sentence waiting for review.
-    pub async fn send(&self, id: Option<u64>) -> Result<(), String> {
+    /// True while at least one sentence waits for review (the review shortcuts are
+    /// registered only then).
+    pub fn review_watch(&self) -> watch::Receiver<bool> {
+        self.review.clone()
+    }
+    /// Send this sentence (waiting for review, or interrupted: "Send again").
+    pub async fn send(&self, id: u64) -> Result<(), String> {
         self.unit(Command::Send(id)).await
     }
-    /// `None`: the oldest sentence waiting for review.
-    pub async fn discard(&self, id: Option<u64>) -> Result<(), String> {
+    pub async fn discard(&self, id: u64) -> Result<(), String> {
         self.unit(Command::Discard(id)).await
+    }
+    /// ⌥⏎: the sentence sent, or `None` when the press was ignored (see `shortcut_target`).
+    pub async fn send_oldest(&self) -> Result<Option<u64>, String> {
+        match self.call(Command::SendOldest).await? {
+            Reply::Target(t) => Ok(t),
+            _ => Ok(None),
+        }
+    }
+    /// ⌥⌫: the sentence discarded, or `None` when the press was ignored.
+    pub async fn discard_oldest(&self) -> Result<Option<u64>, String> {
+        match self.call(Command::DiscardOldest).await? {
+            Reply::Target(t) => Ok(t),
+            _ => Ok(None),
+        }
     }
     pub async fn edit(&self, id: u64, english: Option<String>, arabic: Option<String>) -> Result<(), String> {
         self.unit(Command::Edit { id, english, arabic }).await
@@ -406,7 +456,11 @@ impl SpeakSession {
     }
     /// Stop everything and emit `off`. The handle is unusable afterwards.
     pub async fn shutdown(&self) {
-        let _ = self.unit(Command::Shutdown).await;
+        let _ = self.unit(Command::Shutdown(None)).await;
+    }
+    /// Stop everything and emit `off` with this user-facing reason (a device stopped).
+    pub async fn shutdown_with_error(&self, message: String) {
+        let _ = self.unit(Command::Shutdown(Some(message))).await;
     }
 }
 
@@ -454,6 +508,12 @@ struct Utt {
     ready: bool,
     /// Audio of a voice sentence whose transcription failed (for retry).
     pcm: Option<Vec<f32>>,
+    /// Never spoken by Auto on its own: waits for review when ready, and does not hold
+    /// back newer sentences. Set for English voice input (maybe another participant on
+    /// open speakers), Arabic edits and retries, and sentences in flight at a pause.
+    manual: bool,
+    /// When it last became `pending_review` (for the review shortcuts).
+    pending_since: Option<Instant>,
 }
 
 fn non_empty(s: String) -> Option<String> {
@@ -487,14 +547,18 @@ struct Actor {
     spoken_additions: HashSet<(u64, String)>,
     /// Recording seconds when each sentence started playing.
     started_at: HashMap<u64, f64>,
+    /// "A sentence waits for review" (drives the review shortcuts' registration).
+    review_tx: watch::Sender<bool>,
+    /// Last send or discard, from any path (debounce of the review shortcuts).
+    last_review_action: Option<Instant>,
 }
 
 impl Actor {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Msg>) {
         while let Some(msg) = rx.recv().await {
             match msg {
-                Msg::Cmd(Command::Shutdown, reply) => {
-                    self.shutdown();
+                Msg::Cmd(Command::Shutdown(error), reply) => {
+                    self.shutdown(error);
                     let _ = reply.send(Ok(Reply::Unit));
                     break;
                 }
@@ -504,6 +568,12 @@ impl Actor {
                 }
                 Msg::VoiceSegment(reply) => {
                     let id = self.new_utt(UtteranceSource::Voice, String::new(), UtteranceStatus::Transcribing);
+                    // Reaching the session while paused, it was said before the pause.
+                    if self.state == RunState::Paused {
+                        if let Some(u) = self.utts.get_mut(&id) {
+                            u.manual = true;
+                        }
+                    }
                     self.emit_utt(id);
                     let _ = reply.send(id);
                 }
@@ -525,6 +595,8 @@ impl Actor {
         if let Some(u) = self.utts.get(&id) {
             self.events.emit_json(UTTERANCE_EVENT, serde_json::to_value(&u.u).unwrap_or_default());
         }
+        let pending = self.utts.values().any(|u| u.u.status == UtteranceStatus::PendingReview);
+        self.review_tx.send_if_modified(|v| std::mem::replace(v, pending) != pending);
     }
 
     fn emit_state(&self, error: Option<String>) {
@@ -554,7 +626,10 @@ impl Actor {
             source,
             error: None,
         };
-        self.utts.insert(id, Utt { u, epoch: 0, english_input: false, ready: false, pcm: None });
+        self.utts.insert(
+            id,
+            Utt { u, epoch: 0, english_input: false, ready: false, pcm: None, manual: false, pending_since: None },
+        );
         id
     }
 
@@ -564,6 +639,9 @@ impl Actor {
 
     fn set_status(&mut self, id: u64, status: UtteranceStatus) {
         if let Some(u) = self.utts.get_mut(&id) {
+            if status == UtteranceStatus::PendingReview && u.u.status != UtteranceStatus::PendingReview {
+                u.pending_since = Some(Instant::now());
+            }
             u.u.status = status;
             if status != UtteranceStatus::Failed {
                 u.u.error = None;
@@ -618,6 +696,9 @@ impl Actor {
         utt.u.enrichments.clear();
         utt.u.error = None;
         utt.english_input = crate::translation::detect::needs_translation(&utt.u.said);
+        if utt.english_input && utt.u.source == UtteranceSource::Voice {
+            utt.manual = true;
+        }
         let (epoch, text, english) = (utt.epoch, utt.u.said.clone(), utt.english_input);
         let (translator, meeting, tx) = (self.translator.clone(), self.meeting.clone(), self.tx.clone());
         tokio::spawn(async move {
@@ -766,7 +847,8 @@ impl Actor {
     fn after_ready(&mut self, id: u64) {
         // Ready while paused: waits for review even in Auto, so nothing old is spoken
         // into the meeting by itself on resume.
-        if self.is_auto() && self.state == RunState::Listening {
+        let manual = self.utts.get(&id).is_some_and(|u| u.manual);
+        if self.is_auto() && self.state == RunState::Listening && !manual {
             self.emit_utt(id);
             self.release_auto();
         } else {
@@ -783,6 +865,9 @@ impl Actor {
         let ids: Vec<u64> = self.utts.keys().copied().collect();
         for id in ids {
             let Some(u) = self.utts.get(&id) else { continue };
+            if u.manual {
+                continue; // waits for review; never holds back newer sentences
+            }
             match (u.u.status, u.ready) {
                 (UtteranceStatus::Transcribing, _) | (UtteranceStatus::Translating, false) => break,
                 (UtteranceStatus::Translating, true) => self.enqueue_main(id),
@@ -906,9 +991,9 @@ impl Actor {
         }
     }
 
-    /// Clear the queue and cut what is playing. Sentences that were queued or speaking go
-    /// back to `pending_review` (in both modes) so they can be sent again; nothing is
-    /// spoken again by itself.
+    /// Clear the queue and cut what is playing. Sentences that were queued or speaking
+    /// become `interrupted` (in both modes): kept visible with "Send again", never spoken
+    /// again by themselves and never the target of the review shortcuts.
     fn stop_items(&mut self) {
         self.queue.stop();
         let items: Vec<(u64, Option<String>)> = self.in_queue.drain().map(|(_, v)| v).collect();
@@ -916,7 +1001,7 @@ impl Actor {
             match addition {
                 None => {
                     if matches!(self.status(id), Some(UtteranceStatus::Queued | UtteranceStatus::Speaking)) {
-                        self.set_status(id, UtteranceStatus::PendingReview);
+                        self.set_status(id, UtteranceStatus::Interrupted);
                     }
                 }
                 Some(eid) => {
@@ -926,7 +1011,7 @@ impl Actor {
         }
     }
 
-    fn shutdown(&mut self) {
+    fn shutdown(&mut self, error: Option<String>) {
         self.queue.stop();
         self.in_queue.clear();
         self.output.set_source(OutputSource::Silence);
@@ -934,15 +1019,64 @@ impl Actor {
         self.stt_task.abort();
         self.state = RunState::Off;
         self.paused.store(false, Ordering::SeqCst);
-        self.emit_state(None);
+        self.review_tx.send_if_modified(|v| std::mem::replace(v, false));
+        self.emit_state(error);
     }
 
-    fn oldest_pending(&self) -> Result<u64, String> {
-        self.utts
+    fn shortcut_target(&self) -> Option<u64> {
+        let pending = self
+            .utts
             .values()
-            .find(|u| u.u.status == UtteranceStatus::PendingReview)
+            .filter(|u| u.u.status == UtteranceStatus::PendingReview)
+            .map(|u| (u.u.id, u.pending_since.unwrap_or_else(Instant::now)));
+        shortcut_target(pending, self.last_review_action, Instant::now())
+    }
+
+    fn send_one(&mut self, id: u64) -> Result<(), String> {
+        if self.state != RunState::Listening {
+            return Err("Resume speaking first.".to_string());
+        }
+        let u = self.utts.get(&id).ok_or(ERR_UNKNOWN)?;
+        if !matches!(u.u.status, UtteranceStatus::PendingReview | UtteranceStatus::Interrupted) || u.u.heard.is_none() {
+            return Err("This sentence is not waiting for review.".to_string());
+        }
+        self.last_review_action = Some(Instant::now());
+        self.enqueue_main(id);
+        Ok(())
+    }
+
+    fn discard_one(&mut self, id: u64) -> Result<(), String> {
+        let utt = self.utts.get_mut(&id).ok_or(ERR_UNKNOWN)?;
+        match utt.u.status {
+            UtteranceStatus::Transcribing
+            | UtteranceStatus::Translating
+            | UtteranceStatus::PendingReview
+            | UtteranceStatus::Interrupted
+            | UtteranceStatus::Failed => {
+                utt.epoch += 1;
+                utt.ready = false;
+                utt.pcm = None;
+                self.last_review_action = Some(Instant::now());
+                self.set_status(id, UtteranceStatus::Discarded);
+                self.release_auto();
+                Ok(())
+            }
+            UtteranceStatus::Discarded => Ok(()),
+            _ => Err("This sentence is already being spoken. Use Stop to cut it.".to_string()),
+        }
+    }
+
+    /// Auto sentences ready but held back (in-order release) wait for review.
+    fn hold_ready_for_review(&mut self) {
+        let held: Vec<u64> = self
+            .utts
+            .values()
+            .filter(|u| u.u.status == UtteranceStatus::Translating && u.ready)
             .map(|u| u.u.id)
-            .ok_or_else(|| "Nothing is waiting for review.".to_string())
+            .collect();
+        for id in held {
+            self.set_status(id, UtteranceStatus::PendingReview);
+        }
     }
 
     fn command(&mut self, cmd: Command) -> Result<Reply, String> {
@@ -950,15 +1084,12 @@ impl Actor {
             Command::Pause => {
                 if self.state == RunState::Listening {
                     self.stop_items();
-                    // Auto sentences ready but held back (in-order release) wait for review.
-                    let held: Vec<u64> = self
-                        .utts
-                        .values()
-                        .filter(|u| u.u.status == UtteranceStatus::Translating && u.ready)
-                        .map(|u| u.u.id)
-                        .collect();
-                    for id in held {
-                        self.set_status(id, UtteranceStatus::PendingReview);
+                    self.hold_ready_for_review();
+                    // Said before the pause: never spoken by itself after resume.
+                    for u in self.utts.values_mut() {
+                        if matches!(u.u.status, UtteranceStatus::Transcribing | UtteranceStatus::Translating) {
+                            u.manual = true;
+                        }
                     }
                     self.state = RunState::Paused;
                     self.paused.store(true, Ordering::SeqCst);
@@ -979,57 +1110,41 @@ impl Actor {
                 self.stop_items();
                 self.update_source();
             }
-            Command::Send(id) => {
-                if self.state != RunState::Listening {
-                    return Err("Resume speaking first.".to_string());
-                }
-                let id = match id {
-                    Some(id) => id,
-                    None => self.oldest_pending()?,
-                };
-                let u = self.utts.get(&id).ok_or(ERR_UNKNOWN)?;
-                if u.u.status != UtteranceStatus::PendingReview || u.u.heard.is_none() {
-                    return Err("This sentence is not waiting for review.".to_string());
-                }
-                self.enqueue_main(id);
+            Command::Send(id) => self.send_one(id)?,
+            Command::Discard(id) => self.discard_one(id)?,
+            Command::SendOldest => {
+                let Some(id) = self.shortcut_target() else { return Ok(Reply::Target(None)) };
+                self.send_one(id)?;
+                return Ok(Reply::Target(Some(id)));
             }
-            Command::Discard(id) => {
-                let id = match id {
-                    Some(id) => id,
-                    None => self.oldest_pending()?,
-                };
-                let utt = self.utts.get_mut(&id).ok_or(ERR_UNKNOWN)?;
-                match utt.u.status {
-                    UtteranceStatus::Transcribing
-                    | UtteranceStatus::Translating
-                    | UtteranceStatus::PendingReview
-                    | UtteranceStatus::Failed => {
-                        utt.epoch += 1;
-                        utt.ready = false;
-                        utt.pcm = None;
-                        self.set_status(id, UtteranceStatus::Discarded);
-                        self.release_auto();
-                    }
-                    UtteranceStatus::Discarded => {}
-                    _ => return Err("This sentence is already being spoken. Use Stop to cut it.".to_string()),
-                }
+            Command::DiscardOldest => {
+                let Some(id) = self.shortcut_target() else { return Ok(Reply::Target(None)) };
+                self.discard_one(id)?;
+                return Ok(Reply::Target(Some(id)));
             }
             Command::Edit { id, english, arabic } => {
                 let utt = self.utts.get_mut(&id).ok_or(ERR_UNKNOWN)?;
                 if !matches!(
                     utt.u.status,
-                    UtteranceStatus::PendingReview | UtteranceStatus::Failed | UtteranceStatus::Translating
+                    UtteranceStatus::PendingReview
+                        | UtteranceStatus::Failed
+                        | UtteranceStatus::Translating
+                        | UtteranceStatus::Interrupted
                 ) {
                     return Err("This sentence can no longer be edited.".to_string());
                 }
                 if let Some(arabic) = arabic.and_then(non_empty) {
+                    // Re-translated, then waits for review in both modes.
                     utt.u.said = arabic;
+                    utt.manual = true;
                     self.start_translation(id);
                 } else if let Some(english) = english.and_then(non_empty) {
                     // The English is spoken as written: the old back translation and
                     // additions no longer match it. It waits for review in both modes.
                     utt.epoch += 1;
                     utt.ready = true;
+                    utt.manual = true;
+                    utt.pending_since = Some(Instant::now());
                     utt.u.heard = Some(english);
                     utt.u.back = None;
                     utt.u.enrichments.clear();
@@ -1051,6 +1166,8 @@ impl Actor {
                 if utt.u.status != UtteranceStatus::Failed {
                     return Err("Only a failed sentence can be retried.".to_string());
                 }
+                // A retried sentence is old by now: it waits for review in both modes.
+                utt.manual = true;
                 if utt.u.said.is_empty() {
                     let pcm = utt.pcm.take().ok_or("Nothing to retry: say it again.")?;
                     utt.epoch += 1;
@@ -1063,11 +1180,8 @@ impl Actor {
                         let _ = tx.send(Msg::Transcribed { id, result, pcm });
                     });
                 } else if utt.ready && utt.u.heard.is_some() {
-                    // The translation was fine; speaking failed.
-                    if self.state != RunState::Listening {
-                        return Err("Resume speaking first.".to_string());
-                    }
-                    self.enqueue_main(id);
+                    // The translation was fine; speaking failed: send it again after review.
+                    self.set_status(id, UtteranceStatus::PendingReview);
                 } else {
                     self.start_translation(id);
                 }
@@ -1099,11 +1213,15 @@ impl Actor {
             }
             Command::Configure(config) => {
                 self.pass_through.store(config.pass_through_when_paused, Ordering::SeqCst);
+                let leaving_auto = self.is_auto() && config.mode != MODE_AUTO;
                 self.config = config;
+                if leaving_auto {
+                    self.hold_ready_for_review();
+                }
                 self.update_source();
                 self.release_auto();
             }
-            Command::Shutdown => {}
+            Command::Shutdown(_) => {}
         }
         Ok(Reply::Unit)
     }
@@ -1123,10 +1241,13 @@ mod tests {
 
     // ---------------------------------------------------------------- mocks
 
+    /// Replies "voice<n>" (or `reply` when set); waits on `gate` first when one is set.
     #[derive(Default)]
     struct MockStt {
         segments: Mutex<Vec<Vec<f32>>>,
         frames: Mutex<usize>,
+        reply: Mutex<Option<String>>,
+        gate: Mutex<Option<Arc<Notify>>>,
     }
 
     #[async_trait]
@@ -1140,16 +1261,22 @@ mod tests {
                 s.push(pcm16k.to_vec());
                 s.len()
             };
-            Ok(format!("voice{n}"))
+            let gate = self.gate.lock().unwrap().clone();
+            if let Some(g) = gate {
+                g.notified().await;
+            }
+            let reply = self.reply.lock().unwrap().clone();
+            Ok(reply.unwrap_or_else(|| format!("voice{n}")))
         }
     }
 
     /// "fail…" fails; otherwise TranslationReady("EN:<text>") then Done (held until `gate`
-    /// is notified when a gate is set).
+    /// is notified when a gate is set). "slow…" texts produce nothing until `slow_gate`.
     #[derive(Default)]
     struct MockTranslator {
         calls: Mutex<Vec<(String, bool)>>,
         gate: Option<Arc<Notify>>,
+        slow_gate: Option<Arc<Notify>>,
         enrich_reply: Mutex<Option<String>>,
     }
 
@@ -1168,6 +1295,11 @@ mod tests {
                 improved: text.clone(),
                 back_translation: format!("AR:{text}"),
             });
+            if text.starts_with("slow") {
+                if let Some(g) = self.slow_gate.clone() {
+                    g.notified().await;
+                }
+            }
             let gate = self.gate.clone();
             Box::pin(futures_util::stream::iter(vec![SpeakDelta::TranslationReady(heard)]).chain(
                 futures_util::stream::once(async move {
@@ -1195,7 +1327,12 @@ mod tests {
             if text.contains("ttsfail") {
                 return Err(TtsError::BadVoice);
             }
-            Ok(futures_util::stream::iter(vec![Ok(vec![0.5; 4])]).boxed())
+            let first = futures_util::stream::iter(vec![Ok(vec![0.5; 4])]);
+            if text.contains("stall") {
+                // Keeps "speaking" until stopped.
+                return Ok(first.chain(futures_util::stream::pending()).boxed());
+            }
+            Ok(first.boxed())
         }
         fn sample_rate(&self) -> u32 {
             24_000
@@ -1328,6 +1465,11 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
 
+    /// Past both the minimum age of a pending sentence and the shortcut debounce.
+    async fn settled_for_shortcut() {
+        tokio::time::sleep(SHORTCUT_DEBOUNCE.max(MIN_PENDING_AGE) + Duration::from_millis(50)).await;
+    }
+
     // ---------------------------------------------------------------- tests
 
     #[tokio::test]
@@ -1347,7 +1489,7 @@ mod tests {
         assert!(tts_calls(&h).is_empty(), "nothing is spoken in review mode before send");
         assert!(!h.output.sources.lock().unwrap().contains(&OutputSource::Speech));
 
-        h.session.send(Some(typed)).await.unwrap();
+        h.session.send(typed).await.unwrap();
         wait_status(&h, typed, UtteranceStatus::Spoken).await;
         assert_eq!(tts_calls(&h), vec!["EN:a".to_string()]);
         assert_eq!(utt(&h, voice).await.status, UtteranceStatus::PendingReview);
@@ -1390,22 +1532,222 @@ mod tests {
         for id in [a, b, c] {
             wait_status(&h, id, UtteranceStatus::PendingReview).await;
         }
-        h.session.send(None).await.unwrap();
+        // Just appeared: the shortcut does nothing yet (the user may not have seen it).
+        assert_eq!(h.session.send_oldest().await.unwrap(), None);
+        settled_for_shortcut().await;
+        assert_eq!(h.session.send_oldest().await.unwrap(), Some(a));
+        // A second press right away (double tap, auto-repeat) is ignored, not chained to b.
+        assert_eq!(h.session.send_oldest().await.unwrap(), None);
         wait_status(&h, a, UtteranceStatus::Spoken).await;
         settle().await;
         assert_eq!(tts_calls(&h), vec!["EN:a".to_string()]);
         assert_eq!(utt(&h, b).await.status, UtteranceStatus::PendingReview);
         assert_eq!(utt(&h, c).await.status, UtteranceStatus::PendingReview);
         // Sending a spoken one again is refused.
-        assert!(h.session.send(Some(a)).await.is_err());
+        assert!(h.session.send(a).await.is_err());
 
-        h.session.send(None).await.unwrap();
+        settled_for_shortcut().await;
+        assert_eq!(h.session.send_oldest().await.unwrap(), Some(b));
         wait_status(&h, b, UtteranceStatus::Spoken).await;
-        h.session.discard(None).await.unwrap();
+        settled_for_shortcut().await;
+        assert_eq!(h.session.discard_oldest().await.unwrap(), Some(c));
         assert_eq!(utt(&h, c).await.status, UtteranceStatus::Discarded);
-        assert!(h.session.send(None).await.is_err(), "nothing left to send");
+        settled_for_shortcut().await;
+        assert_eq!(h.session.send_oldest().await.unwrap(), None, "nothing left to send");
         settle().await;
         assert_eq!(tts_calls(&h), vec!["EN:a".to_string(), "EN:b".to_string()]);
+    }
+
+    #[test]
+    fn shortcut_target_rules() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        // Oldest pending only once it has been shown for MIN_PENDING_AGE.
+        assert_eq!(shortcut_target([(1, ms(0)), (2, ms(0))].into_iter(), None, ms(499)), None);
+        assert_eq!(shortcut_target([(1, ms(0)), (2, ms(0))].into_iter(), None, ms(500)), Some(1));
+        // A younger oldest item is never skipped for an older-shown newer one.
+        assert_eq!(shortcut_target([(1, ms(900)), (2, ms(0))].into_iter(), None, ms(1000)), None);
+        // Any send/discard (click or shortcut) within the debounce blocks the shortcut.
+        assert_eq!(shortcut_target([(2, ms(0))].into_iter(), Some(ms(400)), ms(1099)), None);
+        assert_eq!(shortcut_target([(2, ms(0))].into_iter(), Some(ms(400)), ms(1100)), Some(2));
+        assert_eq!(shortcut_target(std::iter::empty(), None, ms(5000)), None);
+    }
+
+    #[tokio::test]
+    async fn click_then_shortcut_does_not_speak_the_next_sentence() {
+        // Review scenario A: ✓ on A in the widget, then ⌥⏎ out of habit.
+        let h = harness("review", "correct");
+        let a = h.session.type_text("a".into()).await.unwrap();
+        let b = h.session.type_text("b".into()).await.unwrap();
+        wait_status(&h, b, UtteranceStatus::PendingReview).await;
+        settled_for_shortcut().await;
+        h.session.send(a).await.unwrap();
+        assert_eq!(h.session.send_oldest().await.unwrap(), None);
+        assert_eq!(h.session.discard_oldest().await.unwrap(), None);
+        settle().await;
+        assert_eq!(utt(&h, b).await.status, UtteranceStatus::PendingReview);
+    }
+
+    #[tokio::test]
+    async fn stopped_sentence_is_interrupted_and_never_a_shortcut_target() {
+        let h = harness("review", "correct");
+        let a = h.session.type_text("stall a".into()).await.unwrap();
+        wait_status(&h, a, UtteranceStatus::PendingReview).await;
+        h.session.send(a).await.unwrap();
+        wait_status(&h, a, UtteranceStatus::Speaking).await;
+        h.session.stop_audio().await.unwrap();
+        let u = wait_status(&h, a, UtteranceStatus::Interrupted).await;
+        assert_eq!(u.heard.as_deref(), Some("EN:stall a"), "kept visible");
+        let b = h.session.type_text("b".into()).await.unwrap();
+        wait_status(&h, b, UtteranceStatus::PendingReview).await;
+        settled_for_shortcut().await;
+        // ⌥⏎ goes to the new sentence, not back to the stopped one.
+        assert_eq!(h.session.send_oldest().await.unwrap(), Some(b));
+        wait_status(&h, b, UtteranceStatus::Spoken).await;
+        settled_for_shortcut().await;
+        assert_eq!(h.session.send_oldest().await.unwrap(), None);
+        assert_eq!(utt(&h, a).await.status, UtteranceStatus::Interrupted);
+        // "Send again" by id still works; so does discard.
+        h.session.send(a).await.unwrap();
+        wait_status(&h, a, UtteranceStatus::Speaking).await;
+        // Pause cuts it again: interrupted, not pending.
+        h.session.pause().await.unwrap();
+        wait_status(&h, a, UtteranceStatus::Interrupted).await;
+        h.session.discard(a).await.unwrap();
+        assert_eq!(utt(&h, a).await.status, UtteranceStatus::Discarded);
+    }
+
+    #[tokio::test]
+    async fn review_watch_follows_pending_sentences() {
+        let h = harness("review", "correct");
+        let mut watch = h.session.review_watch();
+        assert!(!*watch.borrow());
+        let a = h.session.type_text("a".into()).await.unwrap();
+        wait_status(&h, a, UtteranceStatus::PendingReview).await;
+        assert!(*watch.borrow_and_update(), "a sentence waits: the review shortcuts are wanted");
+        h.session.discard(a).await.unwrap();
+        assert!(!*watch.borrow_and_update(), "nothing waits: released");
+        // An interrupted one does not need the shortcuts.
+        let b = h.session.type_text("stall b".into()).await.unwrap();
+        wait_status(&h, b, UtteranceStatus::PendingReview).await;
+        h.session.send(b).await.unwrap();
+        wait_status(&h, b, UtteranceStatus::Speaking).await;
+        assert!(!*watch.borrow_and_update());
+        h.session.stop_audio().await.unwrap();
+        wait_status(&h, b, UtteranceStatus::Interrupted).await;
+        assert!(!*watch.borrow_and_update());
+        let c = h.session.type_text("c".into()).await.unwrap();
+        wait_status(&h, c, UtteranceStatus::PendingReview).await;
+        assert!(*watch.borrow_and_update());
+        h.session.shutdown().await;
+        assert!(!*watch.borrow_and_update(), "off: released");
+    }
+
+    #[tokio::test]
+    async fn english_voice_waits_for_review_even_in_auto() {
+        let h = harness("auto", "correct");
+        *h.stt.reply.lock().unwrap() = Some("could you share the screen please".into());
+        h.session.capture_event(CaptureEvent::Segment(vec![0.2; 1600]));
+        let u = wait_status(&h, 1, UtteranceStatus::PendingReview).await;
+        assert_eq!(u.source, UtteranceSource::Voice);
+        // A newer Arabic sentence is not held back by it.
+        *h.stt.reply.lock().unwrap() = None;
+        h.session.capture_event(CaptureEvent::Segment(vec![0.2; 1600]));
+        wait_status(&h, 2, UtteranceStatus::Spoken).await;
+        settle().await;
+        assert_eq!(tts_calls(&h), vec!["EN:voice2".to_string()]);
+        assert_eq!(utt(&h, 1).await.status, UtteranceStatus::PendingReview);
+        // Typed English is the user's own: it stays automatic.
+        let typed = h.session.type_text("please share the screen now".into()).await.unwrap();
+        wait_status(&h, typed, UtteranceStatus::Spoken).await;
+    }
+
+    #[tokio::test]
+    async fn speech_in_flight_at_pause_is_never_spoken_by_itself_after_resume() {
+        let gate = Arc::new(Notify::new());
+        let meeting = Arc::new(MockMeeting::default());
+        let h = harness_with(config("auto", "correct"), MockTranslator::default(), meeting);
+        *h.stt.gate.lock().unwrap() = Some(gate.clone());
+        h.session.capture_event(CaptureEvent::Segment(vec![0.2; 1600]));
+        wait_status(&h, 1, UtteranceStatus::Transcribing).await;
+        h.session.pause().await.unwrap();
+        h.session.resume().await.unwrap();
+        gate.notify_one();
+        wait_status(&h, 1, UtteranceStatus::PendingReview).await;
+        settle().await;
+        assert!(tts_calls(&h).is_empty(), "pre-pause speech is not spoken after resume");
+        // A segment that reaches the session while paused (said before the pause) too.
+        *h.stt.gate.lock().unwrap() = None;
+        h.session.pause().await.unwrap();
+        h.session.capture_event(CaptureEvent::Segment(vec![0.2; 1600]));
+        wait_for(&h, 2, "created", |_| true).await;
+        h.session.resume().await.unwrap();
+        wait_status(&h, 2, UtteranceStatus::PendingReview).await;
+        settle().await;
+        assert!(tts_calls(&h).is_empty());
+    }
+
+    #[tokio::test]
+    async fn arabic_edit_and_retry_in_auto_wait_for_review_without_blocking_newer() {
+        let gate = Arc::new(Notify::new());
+        let meeting = Arc::new(MockMeeting::default());
+        let h = harness_with(
+            config("auto", "correct"),
+            MockTranslator { slow_gate: Some(gate.clone()), ..Default::default() },
+            meeting,
+        );
+        let bad = h.session.type_text("fail me".into()).await.unwrap();
+        wait_status(&h, bad, UtteranceStatus::Failed).await;
+        // Edited: re-translated slowly; a newer sentence is spoken meanwhile.
+        h.session.edit(bad, None, Some("slow fixed".into())).await.unwrap();
+        let newer = h.session.type_text("newer".into()).await.unwrap();
+        wait_status(&h, newer, UtteranceStatus::Spoken).await;
+        gate.notify_one();
+        wait_status(&h, bad, UtteranceStatus::PendingReview).await;
+        settle().await;
+        assert_eq!(tts_calls(&h), vec!["EN:newer".to_string()], "the old sentence waits for review");
+
+        // Retry of a translation failure: also back to review.
+        let again = h.session.type_text("fail again".into()).await.unwrap();
+        wait_status(&h, again, UtteranceStatus::Failed).await;
+        h.session.retry(again).await.unwrap();
+        wait_status(&h, again, UtteranceStatus::Failed).await;
+        // Retry after a speaking failure: back to review too (not spoken by itself).
+        let tts_bad = h.session.type_text("ttsfail x".into()).await.unwrap();
+        wait_status(&h, tts_bad, UtteranceStatus::Failed).await;
+        h.session.retry(tts_bad).await.unwrap();
+        wait_status(&h, tts_bad, UtteranceStatus::PendingReview).await;
+        assert_eq!(tts_calls(&h).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn leaving_auto_moves_held_sentences_to_review() {
+        let gate = Arc::new(Notify::new());
+        let meeting = Arc::new(MockMeeting::default());
+        let h = harness_with(
+            config("auto", "correct"),
+            MockTranslator { slow_gate: Some(gate.clone()), ..Default::default() },
+            meeting,
+        );
+        let slow = h.session.type_text("slow a".into()).await.unwrap();
+        let held = h.session.type_text("b".into()).await.unwrap();
+        wait_for(&h, held, "ready", |u| u.heard.is_some()).await;
+        assert_eq!(utt(&h, held).await.status, UtteranceStatus::Translating, "held behind the older one");
+        h.session.configure(config("review", "correct")).await.unwrap();
+        wait_status(&h, held, UtteranceStatus::PendingReview).await;
+        gate.notify_one();
+        wait_status(&h, slow, UtteranceStatus::PendingReview).await;
+        settle().await;
+        assert!(tts_calls(&h).is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_with_error_reports_the_reason() {
+        let h = harness("review", "correct");
+        h.session.shutdown_with_error("The microphone stopped.".into()).await;
+        let events = h.events.0.lock().unwrap().clone();
+        let last = events.iter().rev().find(|(e, _)| e == STATE_EVENT).unwrap().1.clone();
+        assert_eq!(last, serde_json::json!({ "state": "off", "error": "The microphone stopped." }));
     }
 
     #[tokio::test]
@@ -1490,7 +1832,7 @@ mod tests {
         assert!(u.back.is_none(), "the old back translation no longer matches");
         assert_eq!(h.translator.calls.lock().unwrap().len(), 2);
         assert!(h.session.edit(id, None, None).await.is_err());
-        h.session.send(Some(id)).await.unwrap();
+        h.session.send(id).await.unwrap();
         wait_status(&h, id, UtteranceStatus::Spoken).await;
         assert_eq!(tts_calls(&h), vec!["Custom words".to_string()]);
     }
@@ -1594,9 +1936,9 @@ mod tests {
         let a = h.session.type_text("a".into()).await.unwrap();
         wait_status(&h, a, UtteranceStatus::PendingReview).await;
         h.session.pause().await.unwrap();
-        assert!(h.session.send(Some(a)).await.is_err(), "nothing is spoken while paused");
+        assert!(h.session.send(a).await.is_err(), "nothing is spoken while paused");
         h.session.resume().await.unwrap();
-        h.session.send(Some(a)).await.unwrap();
+        h.session.send(a).await.unwrap();
         wait_status(&h, a, UtteranceStatus::Spoken).await;
         assert!(h.output.sources.lock().unwrap().contains(&OutputSource::Speech));
         assert_eq!(h.output.current(), OutputSource::Silence, "silence once nothing is left to speak");
@@ -1641,8 +1983,8 @@ mod tests {
         let failed = h.session.type_text("fail".into()).await.unwrap();
         wait_status(&h, dropped, UtteranceStatus::PendingReview).await;
         wait_status(&h, failed, UtteranceStatus::Failed).await;
-        h.session.discard(Some(dropped)).await.unwrap();
-        h.session.send(Some(spoken)).await.unwrap();
+        h.session.discard(dropped).await.unwrap();
+        h.session.send(spoken).await.unwrap();
         wait_status(&h, spoken, UtteranceStatus::Spoken).await;
         let lines = read_spoken_lines(dir.path());
         assert_eq!(lines.len(), 1);
