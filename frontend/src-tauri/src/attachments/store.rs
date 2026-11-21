@@ -14,6 +14,8 @@ static INDEX_LOCK: Mutex<()> = Mutex::new(());
 pub enum AttachmentKind {
     Screenshot,
     InterimSummary,
+    /// The one updating "summary so far" a recording keeps (`roll-0001`, overwritten).
+    RollingSummary,
 }
 
 impl AttachmentKind {
@@ -21,6 +23,7 @@ impl AttachmentKind {
         match self {
             AttachmentKind::Screenshot => "shot",
             AttachmentKind::InterimSummary => "sum",
+            AttachmentKind::RollingSummary => "roll",
         }
     }
 }
@@ -88,7 +91,11 @@ fn read_index(folder: &Path) -> Vec<AttachmentItem> {
 
 /// `shot-NNNN.png` / `sum-NNNN.md` only (no temp or other files).
 fn kind_of_file(name: &str) -> Option<AttachmentKind> {
-    for (kind, ext) in [(AttachmentKind::Screenshot, "png"), (AttachmentKind::InterimSummary, "md")] {
+    for (kind, ext) in [
+        (AttachmentKind::Screenshot, "png"),
+        (AttachmentKind::InterimSummary, "md"),
+        (AttachmentKind::RollingSummary, "md"),
+    ] {
         let Some(rest) = name.strip_prefix(kind.prefix()).and_then(|r| r.strip_prefix('-')) else {
             continue;
         };
@@ -238,6 +245,26 @@ pub fn add(folder: &Path, mut item: AttachmentItem, bytes: &[u8]) -> Result<Atta
         let _ = fs::remove_file(&file_path);
         return Err(e);
     }
+    Ok(item)
+}
+
+/// Writes `bytes` as the attachment `item.id` (file `item.file`), replacing the file and
+/// the index entry when that id already exists, otherwise adding it. For attachments that
+/// update in place (the rolling summary). Under the same lock as `add`.
+pub fn upsert(folder: &Path, item: AttachmentItem, bytes: &[u8]) -> Result<AttachmentItem, String> {
+    if !is_plain_file_name(&item.file) || !is_plain_file_name(&item.id) {
+        return Err("Invalid attachment file name".to_string());
+    }
+    let _g = lock();
+    fs::create_dir_all(dir(folder))
+        .map_err(|e| format!("Failed to create attachments folder: {e}"))?;
+    let mut items = read_index(folder);
+    atomic_write(&dir(folder).join(&item.file), bytes)?;
+    match items.iter_mut().find(|i| i.id == item.id) {
+        Some(existing) => *existing = item.clone(),
+        None => items.push(item.clone()),
+    }
+    write_index(folder, &items)?;
     Ok(item)
 }
 

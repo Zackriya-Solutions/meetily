@@ -21,6 +21,7 @@ use tokio::task::JoinHandle;
 
 use super::detect::{needs_translation, worth_enhancing};
 use super::prompt::EnhanceLevel;
+use super::rolling_summary::{FinalLines, DEFAULT_LANGUAGE};
 use super::settings::{TranslationSettings, TRANSLATION_PROVIDER_CLAUDE, TRANSLATION_PROVIDER_OLLAMA};
 use super::worker::{
     spawn_worker_with_context, LineToTranslate, SharedEnhanceContext, TranslationSink, TranslationStatus,
@@ -126,6 +127,21 @@ struct State {
     /// Every forwarded line, kept so a failed one can be retried.
     lines: BTreeMap<u64, LineToTranslate>,
     changes: Vec<TranslationChange>,
+    /// The rolling-summary loop, while live transcription runs.
+    rolling: Option<JoinHandle<()>>,
+    /// Language of the rolling summary (None = default Arabic).
+    summary_language: Option<String>,
+}
+
+impl State {
+    /// Level in force: the saved level, except that correction runs automatically only
+    /// when translation is on (rephrase / enrich still apply without it).
+    fn effective_level(&self) -> Option<EnhanceLevel> {
+        match self.level {
+            Some(EnhanceLevel::Correct) if !self.translate_on => None,
+            other => other,
+        }
+    }
 }
 
 struct Inner {
@@ -133,6 +149,8 @@ struct Inner {
     state: Mutex<State>,
     /// Rolling summary + glossary read by the worker for every enhancement request.
     context: SharedEnhanceContext,
+    /// Every final line not yet folded into the rolling summary.
+    final_lines: FinalLines,
 }
 
 impl Inner {
@@ -148,7 +166,7 @@ impl Inner {
             return false;
         }
         state.translate_on = false;
-        if state.level.is_none() {
+        if state.effective_level().is_none() {
             drop(state.sender.take());
         }
         state.changes.push(TranslationChange { audio_time: (self.clock)(), enabled: false });
@@ -211,6 +229,7 @@ impl LiveTranslation {
             inner: Arc::new(Inner {
                 clock,
                 context: SharedEnhanceContext::default(),
+                final_lines: FinalLines::default(),
                 state: Mutex::new(State {
                     sender: None,
                     translate_on: false,
@@ -223,6 +242,8 @@ impl LiveTranslation {
                     outcomes: BTreeMap::new(),
                     lines: BTreeMap::new(),
                     changes: Vec::new(),
+                    rolling: None,
+                    summary_language: None,
                 }),
             }),
         }
@@ -295,19 +316,25 @@ impl LiveTranslation {
     pub fn set_level(&self, level: Option<EnhanceLevel>) {
         let mut state = self.state();
         state.level = level;
-        if level.is_none() && !state.translate_on {
+        if state.effective_level().is_none() && !state.translate_on {
             drop(state.sender.take());
         }
     }
 
+    /// The saved level (see `effective_level`).
     pub fn level(&self) -> Option<EnhanceLevel> {
         self.state().level
     }
 
-    /// A level is set but no worker runs (translation off).
+    /// The level lines are forwarded with: `correct` counts only while translation is on.
+    pub fn effective_level(&self) -> Option<EnhanceLevel> {
+        self.state().effective_level()
+    }
+
+    /// An effective level is set but no worker runs (translation off).
     pub fn needs_enhancement_worker(&self) -> bool {
         let state = self.state();
-        state.level.is_some() && state.sender.is_none()
+        state.effective_level().is_some() && state.sender.is_none()
     }
 
     /// Start the worker for enhancement-only requests. Ok(false) when a worker
@@ -322,7 +349,7 @@ impl LiveTranslation {
             return Err(ERR_LIVE_OFF.to_string());
         }
         let mut state = self.state();
-        if state.sender.is_some() || state.level.is_none() {
+        if state.sender.is_some() || state.effective_level().is_none() {
             return Ok(false);
         }
         self.spawn_worker(&mut state, translator, sink);
@@ -340,6 +367,39 @@ impl LiveTranslation {
         }
     }
 
+    /// Final lines waiting for the next rolling-summary update.
+    pub fn final_lines(&self) -> FinalLines {
+        self.inner.final_lines.clone()
+    }
+
+    /// Language of the rolling summary, when the session start passed one.
+    pub fn set_summary_language(&self, language: Option<String>) {
+        self.state().summary_language = language.map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
+    }
+
+    pub fn summary_language(&self) -> String {
+        self.state().summary_language.clone().unwrap_or_else(|| DEFAULT_LANGUAGE.to_string())
+    }
+
+    /// Whether a rolling-summary loop is running.
+    pub fn rolling_running(&self) -> bool {
+        self.state().rolling.as_ref().is_some_and(|h| !h.is_finished())
+    }
+
+    /// Replaces the rolling-summary loop (the old one is aborted).
+    pub fn set_rolling_task(&self, task: JoinHandle<()>) {
+        if let Some(old) = self.state().rolling.replace(task) {
+            old.abort();
+        }
+    }
+
+    /// Stops the rolling-summary loop (live off, or the recording ends).
+    pub fn stop_rolling(&self) {
+        if let Some(task) = self.state().rolling.take() {
+            task.abort();
+        }
+    }
+
     pub fn set_rolling_summary(&self, summary: Option<String>) {
         if let Ok(mut c) = self.inner.context.lock() {
             c.rolling_summary = summary;
@@ -351,12 +411,14 @@ impl LiveTranslation {
     /// set and the line is long enough (English or Arabic). Never blocks on the
     /// translator (an unbounded send). Returns true if the line was queued.
     pub fn forward(&self, sequence_id: u64, text: &str, audio_start_time: f64) -> bool {
+        // The rolling summary sees every final line, whether or not a worker runs.
+        self.inner.final_lines.push(text, audio_start_time);
         let mut state = self.state();
         let Some(sender) = &state.sender else {
             return false;
         };
         let translate = state.translate_on && needs_translation(text);
-        let level = state.level.filter(|_| worth_enhancing(text));
+        let level = state.effective_level().filter(|_| worth_enhancing(text));
         if !translate && level.is_none() {
             return false;
         }
@@ -401,6 +463,9 @@ impl LiveTranslation {
             let mut state = self.state();
             drop(state.sender.take());
             state.translate_on = false;
+            if let Some(task) = state.rolling.take() {
+                task.abort();
+            }
             std::mem::take(&mut state.workers)
         };
         let deadline = tokio::time::Instant::now() + timeout;
@@ -820,7 +885,7 @@ mod tests {
         let s = session();
         let rec = Recorder::default();
         // Level set, translation off: a worker is needed for enhancement-only requests.
-        s.set_level(Some(EnhanceLevel::Correct));
+        s.set_level(Some(EnhanceLevel::Rephrase));
         assert!(s.needs_enhancement_worker());
         assert_eq!(s.start_enhancement(false, fast(), rec.clone()), Err(ERR_LIVE_OFF.to_string()));
         assert_eq!(s.start_enhancement(true, fast(), rec.clone()), Ok(true));
@@ -852,7 +917,7 @@ mod tests {
         assert_eq!(improved, vec![1, 2, 4, 5, 6]);
         let kept = s.improvements();
         assert_eq!(kept.len(), 5);
-        assert_eq!(kept[&2], (format!("fixed:{AR}"), "correct".to_string()));
+        assert_eq!(kept[&2], (format!("fixed:{AR}"), "rephrase".to_string()));
         assert_eq!(s.changes().len(), 2);
     }
 
@@ -880,5 +945,49 @@ mod tests {
         assert!(!s.forward(1, EN, 0.0));
         assert!(s.needs_enhancement_worker(), "restarted when live comes back");
         s.finish(STOP_DRAIN_TIMEOUT).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn correct_level_is_off_while_translation_is_off() {
+        let s = session();
+        let rec = Recorder::default();
+        // Saved level "correct" with translation off: no worker, nothing improved.
+        s.set_level(Some(EnhanceLevel::Correct));
+        assert_eq!(s.effective_level(), None);
+        assert!(!s.needs_enhancement_worker());
+        assert_eq!(s.start_enhancement(true, fast(), rec.clone()), Ok(false));
+        assert!(!s.forward(1, EN, 0.0));
+
+        // Translation on: correction rides on the same request.
+        s.enable(true, fast(), rec.clone()).unwrap();
+        assert_eq!(s.effective_level(), Some(EnhanceLevel::Correct));
+        assert!(s.forward(2, EN, 1.0));
+
+        // Translation off again: correction stops, the worker winds down.
+        assert!(s.disable());
+        assert_eq!(s.effective_level(), None);
+        assert!(!s.forward(3, EN, 2.0));
+        s.finish(STOP_DRAIN_TIMEOUT).await;
+        let improved: Vec<u64> =
+            rec.events("transcript-enhanced").iter().map(|p| p["sequence_id"].as_u64().unwrap()).collect();
+        assert_eq!(improved, vec![2]);
+
+        // Rephrase and enrich still apply without translation.
+        let s = session();
+        s.set_level(Some(EnhanceLevel::Rephrase));
+        assert_eq!(s.effective_level(), Some(EnhanceLevel::Rephrase));
+        assert!(s.needs_enhancement_worker());
+    }
+
+    #[tokio::test]
+    async fn every_final_line_is_kept_for_the_rolling_summary() {
+        let s = session();
+        // No worker, no level, no translation: the line is not queued but is still seen.
+        assert!(!s.forward(1, EN, 12.0));
+        assert!(!s.forward(2, "   ", 13.0));
+        let lines = s.final_lines().peek();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, EN);
+        assert_eq!(lines[0].start, 12.0);
     }
 }

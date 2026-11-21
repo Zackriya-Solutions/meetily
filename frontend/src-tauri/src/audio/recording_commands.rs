@@ -658,8 +658,16 @@ fn activate_recording_session<R: Runtime>(
     crate::widget::on_recording_started(app, live_on, translation_on);
 
     // Start the transcription worker and store its handle
-    let task_handle =
-        transcription::start_transcription_task(app.clone(), transcription_receiver, live_slot, live_translation);
+    let task_handle = transcription::start_transcription_task(
+        app.clone(),
+        transcription_receiver,
+        live_slot,
+        live_translation,
+    );
+    if live_on {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move { sync_rolling_summary(&app).await });
+    }
     {
         let mut global_task = TRANSCRIPTION_TASK.lock().unwrap();
         *global_task = Some(task_handle);
@@ -773,6 +781,7 @@ pub(crate) async fn refresh_live_enhancement<R: Runtime>(app: &AppHandle<R>) {
     let settings = crate::translation::enhancement::load_enhancement_settings(pool)
         .await
         .unwrap_or_else(|_| crate::translation::enhancement::EnhancementSettings::defaults());
+    // The session applies "correct only with translation on" itself.
     translation.set_level(crate::translation::prompt::EnhanceLevel::from_setting(&settings.enhancement_level));
     let global = crate::translation::enhancement::normalize_glossary(&settings.glossary);
     let meeting = current_recording_folder_and_time()
@@ -785,6 +794,7 @@ pub(crate) async fn refresh_live_enhancement<R: Runtime>(app: &AppHandle<R>) {
         }
     }
     translation.set_glossary(glossary);
+    sync_rolling_summary(app).await;
 
     if !translation.needs_enhancement_worker() || slot.current().await.is_none() {
         return;
@@ -805,6 +815,70 @@ pub(crate) async fn refresh_live_enhancement<R: Runtime>(app: &AppHandle<R>) {
         Ok(false) => {}
         Err(e) => warn!("Live enhancement not started: {}", e),
     }
+}
+
+/// Start or stop the rolling meeting summary to match the recording: it runs while live
+/// transcription is on, the setting is on and the summary provider is a cloud one (the
+/// same rule as the interim summary). Safe to call at any time; a running loop is left
+/// alone. Provider settings are read again for every update, so a later switch to a
+/// local provider stops it. The loop never touches the audio path.
+pub(crate) async fn sync_rolling_summary<R: Runtime>(app: &AppHandle<R>) {
+    use crate::attachments::interim_summary as interim;
+    use crate::translation::rolling_summary as rolling;
+
+    let Ok((slot, _session, translation)) = current_live_session() else {
+        return;
+    };
+    let Some(state) = app.try_state::<crate::state::AppState>() else {
+        return;
+    };
+    let pool = state.db_manager.pool().clone();
+    let enabled = crate::translation::enhancement::load_enhancement_settings(&pool)
+        .await
+        .map(|s| s.rolling_summary_enabled)
+        .unwrap_or(true);
+    if !enabled || slot.current().await.is_none() {
+        translation.stop_rolling();
+        return;
+    }
+    if translation.rolling_running() {
+        return;
+    }
+    if let Err(reason) = interim::resolve_llm_config(&pool).await {
+        // Missing key or local provider: nothing to run; resynced when settings change.
+        info!("Rolling summary not started: {}", reason);
+        return;
+    }
+    let Some((folder, now)) = current_recording_folder_and_time() else {
+        return;
+    };
+    // Resume from the stored summary (live switched off and on within this recording).
+    let lines = translation.final_lines();
+    let client = reqwest::Client::new();
+    let llm_pool = pool.clone();
+    let llm = move |system: String, user: String| {
+        let (pool, client) = (llm_pool.clone(), client.clone());
+        async move { interim::resolve_llm_config(&pool).await?.complete(&client, &system, &user).await }
+    };
+    let roller = rolling::Roller::new(folder, lines, &translation.summary_language(), llm, now);
+    if let Some(previous) = roller.summary() {
+        translation.set_rolling_summary(Some(previous.to_string()));
+    }
+    let (emit_app, emit_translation) = (app.clone(), translation.clone());
+    let task = tokio::spawn(rolling::run(
+        roller,
+        || current_recording_folder_and_time().map(|(_, t)| t).unwrap_or(0.0),
+        rolling::POLL,
+        move |text, covers_until| {
+            emit_translation.set_rolling_summary(Some(text.to_string()));
+            let _ = emit_app.emit(
+                rolling::ROLLING_SUMMARY_EVENT,
+                serde_json::json!({ "text": text, "covers_until": covers_until }),
+            );
+        },
+    ));
+    translation.set_rolling_task(task);
+    info!("Rolling summary on");
 }
 
 /// A finished translation from a `translation-update` payload:
@@ -1794,6 +1868,8 @@ pub async fn set_live_transcription<R: Runtime>(
     if selection.is_some() && translation.needs_enhancement_worker() {
         refresh_live_enhancement(&app).await;
     }
+    // Rolling summary follows live transcription (off stops it, on resumes it).
+    sync_rolling_summary(&app).await;
     Ok(())
 }
 

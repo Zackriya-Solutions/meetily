@@ -8,6 +8,7 @@ pub mod detect;
 pub mod enhancement;
 pub mod meeting;
 pub mod prompt;
+pub mod rolling_summary;
 pub mod session;
 pub mod settings;
 pub mod worker;

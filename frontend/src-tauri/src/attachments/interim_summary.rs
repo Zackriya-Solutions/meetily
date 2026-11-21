@@ -56,7 +56,7 @@ fn mmss(seconds: f64) -> String {
     format!("{:02}:{:02}", total / 60, total % 60)
 }
 
-fn render_lines(lines: &[InterimLine]) -> String {
+pub(crate) fn render_lines(lines: &[InterimLine]) -> String {
     lines
         .iter()
         .map(|l| format!("[{}] {}", mmss(l.start), l.text.trim()))
@@ -64,7 +64,7 @@ fn render_lines(lines: &[InterimLine]) -> String {
         .join("\n")
 }
 
-fn language_name(language: &str) -> String {
+pub(crate) fn language_name(language: &str) -> String {
     crate::summary::processor::language_name_from_code(language.trim())
         .map(str::to_string)
         .unwrap_or_else(|| language.trim().to_string())
@@ -209,22 +209,35 @@ Combine them into one summary with the required three sections.",
     store::add(folder, item, markdown.as_bytes())
 }
 
-/// Real run for the command: provider settings come from the same place as the
-/// final summary. The pool is only used here, before any await on the LLM.
-pub async fn run_with_settings(
-    pool: &sqlx::SqlitePool,
-    folder: &Path,
-    audio_time: f64,
-    untranscribed: &[(f64, f64)],
-    lines: &[InterimLine],
-    language: &str,
-) -> Result<AttachmentItem, String> {
-    use crate::database::repositories::setting::SettingsRepository;
-    use crate::summary::llm_client::{generate_summary_capped, LLMProvider};
+/// Provider, model and key of the user's cloud summary provider.
+#[derive(Clone)]
+pub struct LlmConfig {
+    provider: crate::summary::llm_client::LLMProvider,
+    model: String,
+    api_key: String,
+    endpoint: Option<String>,
+}
 
-    if lines.iter().all(|l| l.text.trim().is_empty()) {
-        return Err(ERR_NO_LINES.to_string());
+impl LlmConfig {
+    /// One capped request (`MAX_OUTPUT_TOKENS`, 180 s timeout).
+    pub async fn complete(&self, client: &reqwest::Client, system: &str, user: &str) -> Result<String, String> {
+        let call = crate::summary::llm_client::generate_summary_capped(
+            client, &self.provider, &self.model, &self.api_key, system, user, None,
+            self.endpoint.as_deref(), None, None, None, None, None, Some(MAX_OUTPUT_TOKENS),
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(REQUEST_TIMEOUT_SECS), call).await {
+            Ok(r) => r.map(|c| c.content),
+            Err(_) => Err("The summary request timed out".to_string()),
+        }
     }
+}
+
+/// Reads the summary provider settings (same source as the final summary) and
+/// refuses local providers with [`ERR_LOCAL_PROVIDER`].
+pub async fn resolve_llm_config(pool: &sqlx::SqlitePool) -> Result<LlmConfig, String> {
+    use crate::database::repositories::setting::SettingsRepository;
+    use crate::summary::llm_client::LLMProvider;
+
     let config = SettingsRepository::get_model_config(pool)
         .await
         .map_err(|e| format!("Failed to read summary settings: {e}"))?
@@ -249,21 +262,27 @@ pub async fn run_with_settings(
             .ok_or_else(|| missing_key_message(&provider_name))?;
         (key, config.model.clone(), None)
     };
+    Ok(LlmConfig { provider, model, api_key, endpoint })
+}
 
+/// Real run for the command: provider settings come from the same place as the
+/// final summary. The pool is only used here, before any await on the LLM.
+pub async fn run_with_settings(
+    pool: &sqlx::SqlitePool,
+    folder: &Path,
+    audio_time: f64,
+    untranscribed: &[(f64, f64)],
+    lines: &[InterimLine],
+    language: &str,
+) -> Result<AttachmentItem, String> {
+    if lines.iter().all(|l| l.text.trim().is_empty()) {
+        return Err(ERR_NO_LINES.to_string());
+    }
+    let config = resolve_llm_config(pool).await?;
     let client = reqwest::Client::new();
     let llm = |system: String, user: String| {
-        let (client, provider, model, api_key, endpoint) =
-            (client.clone(), provider.clone(), model.clone(), api_key.clone(), endpoint.clone());
-        async move {
-            let call = generate_summary_capped(
-                &client, &provider, &model, &api_key, &system, &user, None,
-                endpoint.as_deref(), None, None, None, None, None, Some(MAX_OUTPUT_TOKENS),
-            );
-            match tokio::time::timeout(std::time::Duration::from_secs(REQUEST_TIMEOUT_SECS), call).await {
-                Ok(r) => r.map(|c| c.content),
-                Err(_) => Err("The summary request timed out".to_string()),
-            }
-        }
+        let (config, client) = (config.clone(), client.clone());
+        async move { config.complete(&client, &system, &user).await }
     };
     summarize_lines(&RUNNING, folder, audio_time, untranscribed, lines, language, llm, CLOUD_TOKEN_THRESHOLD)
         .await
