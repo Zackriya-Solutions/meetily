@@ -133,12 +133,12 @@ Rules:
 
 Output format: reply with a single JSON object and nothing else: {\"items\": [{\"n\": 1, \"improved\": \"...\", \"translation\": \"...\"}]} with exactly one item per numbered line, where \"n\" is the line number.";
 
-const CORRECT_RULES: &str = "\
+pub(crate) const CORRECT_RULES: &str = "\
 Level: correct.
 - Fix only words that were clearly misheard by speech recognition (for example \"remove axis by beswård\" -> \"remove access by password\"), and a word that is clearly a misrecognition of a name or term from the glossary. Never replace a correctly heard name with a similar-sounding glossary name.
 - Otherwise keep the line verbatim. If nothing needs fixing, return the line unchanged.";
 
-const REPHRASE_RULES: &str = "\
+pub(crate) const REPHRASE_RULES: &str = "\
 Level: rephrase.
 - Fix words that were clearly misheard by speech recognition.
 - Remove filler words, repetitions and false starts, and order the sentence so it reads clearly, without changing the meaning.

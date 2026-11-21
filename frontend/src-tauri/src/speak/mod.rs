@@ -6,3 +6,4 @@ pub mod commands;
 pub mod cost;
 pub mod devices;
 pub mod settings;
+pub mod translate;

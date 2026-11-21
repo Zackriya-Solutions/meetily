@@ -167,16 +167,21 @@ impl ClaudeTranslator {
         self.with_model_params(body)
     }
 
-    fn with_model_params(&self, mut body: serde_json::Value) -> serde_json::Value {
-        let support = model_support(&self.model);
-        if support.effort {
-            body["output_config"] = serde_json::json!({ "effort": "low" });
-        }
-        if support.fallbacks {
-            body["fallbacks"] = serde_json::json!("default");
-        }
-        body
+    fn with_model_params(&self, body: serde_json::Value) -> serde_json::Value {
+        apply_model_params(&self.model, body)
     }
+}
+
+/// Add the parameters `model` accepts (`output_config.effort`, `fallbacks`) to a request body.
+pub(crate) fn apply_model_params(model: &str, mut body: serde_json::Value) -> serde_json::Value {
+    let support = model_support(model);
+    if support.effort {
+        body["output_config"] = serde_json::json!({ "effort": "low" });
+    }
+    if support.fallbacks {
+        body["fallbacks"] = serde_json::json!("default");
+    }
+    body
 }
 
 #[async_trait]
@@ -223,8 +228,9 @@ impl Translator for ClaudeTranslator {
 }
 
 impl ClaudeTranslator {
-    /// POST one Messages request; the concatenated text blocks, or the classified error.
-    async fn send(&self, body: &serde_json::Value) -> Result<String, TranslateError> {
+    /// POST one Messages request and return the response once its status is a success;
+    /// a failing status is classified into a `TranslateError`.
+    async fn post(&self, body: &serde_json::Value) -> Result<reqwest::Response, TranslateError> {
         let key = reqwest::header::HeaderValue::from_str(&self.api_key).map_err(|_| TranslateError::Auth)?;
         let mut request = self
             .http
@@ -257,6 +263,20 @@ impl ClaudeTranslator {
             // Body deliberately not included: it may echo meeting text.
             return Err(TranslateError::Transient(format!("HTTP {}", status.as_u16())));
         }
+        Ok(response)
+    }
+
+    /// Streaming variant: sets `"stream": true` and returns the open response whose body is
+    /// the Messages SSE stream. Same auth, headers and status classification as `send`.
+    pub(crate) async fn send_stream(&self, body: &serde_json::Value) -> Result<reqwest::Response, TranslateError> {
+        let mut body = body.clone();
+        body["stream"] = serde_json::json!(true);
+        self.post(&body).await
+    }
+
+    /// POST one Messages request; the concatenated text blocks, or the classified error.
+    async fn send(&self, body: &serde_json::Value) -> Result<String, TranslateError> {
+        let response = self.post(body).await?;
         let parsed: ApiResponse = response
             .json()
             .await
