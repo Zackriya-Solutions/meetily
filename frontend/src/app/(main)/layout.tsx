@@ -22,6 +22,7 @@ import { UpdateCheckProvider } from '@/components/UpdateCheckProvider'
 import { RecordingPostProcessingProvider } from '@/contexts/RecordingPostProcessingProvider'
 import { ImportAudioDialog, ImportDropOverlay } from '@/components/ImportAudio'
 import { MeetingDetectionListener } from '@/components/MeetingDetectionListener'
+import { WidgetSummaryRequestListener } from '@/components/WidgetSummaryRequestListener'
 import { ImportDialogProvider } from '@/contexts/ImportDialogContext'
 import { isAudioExtension, getAudioFormatsDisplayList } from '@/constants/audioFormats'
 
@@ -240,6 +241,9 @@ export default function MainLayout({
 
                               {/* Google Meet auto-detect: toasts, ask-first prompt, stop on meeting end */}
                               <MeetingDetectionListener />
+
+                              {/* ✨ in the floating widget: show this window and run "Summary so far" from any page */}
+                              <WidgetSummaryRequestListener />
 
                               {/* Show onboarding or main app */}
                               {showOnboarding ? (

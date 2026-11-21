@@ -1,5 +1,5 @@
 import React from 'react';
-import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { act, create } from 'react-test-renderer';
 
 const modules = [
@@ -43,10 +43,16 @@ mock.module('../../src/components/InterimSummaryPanel', () => ({
 }));
 
 const { RecordingAttachmentButtons } = await import('../../src/components/RecordingAttachmentButtons');
+const { requestWidgetSummary, takeWidgetSummaryRequest } = await import('../../src/lib/widget-summary-request');
+
+/** Unmounted after each test, so no earlier tree takes a widget request. */
+const mounted: any[] = [];
+afterEach(() => { act(() => { mounted.splice(0).forEach(r => r.unmount()); }); });
 
 function render(isRecording = true, props: Record<string, any> = {}) {
   let r: any;
   act(() => { r = create(<RecordingAttachmentButtons isRecording={isRecording} {...props} />); });
+  mounted.push(r);
   const byLabel = (l: string) => r.root.findAll((n: any) => n.type === 'button' && n.props['aria-label'] === l)[0];
   const rerender = (rec: boolean) => act(() => { r.update(<RecordingAttachmentButtons isRecording={rec} {...props} />); });
   return { r, byLabel, rerender };
@@ -67,6 +73,7 @@ const sumItem = { id: 'sum-0001', kind: 'interim_summary', file: 'sum-0001.md', 
 const flush = () => act(async () => { await new Promise(res => setTimeout(res, 0)); });
 
 beforeEach(() => {
+  takeWidgetSummaryRequest(); eventHandlers.clear();
   transcripts = [{ id: '1', text: 'hello', audio_start_time: 1, audio_end_time: 2 }];
   provider = 'claude';
   calls.length = 0; toasts.length = 0; shotResult = null; shotError = null; panelProps = null;
@@ -236,27 +243,49 @@ describe('recording attachment buttons', () => {
 });
 
 describe('widget summary request', () => {
-  test('widget-summary-request opens the summary panel and runs summarize', async () => {
+  test('a request made before the recording page mounted runs once on mount', async () => {
+    const f = fakeSummary();
+    requestWidgetSummary();
+    render(true, { summarize: f.summarize, readText: f.readText });
+    await flush();
+    expect(f.summarize).toHaveBeenCalledTimes(1);
+    expect(panelProps).not.toBeNull();
+    // Taken: a second recording page (or a remount) does not run it again.
+    render(true, { summarize: f.summarize, readText: f.readText });
+    await flush();
+    expect(f.summarize).toHaveBeenCalledTimes(1);
+  });
+
+  test('a request while the page is mounted opens the summary panel and runs summarize', async () => {
     const f = fakeSummary();
     render(true, { summarize: f.summarize, readText: f.readText });
     await flush();
-    const handler = eventHandlers.get('widget-summary-request');
-    expect(handler).toBeDefined();
-    await act(async () => { handler!({ payload: null }); });
+    expect(f.summarize).not.toHaveBeenCalled();
+    await act(async () => { requestWidgetSummary(); });
     await flush();
-    expect(calls.map(c => c[0])).toContain('show_main_window');
     expect(f.summarize).toHaveBeenCalledTimes(1);
     expect(panelProps).not.toBeNull();
+    // The window itself is shown by the layout listener, not by the buttons.
+    expect(eventHandlers.has('widget-summary-request')).toBe(false);
   });
 
-  test('widget-summary-request with a local provider only shows the window', async () => {
+  test('a request with a local provider does not summarize', async () => {
     provider = 'ollama';
     const f = fakeSummary();
     render(true, { summarize: f.summarize, readText: f.readText });
     await flush();
-    await act(async () => { eventHandlers.get('widget-summary-request')!({ payload: null }); });
+    await act(async () => { requestWidgetSummary(); });
     await flush();
-    expect(calls.map(c => c[0])).toContain('show_main_window');
     expect(f.summarize).not.toHaveBeenCalled();
+    expect(takeWidgetSummaryRequest()).toBe(false);
+  });
+
+  test('a request while not recording is dropped', async () => {
+    const f = fakeSummary();
+    requestWidgetSummary();
+    render(false, { summarize: f.summarize, readText: f.readText });
+    await flush();
+    expect(f.summarize).not.toHaveBeenCalled();
+    expect(takeWidgetSummaryRequest()).toBe(false);
   });
 });

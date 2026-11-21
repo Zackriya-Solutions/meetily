@@ -2,8 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { listen } from '@tauri-apps/api/event';
-import { WIDGET_SUMMARY_REQUEST_EVENT, showMainWindow } from '@/lib/widget';
+import { subscribeWidgetSummaryRequest, takeWidgetSummaryRequest } from '@/lib/widget-summary-request';
 import { useTranscripts } from '@/contexts/TranscriptContext';
 import { useConfig } from '@/contexts/ConfigContext';
 import { readPinnedSummaryLanguageDefault } from '@/lib/summary-language-preferences';
@@ -104,10 +103,12 @@ export const RecordingAttachmentButtons: React.FC<Props> = ({
     void runSummary();
   };
 
-  // ✨ in the floating widget: bring the main window back and run the same flow as this ✨.
+  // ✨ in the floating widget. The layout listener shows this window, comes to this
+  // page and leaves the request; it is taken here (on mount or when notified) and
+  // runs the same flow as this ✨.
   const widgetRequest = useRef<() => void>(() => {});
   widgetRequest.current = () => {
-    showMainWindow().catch(() => {});
+    if (!takeWidgetSummaryRequest()) return;
     if (!isRecording) return;
     const provider = String(modelConfig?.provider ?? '').toLowerCase();
     if (!CLOUD_SUMMARY_PROVIDERS.includes(provider)) {
@@ -121,12 +122,8 @@ export const RecordingAttachmentButtons: React.FC<Props> = ({
     openSummary();
   };
   useEffect(() => {
-    let cancelled = false;
-    let unlisten: (() => void) | undefined;
-    listen(WIDGET_SUMMARY_REQUEST_EVENT, () => widgetRequest.current())
-      .then(fn => { if (cancelled) fn(); else unlisten = fn; })
-      .catch(() => {});
-    return () => { cancelled = true; unlisten?.(); };
+    widgetRequest.current();
+    return subscribeWidgetSummaryRequest(() => widgetRequest.current());
   }, []);
 
   if (!isRecording) return null;
