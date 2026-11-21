@@ -1,0 +1,288 @@
+// speak/queue.rs
+//
+// Ordered speaking queue: one utterance at a time, in order. `stop()` clears what is
+// waiting and cuts what is playing. Adds TTS characters to the cost counter. Never logs
+// text.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use futures_util::StreamExt;
+use tokio::sync::{mpsc, watch, Notify};
+
+use super::cost::CostCounter;
+use super::output::OutputSink;
+use super::tts::{TtsError, TtsProvider};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum QueueEvent {
+    Speaking(u64),
+    Spoken(u64),
+    Failed(u64, String),
+}
+
+/// What the queue needs from the output device (implemented by `OutputSink`).
+pub trait SpeechSink: Send + Sync {
+    fn push_speech(&self, samples: &[f32], rate: u32);
+    fn cut_speech(&self);
+    /// Samples queued but not yet played.
+    fn pending_samples(&self) -> usize;
+}
+
+impl SpeechSink for OutputSink {
+    fn push_speech(&self, samples: &[f32], rate: u32) {
+        OutputSink::push_speech(self, samples, rate)
+    }
+    fn cut_speech(&self) {
+        OutputSink::cut_speech(self)
+    }
+    fn pending_samples(&self) -> usize {
+        OutputSink::pending_samples(self)
+    }
+}
+
+/// Synthesizes `text` and plays it, returning once everything has been played. On a
+/// mid-stream error what was queued is cut, so nothing partial is left speaking.
+/// Dropping the future abandons the utterance (the caller cuts the sink).
+pub async fn speak_text(
+    tts: &dyn TtsProvider,
+    sink: &dyn SpeechSink,
+    cost: Option<&CostCounter>,
+    text: &str,
+) -> Result<(), TtsError> {
+    if let Some(c) = cost {
+        c.add_tts_chars(text.chars().count());
+    }
+    let rate = tts.sample_rate();
+    let mut stream = tts.synthesize(text).await?;
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(samples) => sink.push_speech(&samples, rate),
+            Err(e) => {
+                sink.cut_speech();
+                return Err(e);
+            }
+        }
+    }
+    while sink.pending_samples() > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct State {
+    pending: VecDeque<(u64, String)>,
+    generation: u64,
+}
+
+pub struct SpeakQueue {
+    state: Arc<Mutex<State>>,
+    wake: Arc<Notify>,
+    generation: watch::Sender<u64>,
+    sink: Arc<dyn SpeechSink>,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl SpeakQueue {
+    /// Must be called inside a tokio runtime (spawns the worker). The caller is
+    /// responsible for putting the sink on `OutputSource::Speech`.
+    pub fn new(
+        tts: Arc<dyn TtsProvider>,
+        sink: Arc<dyn SpeechSink>,
+        cost: Arc<CostCounter>,
+        events: mpsc::UnboundedSender<QueueEvent>,
+    ) -> Self {
+        let state = Arc::new(Mutex::new(State::default()));
+        let wake = Arc::new(Notify::new());
+        let (generation, mut gen_rx) = watch::channel(0u64);
+        let worker = {
+            let (state, wake, sink) = (state.clone(), wake.clone(), sink.clone());
+            tokio::spawn(async move {
+                loop {
+                    let next = {
+                        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                        s.pending.pop_front().map(|item| (item, s.generation))
+                    };
+                    let ((id, text), gen) = match next {
+                        Some(n) => n,
+                        None => {
+                            wake.notified().await;
+                            continue;
+                        }
+                    };
+                    let _ = events.send(QueueEvent::Speaking(id));
+                    let run = speak_text(tts.as_ref(), sink.as_ref(), Some(cost.as_ref()), &text);
+                    tokio::select! {
+                        r = run => {
+                            let _ = events.send(match r {
+                                Ok(()) => QueueEvent::Spoken(id),
+                                Err(e) => QueueEvent::Failed(id, e.to_string()),
+                            });
+                        }
+                        _ = gen_rx.wait_for(|g| *g != gen) => {
+                            // Stopped: the future is dropped; cut again in case a chunk was
+                            // pushed between the caller's cut and the drop.
+                            sink.cut_speech();
+                        }
+                    }
+                }
+            })
+        };
+        Self { state, wake, generation, sink, worker }
+    }
+
+    pub fn enqueue(&self, id: u64, text: String) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).pending.push_back((id, text));
+        self.wake.notify_one();
+    }
+
+    /// Clear the queue and cut the utterance being spoken. Neither emits an event.
+    pub fn stop(&self) {
+        let gen = {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.pending.clear();
+            s.generation += 1;
+            s.generation
+        };
+        self.generation.send_replace(gen);
+        self.sink.cut_speech();
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).pending.len()
+    }
+}
+
+impl Drop for SpeakQueue {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use futures_util::stream::BoxStream;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    /// "stall" texts yield one chunk then never finish; others yield two chunks.
+    struct MockTts {
+        calls: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl TtsProvider for MockTts {
+        async fn synthesize(&self, text: &str) -> Result<BoxStream<'static, Result<Vec<f32>, TtsError>>, TtsError> {
+            self.calls.lock().unwrap().push(text.to_string());
+            if text == "fail" {
+                return Err(TtsError::BadVoice);
+            }
+            let tag = text.len() as f32;
+            let first = futures_util::stream::iter(vec![Ok(vec![tag; 4])]);
+            if text.starts_with("stall") {
+                Ok(first.chain(futures_util::stream::pending()).boxed())
+            } else {
+                Ok(first.chain(futures_util::stream::iter(vec![Ok(vec![tag; 4])])).boxed())
+            }
+        }
+        fn sample_rate(&self) -> u32 {
+            24_000
+        }
+    }
+
+    #[derive(Default)]
+    struct MockSink {
+        pushed: Mutex<Vec<f32>>,
+        cuts: AtomicUsize,
+    }
+
+    impl SpeechSink for MockSink {
+        fn push_speech(&self, samples: &[f32], _rate: u32) {
+            self.pushed.lock().unwrap().extend_from_slice(samples);
+        }
+        fn cut_speech(&self) {
+            self.cuts.fetch_add(1, Ordering::SeqCst);
+        }
+        fn pending_samples(&self) -> usize {
+            0
+        }
+    }
+
+    async fn next(rx: &mut mpsc::UnboundedReceiver<QueueEvent>) -> QueueEvent {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("event").expect("open")
+    }
+
+    fn setup() -> (Arc<MockTts>, Arc<MockSink>, Arc<CostCounter>, SpeakQueue, mpsc::UnboundedReceiver<QueueEvent>) {
+        let tts = Arc::new(MockTts { calls: Mutex::new(vec![]) });
+        let sink = Arc::new(MockSink::default());
+        let cost = Arc::new(CostCounter::new());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let q = SpeakQueue::new(tts.clone(), sink.clone(), cost.clone(), tx);
+        (tts, sink, cost, q, rx)
+    }
+
+    #[tokio::test]
+    async fn queue_order_and_stop() {
+        let (tts, sink, _cost, q, mut rx) = setup();
+        q.enqueue(1, "one".into());
+        q.enqueue(2, "stall two".into());
+        q.enqueue(3, "three".into());
+
+        assert_eq!(next(&mut rx).await, QueueEvent::Speaking(1));
+        assert_eq!(next(&mut rx).await, QueueEvent::Spoken(1));
+        assert_eq!(next(&mut rx).await, QueueEvent::Speaking(2));
+        // Item 2 is mid-stream: its first chunk has reached the sink.
+        for _ in 0..200 {
+            if sink.pushed.lock().unwrap().len() >= 12 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(sink.pushed.lock().unwrap().len(), 12);
+        // Order: item 1 (tag 3) fully, then item 2 (tag 9).
+        let pushed = sink.pushed.lock().unwrap().clone();
+        assert_eq!(&pushed[..8], &[3.0; 8]);
+        assert_eq!(&pushed[8..], &[9.0; 4]);
+
+        let before = sink.cuts.load(Ordering::SeqCst);
+        q.stop();
+        assert!(sink.cuts.load(Ordering::SeqCst) > before);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(rx.try_recv().is_err(), "stop emits nothing and item 3 never speaks");
+        assert_eq!(*tts.calls.lock().unwrap(), vec!["one".to_string(), "stall two".to_string()]);
+        assert_eq!(q.pending_len(), 0);
+
+        // The queue keeps working after a stop.
+        q.enqueue(4, "four".into());
+        assert_eq!(next(&mut rx).await, QueueEvent::Speaking(4));
+        assert_eq!(next(&mut rx).await, QueueEvent::Spoken(4));
+    }
+
+    #[tokio::test]
+    async fn failure_is_reported_and_queue_continues() {
+        let (_tts, _sink, _cost, q, mut rx) = setup();
+        q.enqueue(1, "fail".into());
+        q.enqueue(2, "ok".into());
+        assert_eq!(next(&mut rx).await, QueueEvent::Speaking(1));
+        match next(&mut rx).await {
+            QueueEvent::Failed(1, msg) => assert!(msg.contains("voice")),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(next(&mut rx).await, QueueEvent::Speaking(2));
+        assert_eq!(next(&mut rx).await, QueueEvent::Spoken(2));
+    }
+
+    #[tokio::test]
+    async fn tts_chars_counted() {
+        let (_tts, _sink, cost, q, mut rx) = setup();
+        q.enqueue(1, "hello".into());
+        q.enqueue(2, "héllo wörld".into());
+        for _ in 0..4 {
+            next(&mut rx).await;
+        }
+        assert_eq!(cost.snapshot().tts_chars, 5 + 11);
+    }
+}

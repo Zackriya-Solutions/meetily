@@ -960,6 +960,7 @@ pub fn run() {
             speak::commands::get_speak_settings,
             speak::commands::save_speak_settings,
             speak::commands::list_speak_devices,
+            speak::commands::test_speak_voice,
             translation::enhancement::commands::get_enhancement_settings,
             translation::enhancement::commands::save_enhancement_settings,
             translation::enhancement::commands::set_meeting_glossary,
