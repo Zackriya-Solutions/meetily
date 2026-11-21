@@ -48,14 +48,17 @@ export function EnhancementSettingsSection({ load = getEnhancementSettings, save
     return () => { cancelled = true; };
   }, [load]);
 
-  /** Saves `patch` over the stored settings, then shows what the native side kept. */
+  /** Saves `patch` over the stored settings (read again first: the live bar may have
+   *  changed the level since this section loaded), then shows what the native side kept. */
   const persist = async (patch: Partial<EnhancementSettings>): Promise<boolean> => {
     if (!settings || busy) return false;
     setBusy(true);
     setStatus(null);
     try {
-      await save({ ...settings, ...patch });
-      let stored: EnhancementSettings = { ...settings, ...patch };
+      let current: EnhancementSettings = settings;
+      try { current = (await load()) ?? settings; } catch { /* save over what was loaded */ }
+      await save({ ...current, ...patch });
+      let stored: EnhancementSettings = { ...current, ...patch };
       try { stored = (await load()) ?? stored; } catch { /* keep what was sent */ }
       setSettings(stored);
       if ('glossary' in patch) setDraft(stored.glossary ?? '');
@@ -86,7 +89,8 @@ export function EnhancementSettingsSection({ load = getEnhancementSettings, save
       <div>
         <h3 className="text-base font-semibold text-gray-900">Transcript improvement</h3>
         <p className="text-sm text-gray-600">
-          Live lines can be corrected or rephrased by your translation model. The original line is always kept.
+          Live lines can be corrected or rephrased by your translation model: they are sent to your translation provider,
+          as for translation. Enrich also sends lines to your cloud summary provider. The original line is always kept.
         </p>
       </div>
       <div className="mx-1 space-y-1">
@@ -112,7 +116,8 @@ export function EnhancementSettingsSection({ load = getEnhancementSettings, save
         <div>
           <div className="text-sm font-medium text-gray-900">Rolling summary</div>
           <div className="text-sm text-gray-600">
-            Updates a summary every 5 minutes of live transcript, with your cloud summary provider.
+            Every 5 minutes of live transcript, the new lines are sent to your cloud summary provider to update a
+            meeting summary.
           </div>
         </div>
         <Switch
@@ -126,7 +131,8 @@ export function EnhancementSettingsSection({ load = getEnhancementSettings, save
         <div>
           <div className="text-sm font-medium text-gray-900">Glossary</div>
           <div className="text-sm text-gray-600">
-            Names and terms used in your meetings, one per line. They help correct misheard words.
+            Names and terms used in your meetings, one per line. They help correct misheard words, and with ElevenLabs
+            Scribe they are sent as keyterms (ElevenLabs charges extra for keyterms).
           </div>
         </div>
         <textarea

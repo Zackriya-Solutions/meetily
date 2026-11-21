@@ -25,7 +25,7 @@ const select = () => renderer!.root.findAll(n => n.type === 'select' && n.props[
 const options = () => select().findAllByType('option');
 
 describe('enhancement level picker', () => {
-  test('picker levels and enrich resets per recording', async () => {
+  test('picker levels, and the level read back when a recording starts', async () => {
     const h = harness();
     await act(async () => { renderer = create(<EnhancementLevelPicker isRecording translateOn enabled {...h.props} />); });
     await flush();
@@ -43,8 +43,10 @@ describe('enhancement level picker', () => {
     await flush();
     expect(select().props.value).toBe('enrich');
     expect(JSON.stringify(renderer!.toJSON())).toContain('ends at next recording');
-    // The native side puts enrich back to the saved non-enrich level at the next start:
-    // the picker shows what it reads after the start.
+    // The native side puts enrich back to the saved non-enrich level at the next start
+    // (the reset itself is the Rust test enrich_resets_to_saved_level_at_new_recording);
+    // here the stored value is changed by hand: the picker re-reads it after the start
+    // instead of keeping its own enrich.
     h.stored.enhancementLevel = 'rephrase';
     await act(async () => { renderer!.update(<EnhancementLevelPicker isRecording translateOn enabled {...h.props} />); });
     await act(async () => { h.start(); });

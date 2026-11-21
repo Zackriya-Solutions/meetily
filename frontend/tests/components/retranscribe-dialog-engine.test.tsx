@@ -92,6 +92,11 @@ test('defaults to postMeetingEngine and sends selection', async () => {
   expect(Object.keys(started()[0][1]).sort()).toEqual(['meetingFolderPath', 'meetingId', 'selection']);
 });
 
+test('warns that improved text and accepted additions are replaced', async () => {
+  await render();
+  expect(text()).toContain('Improved text and accepted additions of this meeting are removed');
+});
+
 test('lists a cloud engine only when its key exists and sends the chosen cloud selection', async () => {
   await render();
   const options = renderer!.root.findAll(n => n.props?.value === 'deepgram:nova-3' && n.type !== Select);

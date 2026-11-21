@@ -3,6 +3,7 @@ import { listen } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
 import {
   cancelTranslateMeeting,
+  meetingPageHandles,
   translateMeeting,
   translationErrorTitle,
   type MeetingTranslationProgress,
@@ -33,8 +34,7 @@ export function useMeetingTranslation(meetingId: string, onTranslated?: () => Pr
     const subscribe = <T extends MeetingEvent>(event: string, handler: (payload: T) => void) => {
       listen<T>(event, ({ payload }) => {
         // Errors raised before a job starts carry no meeting id: they are for whoever is looking.
-        if (payload?.meeting_id !== undefined && payload.meeting_id !== meetingId) return;
-        if (payload?.meeting_id === undefined && event !== 'translation-error') return;
+        if (!meetingPageHandles(event, payload as { meeting_id?: string; scope?: string }, meetingId)) return;
         handler(payload);
       })
         .then((fn) => { if (cancelled) fn(); else unlisteners.push(fn); })

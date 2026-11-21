@@ -25,11 +25,13 @@ mock.module('../../src/lib/analytics', () => ({ default: {
 } }));
 let startProcess: () => Promise<{ process_id: string }>;
 let getSummary: (meetingId: string) => Promise<SummaryProcessResponse>;
+const defaultRows = [{ text: 'Meeting transcript', timestamp: '00:00' }];
+let transcriptRows: unknown[] = defaultRows;
 const invoke = mock(async (command: string, args?: Record<string, unknown>): Promise<unknown> => {
   if (command === 'api_get_meetings') return [];
   if (command === 'doodle_sync') return null;
   if (command === 'api_get_summary') return getSummary(args!.meetingId as string);
-  if (command === 'api_get_meeting_transcripts') return { transcripts: [{ text: 'Meeting transcript', timestamp: '00:00' }], total_count: 1 };
+  if (command === 'api_get_meeting_transcripts') return { transcripts: transcriptRows, total_count: transcriptRows.length };
   if (command === 'get_ollama_models') return [{ name: 'test' }];
   if (command === 'api_process_transcript') return startProcess();
   if (command === 'api_cancel_summary') return { cancelled: true };
@@ -79,6 +81,7 @@ beforeEach(() => {
   configuredModel = 'test';
   timers.clear(); notify.mockClear(); trackCompletion.mockClear(); invoke.mockClear();
   getSummary = async () => response();
+  transcriptRows = defaultRows;
   startProcess = async () => ({ process_id: 'attempt-a' });
   globalThis.setInterval = ((callback: () => Promise<void>) => {
     const id = ++nextTimer; timers.set(id, callback); return id;
@@ -252,6 +255,22 @@ describe('summary state restored when returning to a meeting', () => {
     getSummary = async () => response({ status: 'completed', data: { markdown: 'Finished summary' } });
     await tick();
     expect(state.summaryStatus).toBe('completed');
+  });
+
+  test('the summary request carries improved text and accepted additions only', async () => {
+    transcriptRows = [{
+      text: 'we shud version the api', timestamp: '00:00', audio_start_time: 65,
+      improved_text: 'We should version the API',
+      enrichments: [
+        { id: 'e1', text: 'Application Programming Interface', anchor: 'API', confidence: 'high', source: { kind: 'general' }, status: 'accepted' },
+        { id: 'e2', text: 'pending idea', anchor: '', confidence: 'high', source: { kind: 'general' }, status: 'pending' },
+        { id: 'e3', text: 'rejected idea', anchor: '', confidence: 'high', source: { kind: 'general' }, status: 'rejected' },
+      ],
+    }];
+    await show(response({ status: 'idle', start: null }));
+    await act(async () => state.handleGenerateSummary());
+    const call = invoke.mock.calls.find(([command]) => command === 'api_process_transcript');
+    expect(call?.[1]?.text).toBe('[01:05] We should version the API [+ Application Programming Interface]');
   });
 
   test('completion analytics retain the model used to start the attempt after settings change', async () => {

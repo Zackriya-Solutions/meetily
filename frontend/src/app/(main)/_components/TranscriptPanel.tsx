@@ -11,6 +11,7 @@ import { ModalType } from '@/hooks/useModalState';
 import { useIsLinux } from '@/hooks/usePlatform';
 import { useCallback, useMemo } from 'react';
 import { formatGapMessage } from '@/lib/translation';
+import { liveEnrichmentHint } from '@/lib/enhancement';
 import type { TranscriptSegmentData } from '@/types';
 
 /**
@@ -163,7 +164,7 @@ export function TranscriptPanel({
               onRetryTranslation={retryTranslation}
               partialText={isRecording ? partialText : ''}
               onEnrichmentDecision={isRecording ? onEnrichmentDecision : undefined}
-              enrichmentDecisionHint="You can accept or reject it once the meeting is saved"
+              enrichmentDecisionHint={liveEnrichmentHint(isRecording || isStopping || isProcessingStop)}
             />
           </div>
         </div>

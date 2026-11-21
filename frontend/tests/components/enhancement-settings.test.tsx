@@ -20,7 +20,9 @@ function setup(initial: Partial<EnhancementSettings> = {}) {
     const glossary = s.glossary.split(/\n|,/).map(t => t.trim()).filter(t => t && !seen.has(t.toLowerCase()) && seen.add(t.toLowerCase())).join('\n');
     stored = { ...s, glossary };
   };
-  return { load, save, saved, stored: () => stored };
+  // A change made elsewhere (the live bar's level picker) while this section is open.
+  const changeElsewhere = (p: Partial<EnhancementSettings>) => { stored = { ...stored, ...p }; };
+  return { load, save, saved, stored: () => stored, changeElsewhere };
 }
 
 const level = () => renderer!.root.findAll(n => n.type === 'select' && n.props['aria-label'] === 'Default transcript improvement')[0];
@@ -58,6 +60,30 @@ describe('enhancement settings', () => {
     expect(level().props.value).toBe('off');
     expect(rolling().props.checked).toBe(false);
     expect(glossary().props.value).toBe('Acme\nOpenAI');
+  });
+
+  test('a level picked in the live bar is not overwritten by another setting', async () => {
+    const s = setup({ enhancementLevel: 'correct' });
+    await act(async () => { renderer = create(<EnhancementSettingsSection load={s.load} save={s.save} />); });
+    await flush();
+    s.changeElsewhere({ enhancementLevel: 'enrich' });
+    await act(async () => { await rolling().props.onCheckedChange(false); });
+    expect(s.stored()).toEqual({ enhancementLevel: 'enrich', rollingSummaryEnabled: false, glossary: '' });
+    await act(async () => { glossary().props.onChange({ target: { value: 'Acme' } }); });
+    await act(async () => { await button('Save terms').props.onClick(); });
+    expect(s.stored().enhancementLevel).toBe('enrich');
+    expect(level().props.value).toBe('enrich');
+  });
+
+  test('says where improvement, enrichment, the rolling summary and the glossary send text', async () => {
+    const s = setup();
+    await act(async () => { renderer = create(<EnhancementSettingsSection load={s.load} save={s.save} />); });
+    await flush();
+    const all = JSON.stringify(renderer!.toJSON());
+    expect(all).toContain('sent to your translation provider');
+    expect(all).toContain('Enrich also sends lines to your cloud summary provider');
+    expect(all).toContain('new lines are sent to your cloud summary provider');
+    expect(all).toContain('ElevenLabs Scribe');
   });
 
   test('nothing is shown when the settings cannot be read', async () => {

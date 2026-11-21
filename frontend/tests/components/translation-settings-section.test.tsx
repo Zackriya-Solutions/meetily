@@ -64,7 +64,7 @@ const text = () => JSON.stringify(renderer!.toJSON());
 const optionValues = (label: string) =>
   byLabel('select', label).findAllByType('option').map(o => o.props.value);
 const sent = (cmd: string) => calls.filter(c => c[0] === cmd);
-const dialogOpen = () => text().includes('Transcript text will be sent to Anthropic for translation.')
+const dialogOpen = () => text().includes('Transcript text will be sent to Anthropic for translation and for transcript improvement')
   && renderer!.root.findAllByType('button').some(b => b.props.children === 'Allow');
 const click = async (label: string) => {
   const b = renderer!.root.findAllByType('button').find(x => x.props.children === label)!;

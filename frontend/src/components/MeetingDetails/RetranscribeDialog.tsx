@@ -403,6 +403,9 @@ export function RetranscribeDialog({
               <p className="text-xs text-muted-foreground">
                 Cloud engines send the audio to the provider and need a saved API key.
               </p>
+              <p className="text-xs text-amber-700">
+                The transcript is replaced: Improved text and accepted additions of this meeting are removed.
+              </p>
             </div>
           )}
 

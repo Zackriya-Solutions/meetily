@@ -250,7 +250,7 @@ describe('translation consent', () => {
     const b = buttonsOf().find(x => x.props.children === label)!;
     await act(async () => { await b.props.onClick(); });
   };
-  const dialogOpen = () => text().includes('Transcript text will be sent to Anthropic for translation.');
+  const dialogOpen = () => text().includes('Transcript text will be sent to Anthropic for translation and for transcript improvement');
 
   test('consent dialog blocks enabling translation until accepted', async () => {
     settings.cloudConsent = {};

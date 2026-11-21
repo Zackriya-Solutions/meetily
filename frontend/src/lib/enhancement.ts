@@ -251,3 +251,11 @@ export function exportLineText(t: {
   const hasAccepted = (t.enrichments ?? []).some((e) => e.status === 'accepted');
   return hasImproved || hasAccepted ? renderLineForExport(t.text, t.improved_text, t.enrichments) : t.text;
 }
+
+/**
+ * Hint on the live page for a pending addition (decisions are made on the saved meeting):
+ * while the recording is still being saved, and once it is.
+ */
+export function liveEnrichmentHint(saving: boolean): string {
+  return saving ? 'You can accept or reject it once the meeting is saved' : 'Open the saved meeting to accept or reject it';
+}

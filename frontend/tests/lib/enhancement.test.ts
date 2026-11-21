@@ -8,6 +8,7 @@ import {
   placeEnrichments,
   renderLineForExport,
   exportLineText,
+  liveEnrichmentHint,
   visibleEnrichments,
   type Enrichment,
 } from '../../src/lib/enhancement';
@@ -107,5 +108,12 @@ describe('placement and display', () => {
   test('a line list from the native side replaces the old one', () => {
     const map = applyEnrichmentList({ 3: [e('e3-0', 'a', '', 'pending')] }, 3, [e('e3-0', 'a', '', 'accepted')]);
     expect(map[3][0].status).toBe('accepted');
+  });
+});
+
+describe('live page hint for pending additions', () => {
+  test('after the meeting is saved the hint points to the saved meeting', () => {
+    expect(liveEnrichmentHint(true)).toBe('You can accept or reject it once the meeting is saved');
+    expect(liveEnrichmentHint(false)).toBe('Open the saved meeting to accept or reject it');
   });
 });

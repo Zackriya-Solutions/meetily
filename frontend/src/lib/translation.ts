@@ -192,6 +192,20 @@ export function writeShowTranslation(show: boolean): void {
 }
 
 /** Toast copy for a `translation-error`; the message comes from the native side. */
+/**
+ * Whether a meeting-details page acts on a translation event: its own meeting's events,
+ * and errors raised before a job starts (no meeting id). A live transcript-improvement
+ * error is the live page's (it toasts it once), never "Translation turned off" here.
+ */
+export function meetingPageHandles(
+  event: string,
+  payload: { meeting_id?: string; scope?: string; [key: string]: unknown } | null | undefined,
+  meetingId: string,
+): boolean {
+  if (payload?.meeting_id !== undefined) return payload.meeting_id === meetingId;
+  return event === 'translation-error' && payload?.scope !== 'enhancement';
+}
+
 export function translationErrorTitle(kind: string, scope?: string): string {
   if (kind === 'auth') return scope === 'enhancement' ? 'Transcript improvement turned off' : 'Translation turned off';
   if (kind === 'startup') return 'Translation did not start';

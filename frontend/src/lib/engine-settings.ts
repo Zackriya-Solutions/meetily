@@ -401,7 +401,8 @@ export async function resolveTranslationForStart(liveEngine: EngineSelection | n
 // Mirrors translation/session.rs CLAUDE_TRANSLATION_CONSENT_KEY.
 export const CLAUDE_TRANSLATION_CONSENT_KEY = 'claude-translation';
 export const CLAUDE_TRANSLATION_CONSENT_TITLE = 'Send transcript text to Anthropic?';
-export const CLAUDE_TRANSLATION_CONSENT_TEXT = 'Transcript text will be sent to Anthropic for translation.';
+export const CLAUDE_TRANSLATION_CONSENT_TEXT =
+  'Transcript text will be sent to Anthropic for translation and for transcript improvement (correct, rephrase).';
 
 /** Has the user allowed sending transcript text to Anthropic for translation? Unreadable counts as no. */
 export async function hasClaudeTranslationConsent(): Promise<boolean> {
