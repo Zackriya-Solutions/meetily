@@ -2035,6 +2035,16 @@ pub async fn set_live_translation<R: Runtime>(app: AppHandle<R>, enabled: bool) 
     Ok(())
 }
 
+/// The translation settings or the key changed: let the recording's live session try
+/// the provider again after a fatal error (no recording: nothing to do).
+pub(crate) fn clear_live_provider_failure() {
+    if let Ok(guard) = RECORDING_MANAGER.lock() {
+        if let Some(manager) = guard.as_ref() {
+            manager.live_translation().clear_provider_failure();
+        }
+    }
+}
+
 /// Queue a failed translated line again (by its transcript `sequence_id`).
 /// Needs an active recording with translation on; the result arrives as the
 /// usual `translation-update` events.

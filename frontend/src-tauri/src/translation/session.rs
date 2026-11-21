@@ -31,6 +31,9 @@ use super::worker::{
 
 /// How long stop waits for queued translations before failing the rest.
 pub const STOP_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long stop waits for the last enrichment request (optional proposals), beside
+/// the translation drain rather than after it.
+pub const ENRICH_STOP_TIMEOUT: Duration = Duration::from_secs(3);
 /// `EngineSettings.cloud_consent` key for sending transcript text to Anthropic.
 pub const CLAUDE_TRANSLATION_CONSENT_KEY: &str = "claude-translation";
 pub const LIVE_TRANSLATION_CHANGED_EVENT: &str = "live-translation-changed";
@@ -128,6 +131,10 @@ struct State {
     /// Every forwarded line, kept so a failed one can be retried.
     lines: BTreeMap<u64, LineToTranslate>,
     changes: Vec<TranslationChange>,
+    /// A fatal provider error (key, model) stopped the worker: it is not restarted for
+    /// enhancement (a picker change, a glossary save, live on again) until the
+    /// translation settings or the key change, so the error is not repeated.
+    provider_failed: bool,
     /// The rolling-summary loop, while live transcription runs.
     rolling: Option<JoinHandle<()>>,
     /// Language of the rolling summary (None = default Arabic).
@@ -136,6 +143,8 @@ struct State {
     enrich_on: bool,
     /// Some while the enrichment task runs; dropping it lets the task finish its queue.
     enrich_sender: Option<UnboundedSender<EnrichLine>>,
+    /// Every enrichment task spawned this session, awaited at stop (shorter deadline).
+    enrich_tasks: Vec<JoinHandle<()>>,
     /// Screened proposals per line, with their status.
     enrichments: BTreeMap<u64, Vec<Enrichment>>,
 }
@@ -253,10 +262,12 @@ impl LiveTranslation {
                     outcomes: BTreeMap::new(),
                     lines: BTreeMap::new(),
                     changes: Vec::new(),
+                    provider_failed: false,
                     rolling: None,
                     summary_language: None,
                     enrich_on: false,
                     enrich_sender: None,
+                    enrich_tasks: Vec::new(),
                     enrichments: BTreeMap::new(),
                 }),
             }),
@@ -282,9 +293,11 @@ impl LiveTranslation {
         state.sink = Some(sink);
     }
 
-    /// Turn translation on, with a fresh worker unless one already runs for
-    /// enhancement (built from the same settings). Errors when live transcription
-    /// is off; returns Ok(false) when translation is already on.
+    /// Turn translation on with a fresh worker built from the current settings. A
+    /// worker still running for enhancement (built from older settings) is closed: it
+    /// finishes what it has queued. The user asked for it: a latched provider failure
+    /// is cleared. Errors when live transcription is off; returns Ok(false) when
+    /// translation is already on.
     pub fn enable(
         &self,
         live_on: bool,
@@ -298,12 +311,18 @@ impl LiveTranslation {
         if state.translate_on {
             return Ok(false);
         }
-        if state.sender.is_none() {
-            self.spawn_worker(&mut state, translator, sink);
-        }
+        drop(state.sender.take());
+        state.provider_failed = false;
+        self.spawn_worker(&mut state, translator, sink);
         state.translate_on = true;
         state.changes.push(TranslationChange { audio_time: (self.inner.clock)(), enabled: true });
         Ok(true)
+    }
+
+    /// Translation settings or the key changed: a provider that failed fatally may be
+    /// tried again (see `provider_failed`).
+    pub fn clear_provider_failure(&self) {
+        self.state().provider_failed = false;
     }
 
     /// Turn translation off (user switch). Lines already forwarded are still
@@ -349,7 +368,7 @@ impl LiveTranslation {
     /// An effective level is set but no worker runs (translation off).
     pub fn needs_enhancement_worker(&self) -> bool {
         let state = self.state();
-        state.effective_level().is_some() && state.sender.is_none()
+        state.effective_level().is_some() && state.sender.is_none() && !state.provider_failed
     }
 
     /// Start the worker for enhancement-only requests. Ok(false) when a worker
@@ -364,7 +383,7 @@ impl LiveTranslation {
             return Err(ERR_LIVE_OFF.to_string());
         }
         let mut state = self.state();
-        if state.sender.is_some() || state.effective_level().is_none() {
+        if state.sender.is_some() || state.effective_level().is_none() || state.provider_failed {
             return Ok(false);
         }
         self.spawn_worker(&mut state, translator, sink);
@@ -487,7 +506,7 @@ impl LiveTranslation {
     /// Call after the transcription worker drained (it forwards while draining)
     /// and before persisting, so late translations are in `outcomes()`.
     pub async fn finish(&self, timeout: Duration) {
-        let mut workers = {
+        let (mut workers, mut enrich_tasks) = {
             let mut state = self.state();
             drop(state.sender.take());
             drop(state.enrich_sender.take());
@@ -495,17 +514,26 @@ impl LiveTranslation {
             if let Some(task) = state.rolling.take() {
                 task.abort();
             }
-            std::mem::take(&mut state.workers)
+            (std::mem::take(&mut state.workers), std::mem::take(&mut state.enrich_tasks))
         };
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut timed_out = 0usize;
-        for handle in workers.iter_mut() {
-            if tokio::time::timeout_at(deadline, &mut *handle).await.is_err() {
-                handle.abort();
-                let _ = handle.await; // no emission can race the failures below
-                timed_out += 1;
+        // Enrichment proposals are optional: their last request never holds stop for long.
+        let enrich_deadline = deadline.min(tokio::time::Instant::now() + ENRICH_STOP_TIMEOUT);
+        let drain = |handles: &mut Vec<JoinHandle<()>>, until: tokio::time::Instant| {
+            let handles = std::mem::take(handles);
+            async move {
+                let mut timed_out = 0usize;
+                for mut handle in handles {
+                    if tokio::time::timeout_at(until, &mut handle).await.is_err() {
+                        handle.abort();
+                        let _ = handle.await; // no emission can race the failures below
+                        timed_out += 1;
+                    }
+                }
+                timed_out
             }
-        }
+        };
+        let (timed_out, _) = tokio::join!(drain(&mut workers, deadline), drain(&mut enrich_tasks, enrich_deadline));
 
         let (leftover, sink, provider) = {
             let mut state = self.state();
@@ -633,7 +661,7 @@ impl LiveTranslation {
                 );
             },
         ));
-        state.workers.push(task);
+        state.enrich_tasks.push(task);
         state.enrich_sender = Some(tx);
         Ok(true)
     }
@@ -714,6 +742,7 @@ impl TranslationSink for TrackingSink {
                 // Fatal provider error: the worker stopped all requests, translation
                 // and enhancement alike.
                 "translation-error" if payload.get("kind").and_then(|v| v.as_str()) == Some("auth") => {
+                    session.lock().provider_failed = true;
                     switched_off = session.stop_all();
                     if !switched_off {
                         // Translation was off: only the transcript improvement stopped.
@@ -1012,6 +1041,66 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn fatal_enhancement_error_is_not_repeated_until_settings_change() {
+        let s = session();
+        let rec = Recorder::default();
+        let bad: Arc<dyn Translator> = Arc::new(Fake { delay: Duration::ZERO, error: Some(TranslateError::Auth) });
+        s.set_level(Some(EnhanceLevel::Rephrase));
+        assert_eq!(s.start_enhancement(true, bad.clone(), rec.clone()), Ok(true));
+        assert!(s.forward(1, EN, 0.0));
+        for _ in 0..50 {
+            if !rec.events("translation-error").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // A picker change, a glossary save or live on again: no new worker, no new toast.
+        s.set_level(Some(EnhanceLevel::Correct));
+        s.set_level(Some(EnhanceLevel::Rephrase));
+        assert!(!s.needs_enhancement_worker(), "the failed provider is not retried by itself");
+        assert_eq!(s.start_enhancement(true, bad.clone(), rec.clone()), Ok(false));
+        assert_eq!(rec.events("translation-error").len(), 1);
+        // Translation settings (or key) changed: enhancement may start again.
+        s.clear_provider_failure();
+        assert!(s.needs_enhancement_worker());
+        s.finish(STOP_DRAIN_TIMEOUT).await;
+    }
+
+    /// Echoes like `Fake`, under its own provider label.
+    struct Named(&'static str);
+
+    #[async_trait]
+    impl Translator for Named {
+        async fn translate(
+            &self,
+            lines: &[LineToTranslate],
+            _context: &[(String, String)],
+        ) -> Result<Vec<String>, TranslateError> {
+            Ok(lines.iter().map(|l| format!("{}:{}", self.0, l.text)).collect())
+        }
+        fn provider_name(&self) -> String {
+            self.0.to_string()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reenabling_translation_uses_the_new_settings() {
+        // Rephrase keeps a worker after translation off; turning translation back on
+        // after a provider / model change must use the new translator, not that worker.
+        let s = session();
+        let rec = Recorder::default();
+        s.set_level(Some(EnhanceLevel::Rephrase));
+        s.enable(true, Arc::new(Named("old")), rec.clone()).unwrap();
+        assert!(s.disable());
+        assert_eq!(s.enable(true, Arc::new(Named("new")), rec.clone()), Ok(true));
+        assert!(s.forward(1, EN, 0.0));
+        s.finish(STOP_DRAIN_TIMEOUT).await;
+        let update = rec.events("translation-update").into_iter().find(|p| p["status"] == "ok").unwrap();
+        assert_eq!(update["provider"], "new");
+        assert_eq!(s.provider(), "new");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn translation_fatal_error_keeps_its_wording() {
         let s = session();
         let rec = Recorder::default();
@@ -1107,7 +1196,7 @@ mod tests {
         assert!(s.forward(2, AR, 1.0), "Arabic lines are improved too");
         assert!(!s.forward(3, "OK thanks", 2.0), "too short to improve");
 
-        // Translation on reuses the running worker; off keeps it for enhancement.
+        // Translation on starts a fresh worker; off keeps it for enhancement.
         assert_eq!(s.enable(true, fast(), rec.clone()), Ok(true));
         assert!(s.forward(4, EN, 3.0));
         assert!(s.forward(5, AR, 4.0));
@@ -1287,5 +1376,25 @@ mod tests {
         s.forward(1, EN, 1.0);
         s.finish(Duration::from_secs(2)).await;
         assert_eq!(s.enrichments().len(), 1, "settled before the recording is saved");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_enrichment_request_does_not_hold_stop() {
+        // Translation is done; the final enrichment request hangs on a slow summary
+        // provider: stop waits at most ENRICH_STOP_TIMEOUT for it, not the 10 s drain.
+        let s = session();
+        let rec = Recorder::default();
+        s.enable(true, fast(), rec.clone()).unwrap();
+        s.set_enrich(true);
+        let hang = |_system: String, _user: String| async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok::<String, String>(String::new())
+        };
+        s.start_enrichment(true, hang, Arc::new(rec.clone()), Duration::from_secs(4)).unwrap();
+        assert!(s.forward(1, EN, 1.0));
+        let started = tokio::time::Instant::now();
+        s.finish(STOP_DRAIN_TIMEOUT).await;
+        assert!(started.elapsed() <= ENRICH_STOP_TIMEOUT + Duration::from_millis(100), "{:?}", started.elapsed());
+        assert_eq!(rec.finals(), vec![(1, "ok".to_string())], "the translation is not lost");
     }
 }

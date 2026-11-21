@@ -639,6 +639,8 @@ pub async fn api_save_model_config<R: Runtime>(
                 log_error!("❌ Failed to save API key: {}", e);
                 return Err(e.to_string());
             }
+            // A new key may fix a fatal translation / enhancement error of the recording.
+            crate::audio::recording_commands::clear_live_provider_failure();
         }
     }
 

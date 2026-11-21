@@ -104,7 +104,10 @@ pub mod commands {
         state: tauri::State<'_, crate::state::AppState>,
         settings: TranslationSettings,
     ) -> Result<(), String> {
-        super::save_translation_settings(state.db_manager.pool(), &settings).await
+        super::save_translation_settings(state.db_manager.pool(), &settings).await?;
+        // New provider / model: a fatal error of the recording may be gone.
+        crate::audio::recording_commands::clear_live_provider_failure();
+        Ok(())
     }
 }
 
