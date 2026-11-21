@@ -427,7 +427,7 @@ describe('speak widget controls', () => {
     expect(s('listening', [utt(1, { status: 'translating' })]).text).toBe('Translating…');
     expect(s('listening', [utt(1, { status: 'translating' }), utt(2)]).text).toBe('Waiting for review');
     expect(s('listening', [utt(1), utt(2, { status: 'speaking' })]).text).toBe('Speaking');
-    expect(s('listening', [utt(1, { status: 'speaking' }), utt(2, { status: 'failed' })])).toEqual({ text: 'Failed — open Meetily', tone: 'error' });
+    expect(s('listening', [utt(1, { status: 'speaking' }), utt(2, { status: 'failed' })])).toEqual({ text: 'Failed — open nidal meet', tone: 'error' });
     // An older failure no longer dominates once newer sentences came.
     expect(s('listening', [utt(1, { status: 'failed' }), utt(2, { status: 'spoken' })]).text).toBe('Listening');
     expect(s('listening', [utt(1, { status: 'interrupted' })]).text).toBe('Stopped — send again or discard');
@@ -445,7 +445,7 @@ describe('speak widget controls', () => {
     f.fire('speak-utterance', utt(1, { status: 'speaking' }));
     expect(all()).toContain('Speaking');
     f.fire('speak-utterance', utt(1, { status: 'failed', error: 'x' }));
-    expect(all()).toContain('Failed — open Meetily');
+    expect(all()).toContain('Failed — open nidal meet');
     f.fire('speak-notice', { message: 'Resume speaking first.' });
     expect(log).toContain('notice:Resume speaking first.');
   });

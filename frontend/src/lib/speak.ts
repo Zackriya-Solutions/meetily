@@ -156,7 +156,7 @@ export interface SpeakWidgetStatus { text: string; tone: 'muted' | 'active' | 'e
 export function speakWidgetStatus(state: SpeakStateName, list: Utterance[]): SpeakWidgetStatus {
   if (state === 'off') return { text: 'Speak translated: off', tone: 'muted' };
   const latest = [...list].sort((a, b) => b.id - a.id)[0];
-  if (latest?.status === 'failed') return { text: 'Failed — open Meetily', tone: 'error' };
+  if (latest?.status === 'failed') return { text: 'Failed — open nidal meet', tone: 'error' };
   const has = (st: UtteranceStatus) => list.some(u => u.status === st);
   if (has('speaking') || has('queued')) return { text: 'Speaking', tone: 'active' };
   if (has('pending_review')) return { text: 'Waiting for review', tone: 'active' };

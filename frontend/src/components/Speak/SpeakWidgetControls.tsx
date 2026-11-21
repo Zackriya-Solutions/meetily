@@ -76,7 +76,7 @@ export function SpeakWidgetControls({ api = defaultSpeakApi, showMain, emit, onN
         <span role="status" aria-label="Speak state" className={`min-w-0 flex-1 truncate px-1 text-xs ${TONE[status.tone]}`}>
           {status.text}
         </span>
-        <button type="button" aria-label="Type to speak" title="Type to speak (opens Meetily)"
+        <button type="button" aria-label="Type to speak" title="Type to speak (opens nidal meet)"
           onMouseDown={keepFocus} onClick={openTypeBox} className={iconBtn}>⌨</button>
       </div>
       {meetIsSilent(speak.state, speak.settings) && (

@@ -123,7 +123,7 @@ export function MeetingDetectionSettings() {
           <>
             <div className="font-medium">Screen Recording permission is needed</div>
             <p className="mt-1">
-              Meetily reads window titles to find your Meet call.
+              nidal meet reads window titles to find your Meet call.
               {paused && ' Detection is paused until the permission is granted.'} After enabling it in System
               Settings you may need to restart the app.
             </p>

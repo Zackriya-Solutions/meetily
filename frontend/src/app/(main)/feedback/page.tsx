@@ -8,7 +8,7 @@ import { toast } from 'sonner';
 const cards = [
   {
     title: 'Report a bug or suggest a feature',
-    description: 'Report a bug or suggest a feature on GitHub. Your feedback helps shape Meetily.',
+    description: 'Report a bug or suggest a feature on GitHub. Your feedback helps shape nidal meet.',
     links: [{ label: 'Open GitHub issues', url: 'https://github.com/Zackriya-Solutions/meetily/issues/new/choose' }],
   },
   {

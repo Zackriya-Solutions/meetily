@@ -87,7 +87,7 @@ describe('recording widget', () => {
     expect(w.byLabel('Hide translation')).toBeUndefined();
     expect(w.lines()).toEqual([]);
     expect(w.all()).not.toContain('Waiting for speech…');
-    expect(w.byLabel('Open Meetily')).toBeDefined();
+    expect(w.byLabel('Open nidal meet')).toBeDefined();
     expect(w.byLabel('Hide widget')).toBeDefined();
     // The recording starts: everything is back.
     f.state.clock = { state: 'recording', seconds: 3 };
@@ -99,7 +99,7 @@ describe('recording widget', () => {
 
   test('shows state and duration from clock', async () => {
     const w = await render(f);
-    expect(w.textOf(w.byLabel('Open Meetily'))).toBe('🔴12:40');
+    expect(w.textOf(w.byLabel('Open nidal meet'))).toBe('🔴12:40');
 
     f.state.clock = { state: 'paused', seconds: 3725 };
     f.ticks.forEach(t => t());
@@ -250,7 +250,7 @@ describe('recording widget', () => {
 
   test('time click calls show_main_window', async () => {
     const w = await render(f);
-    await act(async () => { w.byLabel('Open Meetily').props.onClick(); });
+    await act(async () => { w.byLabel('Open nidal meet').props.onClick(); });
     expect(f.calls.filter(c => c[0] === 'show_main_window').length).toBe(1);
   });
 });

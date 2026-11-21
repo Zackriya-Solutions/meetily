@@ -153,7 +153,7 @@ export function RecordingWidget({ deps: depsOverride }: { deps?: Partial<WidgetD
   const canSummarize = summaryAvailable && lineState.liveOn && lineState.lines.length > 0;
   const summaryTip = !summaryAvailable
     ? 'The live summary needs a cloud summary provider'
-    : canSummarize ? 'Summary so far (opens Meetily)' : 'Needs live transcript';
+    : canSummarize ? 'Summary so far (opens nidal meet)' : 'Needs live transcript';
 
   // The main window runs the summary; showing it here too means it comes back
   // even if its listener is missing.
@@ -168,8 +168,8 @@ export function RecordingWidget({ deps: depsOverride }: { deps?: Partial<WidgetD
         <div className="flex h-9 items-center gap-1 px-2" data-tauri-drag-region>
           <button
             type="button"
-            aria-label="Open Meetily"
-            title={`${STATE_LABEL[clock.state]} · Open Meetily`}
+            aria-label="Open nidal meet"
+            title={`${STATE_LABEL[clock.state]} · Open nidal meet`}
             onClick={() => void deps.showMain().catch(() => {})}
             className="flex shrink-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-sm font-semibold tabular-nums hover:bg-white/15"
           >
@@ -179,7 +179,7 @@ export function RecordingWidget({ deps: depsOverride }: { deps?: Partial<WidgetD
                 <span>{formatClock(clock.seconds)}</span>
               </>
             ) : (
-              <span>Meetily</span>
+              <span>nidal meet</span>
             )}
           </button>
 
