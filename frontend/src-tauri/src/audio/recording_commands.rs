@@ -1897,6 +1897,52 @@ pub async fn get_transcription_status() -> TranscriptionStatus {
 // LIVE TRANSCRIPTION TOGGLE
 // ============================================================================
 
+/// What "speak translated" needs from the recording in progress.
+pub(crate) struct SpeakMeetingInfo {
+    pub folder: Option<std::path::PathBuf>,
+    /// Recording-relative seconds now (pauses excluded).
+    pub now: f64,
+    /// Last `recent` meeting lines: `(start seconds, text)` (improved text when there is one).
+    pub recent: Vec<(f64, String)>,
+    pub rolling_summary: Option<String>,
+    pub glossary: Vec<String>,
+}
+
+/// None without a live recording. `recent = 0` skips copying the transcript.
+pub(crate) fn speak_meeting_info(recent: usize) -> Option<SpeakMeetingInfo> {
+    if !recording_live() {
+        return None;
+    }
+    let guard = RECORDING_MANAGER.lock().ok()?;
+    let manager = guard.as_ref()?;
+    let lines = if recent == 0 {
+        Vec::new()
+    } else {
+        let segments = manager.get_transcript_segments();
+        let skip = segments.len().saturating_sub(recent);
+        segments
+            .into_iter()
+            .skip(skip)
+            .map(|s| {
+                let text = s.improved_text.filter(|t| !t.trim().is_empty()).unwrap_or(s.text);
+                (s.audio_start_time, text)
+            })
+            .collect()
+    };
+    let (rolling_summary, glossary) = {
+        let ctx = manager.live_translation().enhance_context();
+        let c = ctx.lock().unwrap_or_else(|e| e.into_inner());
+        (c.rolling_summary.clone(), c.glossary.clone())
+    };
+    Some(SpeakMeetingInfo {
+        folder: manager.meeting_folder(),
+        now: manager.get_active_recording_duration().unwrap_or(0.0),
+        recent: lines,
+        rolling_summary,
+        glossary,
+    })
+}
+
 /// Slot, session and translation of the live recording, cloned out of the
 /// manager lock.
 fn current_live_session(

@@ -634,6 +634,12 @@ pub fn run() {
         }));
     }
 
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+    {
+        // Speak translated: shortcuts are registered from Rust while the feature is on.
+        builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
+    }
+
     builder
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_store::Builder::default().build())
@@ -646,6 +652,7 @@ pub fn run() {
             None::<notifications::manager::NotificationManager<tauri::Wry>>,
         )) as NotificationManagerState<tauri::Wry>)
         .manage(audio::init_system_audio_state())
+        .manage(speak::commands::SpeakManager::default())
         .manage(summary::summary_engine::ModelManagerState(Arc::new(tokio::sync::Mutex::new(None))))
         .setup(|_app| {
             let verbose = cfg!(debug_assertions)
@@ -696,6 +703,9 @@ pub fn run() {
 
             // Google Meet auto-detection (idle until enabled + permitted)
             meeting_detect::service::start(_app.handle());
+
+            // Speak translated: global shortcuts while the feature is enabled
+            speak::shortcuts::register_at_startup(_app.handle());
 
             // Floating recording widget: follow live/translation state for its snapshot
             widget::init(_app.handle());
@@ -961,6 +971,19 @@ pub fn run() {
             speak::commands::save_speak_settings,
             speak::commands::list_speak_devices,
             speak::commands::test_speak_voice,
+            speak::commands::speak_start,
+            speak::commands::speak_pause,
+            speak::commands::speak_stop,
+            speak::commands::speak_stop_audio,
+            speak::commands::speak_send,
+            speak::commands::speak_discard,
+            speak::commands::speak_edit,
+            speak::commands::speak_type,
+            speak::commands::speak_retry,
+            speak::commands::speak_accept_enrichment,
+            speak::commands::speak_reject_enrichment,
+            speak::commands::get_speak_state,
+            speak::commands::test_realtime_translation_access,
             translation::enhancement::commands::get_enhancement_settings,
             translation::enhancement::commands::save_enhancement_settings,
             translation::enhancement::commands::set_meeting_glossary,

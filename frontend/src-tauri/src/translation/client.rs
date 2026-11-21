@@ -274,6 +274,18 @@ impl ClaudeTranslator {
         self.post(&body).await
     }
 
+    /// One plain (non-streaming) request: `system` and one user message; the reply text.
+    /// Used by "speak translated" for its enrichment request.
+    pub(crate) async fn complete_text(&self, system: &str, user: &str) -> Result<String, TranslateError> {
+        let body = serde_json::json!({
+            "model": self.model,
+            "max_tokens": SINGLE_MAX_TOKENS,
+            "system": system,
+            "messages": [{ "role": "user", "content": user }],
+        });
+        self.send(&self.with_model_params(body)).await
+    }
+
     /// POST one Messages request; the concatenated text blocks, or the classified error.
     async fn send(&self, body: &serde_json::Value) -> Result<String, TranslateError> {
         let response = self.post(body).await?;

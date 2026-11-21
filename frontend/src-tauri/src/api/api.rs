@@ -1034,6 +1034,13 @@ pub async fn api_save_transcript<R: Runtime>(
                 if let Err(e) = TranscriptsRepository::apply_translations_from_folder(pool, folder).await {
                     log_error!("Could not fill translations from the recording folder: {}", e);
                 }
+                // Sentences spoken with "speak translated" during the recording.
+                let spoken = crate::speak::meeting::read_spoken_lines(std::path::Path::new(folder));
+                if !spoken.is_empty() {
+                    if let Err(e) = TranscriptsRepository::insert_spoken_lines(pool, &meeting_id, &spoken).await {
+                        log_error!("Could not save the spoken lines with the meeting: {}", e);
+                    }
+                }
             }
             Ok(serde_json::json!({
                 "status": "success",

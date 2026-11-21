@@ -1,9 +1,32 @@
 // speak/commands.rs
 //
-// Tauri commands for the speak settings and device list.
+// Tauri commands for "speak translated": settings and devices, the running session
+// (start / pause / stop, review actions, typed text) and the direct-mode access check.
+// The session lives in the managed `SpeakManager`; global shortcuts post to the same
+// functions. Never logs text, voice ids or keys.
 
+use std::future::Future;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use tauri::{AppHandle, Emitter, Manager, Runtime};
+
+use super::capture::{self, CaptureHandle, CpalCapture};
+use super::cost::CostCounter;
 use super::devices::{self, SpeakDevices};
+use super::meeting::RecordingMeetingHook;
+use super::output::OutputSink;
+use super::session::{
+    translate_error_message, RunState, SessionConfig, SessionDeps, SpeakOutput, SpeakSession, SpeakSnapshot,
+    SpeakStt, SpeakTranslator, StatePayload, STATE_EVENT,
+};
 use super::settings::{self, SpeakSettings};
+use super::translate::{build_speak_request, translate_streaming, SpeakContext, TranslationStream};
+use super::{realtime, shortcuts, tts};
+use crate::audio::transcription::cloud::elevenlabs::{self, ScribeLiveSession};
+use crate::audio::transcription::engine_selection::TranscriptLanguage;
+use crate::translation::client::ClaudeTranslator;
+use crate::translation::prompt::EnhanceLevel;
 
 #[tauri::command]
 pub async fn get_speak_settings(
@@ -12,8 +35,12 @@ pub async fn get_speak_settings(
     settings::load_speak_settings(state.db_manager.pool()).await
 }
 
+/// Saves; then enabling registers the global shortcuts, disabling stops a running session
+/// and unregisters them, and a running session takes the new mode, level and passthrough
+/// at once (device, voice and model changes apply at the next start).
 #[tauri::command]
-pub async fn save_speak_settings(
+pub async fn save_speak_settings<R: Runtime>(
+    app: AppHandle<R>,
     state: tauri::State<'_, crate::state::AppState>,
     settings: SpeakSettings,
 ) -> Result<(), String> {
@@ -24,7 +51,17 @@ pub async fn save_speak_settings(
         .map_err(|e| e.to_string())?
         .outputs;
     settings.validate(&outputs)?;
-    settings::save_speak_settings(state.db_manager.pool(), &settings).await
+    settings::save_speak_settings(state.db_manager.pool(), &settings).await?;
+    if settings.enabled {
+        shortcuts::register(&app);
+        if let Some(session) = current_session(&app).await {
+            let _ = session.configure(session_config(&settings)).await;
+        }
+    } else {
+        stop(&app).await;
+        shortcuts::unregister(&app);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -66,4 +103,335 @@ pub async fn test_speak_voice(
     .await
     .map_err(|_| "Playing the test voice timed out.".to_string())?;
     played.map_err(|e| e.to_string())
+}
+
+/// Checks before starting: the settings as if enabled (voice, existing output device,
+/// microphone not a loopback), the STT provider, and the microphone that will really be
+/// used (`default_input` when none is chosen) must not be a loopback either.
+pub fn check_start(s: &SpeakSettings, outputs: &[String], default_input: Option<&str>) -> Result<(), String> {
+    if s.stt_provider != "elevenlabs" {
+        return Err("Speech recognition for speaking supports ElevenLabs only.".to_string());
+    }
+    let as_enabled = SpeakSettings { enabled: true, ..s.clone() };
+    as_enabled.validate(outputs)?;
+    let mic = s.input_device.as_deref().filter(|d| !d.trim().is_empty()).or(default_input);
+    match mic {
+        None => Err("No microphone is available.".to_string()),
+        Some(m) if devices::is_loopback_input(m, s.output_device.as_deref()) => Err(
+            "The microphone would feed the spoken translation back in. Choose your real microphone in the speak settings."
+                .to_string(),
+        ),
+        Some(_) => Ok(()),
+    }
+}
+
+
+// ---------------------------------------------------------------------------------------
+// Production adapters
+// ---------------------------------------------------------------------------------------
+
+/// ElevenLabs Scribe v3 Live in Arabic: a session of its own (the meeting's is untouched).
+pub struct ScribeStt(pub ScribeLiveSession);
+
+#[async_trait]
+impl SpeakStt for ScribeStt {
+    async fn push_frames(&self, speech: u64, offset: usize, pcm16k: &[f32]) {
+        let _ = self.0.push_frames(speech, offset, pcm16k).await;
+    }
+    async fn transcribe(&self, pcm16k: &[f32]) -> Result<String, String> {
+        self.0.transcribe_segment(pcm16k).await.map_err(|_| "Speech recognition failed.".to_string())
+    }
+    fn close(&self) {
+        self.0.shutdown();
+    }
+}
+
+/// Claude: streaming translation, and the plain request used for enrichment.
+pub struct ClaudeSpeakTranslator {
+    client: ClaudeTranslator,
+    model: String,
+}
+
+#[async_trait]
+impl SpeakTranslator for ClaudeSpeakTranslator {
+    async fn translate(&self, level: EnhanceLevel, ctx: SpeakContext, text: String, english_input: bool) -> TranslationStream {
+        let body = build_speak_request(&self.model, level, &ctx, &text, english_input);
+        translate_streaming(&self.client, &body).await
+    }
+    async fn complete(&self, system: String, user: String) -> Result<String, String> {
+        self.client.complete_text(&system, &user).await.map_err(|e| translate_error_message(&e))
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Session management
+// ---------------------------------------------------------------------------------------
+
+const ERR_NOT_STARTED: &str = "Start speak translated first.";
+const ERR_NO_STT_CONSENT: &str = "Allow sending audio to ElevenLabs in the transcription settings first.";
+
+struct Running {
+    session: SpeakSession,
+    _capture: CaptureHandle,
+    _output: Arc<OutputSink>,
+}
+
+/// The running session, if any (managed state).
+#[derive(Default)]
+pub struct SpeakManager {
+    running: tokio::sync::Mutex<Option<Running>>,
+}
+
+pub fn session_config(s: &SpeakSettings) -> SessionConfig {
+    SessionConfig { mode: s.mode.clone(), level: s.level.clone(), pass_through_when_paused: s.pass_through_when_paused }
+}
+
+async fn current_session<R: Runtime>(app: &AppHandle<R>) -> Option<SpeakSession> {
+    let manager = app.try_state::<SpeakManager>()?;
+    let guard = manager.running.lock().await;
+    guard.as_ref().map(|r| r.session.clone())
+}
+
+/// Run `f` on the running session, or fail with a user-facing message.
+pub async fn with_session<R, F, Fut, T>(app: &AppHandle<R>, f: F) -> Result<T, String>
+where
+    R: Runtime,
+    F: FnOnce(SpeakSession) -> Fut,
+    Fut: Future<Output = Result<T, String>>,
+{
+    let session = current_session(app).await.ok_or(ERR_NOT_STARTED)?;
+    f(session).await
+}
+
+async fn build_running<R: Runtime>(app: &AppHandle<R>) -> Result<Running, String> {
+    let state = app.try_state::<crate::state::AppState>().ok_or("The app is still starting.")?;
+    let pool = state.db_manager.pool().clone();
+    let s = settings::load_speak_settings(&pool).await?;
+    if !s.enabled {
+        // Shortcuts are registered only while the feature is enabled; so is the session.
+        return Err("Turn on speak translated in the settings first.".to_string());
+    }
+    let (devs, default_input) = tokio::task::spawn_blocking(|| (devices::list(), capture::default_input_name()))
+        .await
+        .map_err(|e| e.to_string())?;
+    check_start(&s, &devs.outputs, default_input.as_deref())?;
+
+    // Same privacy gates as the meeting paths: audio to ElevenLabs, text to Anthropic.
+    let consent = crate::audio::transcription::engine_selection::load_engine_settings(&pool).await?.cloud_consent;
+    if !consent.get(elevenlabs::PROVIDER_ID).copied().unwrap_or(false) {
+        return Err(ERR_NO_STT_CONSENT.to_string());
+    }
+    if !consent.get(crate::translation::session::CLAUDE_TRANSLATION_CONSENT_KEY).copied().unwrap_or(false) {
+        return Err(crate::translation::session::ERR_NO_CONSENT.to_string());
+    }
+    let eleven_key = tts::load_api_key(&pool).await?;
+    let claude_key = crate::database::repositories::setting::SettingsRepository::get_api_key(&pool, "claude")
+        .await
+        .ok()
+        .flatten()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .ok_or(crate::translation::session::ERR_NO_API_KEY)?;
+
+    let device = s.output_device.clone().unwrap_or_default();
+    let monitor = s.monitor;
+    let output = Arc::new(
+        tokio::task::spawn_blocking(move || OutputSink::open(&device, monitor))
+            .await
+            .map_err(|e| e.to_string())??,
+    );
+    let session = SpeakSession::start(
+        SessionDeps {
+            stt: Arc::new(ScribeStt(ScribeLiveSession::new(
+                eleven_key.clone(),
+                TranscriptLanguage::Ar,
+                elevenlabs::DEFAULT_BASE_URL.to_string(),
+            ))),
+            translator: Arc::new(ClaudeSpeakTranslator {
+                client: ClaudeTranslator::new(claude_key, s.translation_model.clone()),
+                model: s.translation_model.clone(),
+            }),
+            tts: Arc::new(tts::ElevenLabsTts::new(
+                eleven_key,
+                s.voice_id.clone(),
+                s.tts_model.clone(),
+                tts::ELEVENLABS_BASE_URL.to_string(),
+            )),
+            output: output.clone(),
+            events: Arc::new(app.clone()),
+            meeting: Arc::new(RecordingMeetingHook),
+            cost: Arc::new(CostCounter::new()),
+        },
+        session_config(&s),
+    );
+    let input = s.input_device.clone().filter(|d| !d.trim().is_empty());
+    let (for_capture, out): (SpeakSession, Arc<dyn SpeakOutput>) = (session.clone(), output.clone());
+    let captured = tokio::task::spawn_blocking(move || {
+        capture::start_capture(&CpalCapture, input.as_deref(), for_capture, out)
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
+    match captured {
+        Ok(capture) => Ok(Running { session, _capture: capture, _output: output }),
+        Err(e) => {
+            session.shutdown().await;
+            Err(e)
+        }
+    }
+}
+
+/// Start, or resume when paused. Registers the shortcuts.
+pub async fn start<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    let manager = app.try_state::<SpeakManager>().ok_or("The app is still starting.")?;
+    let mut guard = manager.running.lock().await;
+    if let Some(running) = guard.as_ref() {
+        return running.session.resume().await;
+    }
+    match build_running(app).await {
+        Ok(running) => {
+            *guard = Some(running);
+            drop(guard);
+            shortcuts::register(app);
+            Ok(())
+        }
+        Err(message) => {
+            let _ = app.emit(STATE_EVENT, StatePayload { state: RunState::Off, error: Some(message.clone()) });
+            Err(message)
+        }
+    }
+}
+
+/// Stop the session (microphone and output released). Emits `off`.
+pub async fn stop<R: Runtime>(app: &AppHandle<R>) {
+    let Some(manager) = app.try_state::<SpeakManager>() else { return };
+    let running = manager.running.lock().await.take();
+    if let Some(running) = running {
+        running.session.shutdown().await;
+        drop(running);
+    }
+}
+
+/// ⌥⇧S: off -> start, listening -> pause, paused -> resume.
+pub async fn toggle<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    match current_session(app).await {
+        None => start(app).await,
+        Some(session) => match session.snapshot().await?.state {
+            RunState::Listening => session.pause().await,
+            _ => session.resume().await,
+        },
+    }
+}
+
+#[tauri::command]
+pub async fn speak_start<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    start(&app).await
+}
+
+#[tauri::command]
+pub async fn speak_pause<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    with_session(&app, |s| async move { s.pause().await }).await
+}
+
+/// Turn the session off (not in the original list: needed to release the microphone).
+#[tauri::command]
+pub async fn speak_stop<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    stop(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn speak_stop_audio<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    with_session(&app, |s| async move { s.stop_audio().await }).await
+}
+
+#[tauri::command]
+pub async fn speak_send<R: Runtime>(app: AppHandle<R>, id: Option<u64>) -> Result<(), String> {
+    with_session(&app, |s| async move { s.send(id).await }).await
+}
+
+#[tauri::command]
+pub async fn speak_discard<R: Runtime>(app: AppHandle<R>, id: Option<u64>) -> Result<(), String> {
+    with_session(&app, |s| async move { s.discard(id).await }).await
+}
+
+#[tauri::command]
+pub async fn speak_edit<R: Runtime>(
+    app: AppHandle<R>,
+    id: u64,
+    english: Option<String>,
+    arabic: Option<String>,
+) -> Result<(), String> {
+    with_session(&app, |s| async move { s.edit(id, english, arabic).await }).await
+}
+
+/// Returns the new utterance id.
+#[tauri::command]
+pub async fn speak_type<R: Runtime>(app: AppHandle<R>, text: String) -> Result<u64, String> {
+    with_session(&app, |s| async move { s.type_text(text).await }).await
+}
+
+#[tauri::command]
+pub async fn speak_retry<R: Runtime>(app: AppHandle<R>, id: u64) -> Result<(), String> {
+    with_session(&app, |s| async move { s.retry(id).await }).await
+}
+
+#[tauri::command]
+pub async fn speak_accept_enrichment<R: Runtime>(app: AppHandle<R>, id: u64, enrichment_id: String) -> Result<(), String> {
+    with_session(&app, |s| async move { s.accept_enrichment(id, enrichment_id).await }).await
+}
+
+#[tauri::command]
+pub async fn speak_reject_enrichment<R: Runtime>(app: AppHandle<R>, id: u64, enrichment_id: String) -> Result<(), String> {
+    with_session(&app, |s| async move { s.reject_enrichment(id, enrichment_id).await }).await
+}
+
+/// State, utterances and cost of the running session; `off` with nothing when none runs.
+#[tauri::command]
+pub async fn get_speak_state<R: Runtime>(app: AppHandle<R>) -> Result<SpeakSnapshot, String> {
+    match current_session(&app).await {
+        Some(s) => s.snapshot().await,
+        None => Ok(SpeakSnapshot { state: RunState::Off, utterances: Vec::new(), cost: Default::default() }),
+    }
+}
+
+/// Direct mode access check: "available" | "denied" | "error".
+#[tauri::command]
+pub async fn test_realtime_translation_access(
+    state: tauri::State<'_, crate::state::AppState>,
+) -> Result<String, String> {
+    let pool = state.db_manager.pool();
+    let s = settings::load_speak_settings(pool).await?;
+    if s.voice_id.trim().is_empty() {
+        return Err("Enter a voice ID first.".to_string());
+    }
+    let key = tts::load_api_key(pool).await?;
+    Ok(realtime::check_access(realtime::REALTIME_BASE_URL, &key, s.voice_id.trim()).await.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_requires_voice_and_output() {
+        let outputs = vec!["BlackHole 2ch".to_string(), "Speakers".to_string()];
+        let base = SpeakSettings::defaults(); // disabled, no voice, no output
+        let err = check_start(&base, &outputs, Some("MacBook Pro Microphone")).unwrap_err();
+        assert!(err.contains("voice"), "{err}");
+        let voice = SpeakSettings { voice_id: "v".into(), ..base.clone() };
+        let err = check_start(&voice, &outputs, Some("MacBook Pro Microphone")).unwrap_err();
+        assert!(err.contains("output"), "{err}");
+        let ok = SpeakSettings { output_device: Some("BlackHole 2ch".into()), ..voice.clone() };
+        assert!(check_start(&ok, &outputs, Some("MacBook Pro Microphone")).is_ok());
+        let gone = SpeakSettings { output_device: Some("Gone".into()), ..ok.clone() };
+        assert!(check_start(&gone, &outputs, Some("MacBook Pro Microphone")).is_err());
+        // The default microphone is BlackHole: refused (it would loop the speech back).
+        assert!(check_start(&ok, &outputs, Some("BlackHole 2ch")).is_err());
+        assert!(check_start(&ok, &outputs, None).is_err(), "no microphone at all");
+        let chosen = SpeakSettings { input_device: Some("USB Mic".into()), ..ok.clone() };
+        assert!(check_start(&chosen, &outputs, Some("BlackHole 2ch")).is_ok(), "a chosen mic wins");
+        let deepgram = SpeakSettings { stt_provider: "deepgram".into(), ..ok };
+        assert!(check_start(&deepgram, &outputs, Some("MacBook Pro Microphone")).is_err());
+    }
 }

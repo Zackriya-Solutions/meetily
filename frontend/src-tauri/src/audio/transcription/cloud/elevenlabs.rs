@@ -79,7 +79,7 @@ fn build_tls_config() -> Option<Arc<rustls::ClientConfig>> {
 }
 
 /// The shared TLS config, built once on a blocking thread.
-async fn tls_config() -> Option<Arc<rustls::ClientConfig>> {
+pub(crate) async fn tls_config() -> Option<Arc<rustls::ClientConfig>> {
     TLS_CONFIG
         .get_or_try_init(|| async {
             tokio::task::spawn_blocking(build_tls_config).await.ok().flatten().ok_or(())

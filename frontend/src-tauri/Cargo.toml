@@ -165,6 +165,8 @@ tauri-plugin-process = "2.3.0"
 # Desktop-only single instance guard
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
 tauri-plugin-single-instance = "=2.3.7"
+# Speak translated: global shortcuts (registered from Rust only while the feature is on)
+tauri-plugin-global-shortcut = "=2.3.0"
 
 # macOS-specific dependencies with Metal GPU acceleration
 [target.'cfg(target_os = "macos")'.dependencies]

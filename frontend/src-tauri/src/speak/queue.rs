@@ -41,8 +41,13 @@ impl SpeechSink for OutputSink {
     }
 }
 
-/// Synthesizes `text` and plays it, returning once everything has been played. On a
-/// mid-stream error what was queued is cut, so nothing partial is left speaking.
+/// Audio held before playback starts, so the first network chunks do not underrun the
+/// device (playback otherwise starts at the first, often tiny, chunk).
+pub const PREBUFFER_MS: u32 = 200;
+
+/// Synthesizes `text` and plays it, returning once everything has been played. Playback
+/// starts once `PREBUFFER_MS` of audio arrived (or the stream ended). On a mid-stream
+/// error what was queued is cut, so nothing partial is left speaking.
 /// Dropping the future abandons the utterance (the caller cuts the sink).
 pub async fn speak_text(
     tts: &dyn TtsProvider,
@@ -54,15 +59,29 @@ pub async fn speak_text(
         c.add_tts_chars(text.chars().count());
     }
     let rate = tts.sample_rate();
+    let prebuffer = (rate as usize * PREBUFFER_MS as usize / 1000).max(1);
+    let mut held: Vec<f32> = Vec::with_capacity(prebuffer);
+    let mut started = false;
     let mut stream = tts.synthesize(text).await?;
     while let Some(chunk) = stream.next().await {
         match chunk {
-            Ok(samples) => sink.push_speech(&samples, rate),
+            Ok(samples) if started => sink.push_speech(&samples, rate),
+            Ok(samples) => {
+                held.extend_from_slice(&samples);
+                if held.len() >= prebuffer {
+                    sink.push_speech(&held, rate);
+                    held = Vec::new();
+                    started = true;
+                }
+            }
             Err(e) => {
                 sink.cut_speech();
                 return Err(e);
             }
         }
+    }
+    if !held.is_empty() {
+        sink.push_speech(&held, rate);
     }
     while sink.pending_samples() > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -189,8 +208,43 @@ mod tests {
             }
         }
         fn sample_rate(&self) -> u32 {
-            24_000
+            // 20 Hz: the 200 ms pre-buffer is exactly one 4-sample chunk, so a stalled
+            // stream's first chunk still reaches the sink.
+            20
         }
+    }
+
+    #[tokio::test]
+    async fn prebuffer_holds_small_chunks_until_enough_audio() {
+        struct Chunky;
+        #[async_trait]
+        impl TtsProvider for Chunky {
+            async fn synthesize(&self, _t: &str) -> Result<BoxStream<'static, Result<Vec<f32>, TtsError>>, TtsError> {
+                // 100 Hz: pre-buffer = 20 samples; chunks of 8, then a stall.
+                let first = futures_util::stream::iter(vec![Ok(vec![1.0; 8]), Ok(vec![1.0; 8])]);
+                Ok(first.chain(futures_util::stream::pending()).boxed())
+            }
+            fn sample_rate(&self) -> u32 {
+                100
+            }
+        }
+        let sink = MockSink::default();
+        let run = speak_text(&Chunky, &sink, None, "x");
+        let _ = tokio::time::timeout(Duration::from_millis(100), run).await;
+        assert!(sink.pushed.lock().unwrap().is_empty(), "16 samples < 20: nothing played yet");
+
+        struct Short;
+        #[async_trait]
+        impl TtsProvider for Short {
+            async fn synthesize(&self, _t: &str) -> Result<BoxStream<'static, Result<Vec<f32>, TtsError>>, TtsError> {
+                Ok(futures_util::stream::iter(vec![Ok(vec![1.0; 3])]).boxed())
+            }
+            fn sample_rate(&self) -> u32 {
+                100
+            }
+        }
+        speak_text(&Short, &sink, None, "x").await.unwrap();
+        assert_eq!(sink.pushed.lock().unwrap().len(), 3, "a short stream is flushed at its end");
     }
 
     #[derive(Default)]

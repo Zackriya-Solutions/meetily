@@ -261,6 +261,36 @@ impl TranscriptsRepository {
         Ok(updated)
     }
 
+    /// Insert the spoken lines of "speak translated" into a saved meeting: speaker
+    /// "Me (translated)", the Arabic as the transcript, the English as the translation
+    /// (`translation_lang = 'en'`). Returns the number of rows inserted.
+    pub async fn insert_spoken_lines(
+        pool: &SqlitePool,
+        meeting_id: &str,
+        lines: &[crate::speak::meeting::SavedSpokenLine],
+    ) -> Result<usize, SqlxError> {
+        let mut inserted = 0;
+        for line in lines.iter().filter(|l| !l.english.trim().is_empty()) {
+            sqlx::query(
+                "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration, translation, translation_lang, translation_provider, speaker)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'en', 'speak', ?)",
+            )
+            .bind(format!("transcript-{}", Uuid::new_v4()))
+            .bind(meeting_id)
+            .bind(&line.arabic)
+            .bind(&line.timestamp)
+            .bind(line.audio_start_time)
+            .bind(line.audio_start_time)
+            .bind(0.0_f64)
+            .bind(&line.english)
+            .bind(crate::speak::session::SPEAKER_LABEL)
+            .execute(pool)
+            .await?;
+            inserted += 1;
+        }
+        Ok(inserted)
+    }
+
     /// Searches for a query string within the transcripts.
     /// It returns a list of matching transcripts with context.
     pub async fn search_transcripts(
