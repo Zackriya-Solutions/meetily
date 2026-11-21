@@ -11,11 +11,14 @@ export const ShowWidgetButton: React.FC<{ isRecording: boolean }> = ({ isRecordi
   const [visible, setVisible] = useState(true);
 
   useEffect(() => {
+    // Every recording starts with the widget shown; last recording's ✕ is gone.
+    setVisible(true);
     if (!isRecording) return;
     let cancelled = false;
     let unlisten: (() => void) | undefined;
-    listen<{ visible?: boolean }>(WIDGET_VISIBILITY_EVENT, ({ payload }) => {
-      if (!cancelled) setVisible(payload?.visible !== false);
+    listen<{ visible?: boolean; recording?: boolean }>(WIDGET_VISIBILITY_EVENT, ({ payload }) => {
+      // The recording ended (Rust is ahead of this window's recording UI): no button.
+      if (!cancelled) setVisible(payload?.recording === false || payload?.visible !== false);
     })
       .then(fn => { if (cancelled) fn(); else unlisten = fn; })
       .catch(() => {});

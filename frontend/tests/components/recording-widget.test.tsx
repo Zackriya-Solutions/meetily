@@ -14,6 +14,8 @@ function fakeDeps(over: Partial<{
   const calls: Array<[string, any?]> = [];
   const handlers = new Map<string, Handler[]>();
   const ticks: Array<() => void> = [];
+  const resizeHandlers: Array<() => void> = [];
+  const fits: number[] = [];
   let stopped = 0;
   const state = {
     clock: over.clock ?? { state: 'recording', seconds: 760.4 } as RecordingClock,
@@ -21,6 +23,7 @@ function fakeDeps(over: Partial<{
     settings: over.settings ?? { widgetEnabled: true, widgetShowTranslation: true, widgetX: 10, widgetY: 20, widgetWidth: 400 } as WidgetSettings,
     shot: over.shot ?? null,
     shotError: over.shotError ?? null,
+    windowHeight: 0,
   };
   const deps: WidgetDeps = {
     getClock: mock(async () => { calls.push(['get_recording_clock']); return state.clock; }),
@@ -40,24 +43,33 @@ function fakeDeps(over: Partial<{
       return () => handlers.set(event, (handlers.get(event) ?? []).filter(h => h !== handler));
     }),
     every: (fn: () => void) => { ticks.push(fn); return () => { stopped += 1; }; },
-    fitHeight: () => {},
+    fitHeight: (h: number) => { fits.push(h); },
     startResize: () => {},
+    windowHeight: () => state.windowHeight,
+    onWindowResize: (fn: () => void) => {
+      resizeHandlers.push(fn);
+      return () => { resizeHandlers.splice(resizeHandlers.indexOf(fn), 1); };
+    },
   };
   const fire = (event: string, payload: any) => act(() => { (handlers.get(event) ?? []).forEach(h => h(payload)); });
-  return { deps, calls, state, fire, ticks, handlers, stoppedCount: () => stopped };
+  const resize = () => act(() => { resizeHandlers.slice().forEach(fn => fn()); });
+  return { deps, calls, state, fire, ticks, handlers, fits, resize, stoppedCount: () => stopped };
 }
 
 const flush = () => act(async () => { for (let i = 0; i < 5; i++) await new Promise(res => setTimeout(res, 0)); });
 
+/** The card's measured height (react-test-renderer has no layout). */
+let cardHeight = 80;
 async function render(f: ReturnType<typeof fakeDeps>) {
   let r: any;
-  act(() => { r = create(<RecordingWidget deps={f.deps} />); });
+  const createNodeMock = () => ({ getBoundingClientRect: () => ({ height: cardHeight }) });
+  act(() => { r = create(<RecordingWidget deps={f.deps} />, { createNodeMock }); });
   await flush();
   const byLabel = (l: string) => r.root.findAll((n: any) => n.type === 'button' && n.props['aria-label'] === l)[0];
   const textOf = (n: any): string => (n.children ?? []).map((c: any) => (typeof c === 'string' ? c : textOf(c))).join('');
   const lines = () => r.root.findAll((n: any) => n.props?.['data-widget-line'] !== undefined).map((n: any) => textOf(n));
   const all = () => textOf(r.root);
-  return { r, byLabel, lines, all };
+  return { r, byLabel, lines, all, textOf };
 }
 
 const line = (sequence_id: number, text: string, translation: string | null = null) => ({ sequence_id, text, translation });
@@ -65,13 +77,11 @@ const update = (sequence_id: number, text: string, is_partial = false) => ({ seq
 
 describe('recording widget', () => {
   let f: ReturnType<typeof fakeDeps>;
-  beforeEach(() => { f = fakeDeps(); });
+  beforeEach(() => { f = fakeDeps(); cardHeight = 80; });
 
   test('shows state and duration from clock', async () => {
     const w = await render(f);
-    expect(w.byLabel('Open Meetily')).toBeDefined();
-    expect(w.all()).toContain('🔴');
-    expect(w.all()).toContain('12:40');
+    expect(w.textOf(w.byLabel('Open Meetily'))).toBe('🔴12:40');
 
     f.state.clock = { state: 'paused', seconds: 3725 };
     f.ticks.forEach(t => t());
@@ -131,13 +141,13 @@ describe('recording widget', () => {
     expect(w.lines()).toEqual([]);
     expect(w.all()).not.toContain('Live transcription is off');
     const saved = f.calls.filter(c => c[0] === 'save_widget_settings').map(c => c[1]);
-    // Only the flag changes; geometry is left to Rust.
-    expect(saved).toEqual([{ widgetEnabled: true, widgetShowTranslation: false }]);
+    // Only its own flag: the Settings switch and the geometry are never overwritten.
+    expect(saved).toEqual([{ widgetShowTranslation: false }]);
 
     await act(async () => { w.byLabel('Show translation').props.onClick(); });
     await flush();
     expect(w.lines()).toEqual(['مرحبًا بالجميع']);
-    expect(f.calls.filter(c => c[0] === 'save_widget_settings').at(-1)?.[1]).toEqual({ widgetEnabled: true, widgetShowTranslation: true });
+    expect(f.calls.filter(c => c[0] === 'save_widget_settings').at(-1)?.[1]).toEqual({ widgetShowTranslation: true });
   });
 
   test('saved setting hides the area on load', async () => {
@@ -162,11 +172,56 @@ describe('recording widget', () => {
     expect(w.all()).toContain('Screen Recording permission is needed');
   });
 
-  test('sparkle emits widget-summary-request', async () => {
-    f.state.snapshot = { lines: [line(1, 'Hello there everyone')], live_on: true, translation_on: true };
+  test('sparkle shows the main window and emits widget-summary-request', async () => {
+    f.state.snapshot = { lines: [line(1, 'Hello there everyone')], live_on: true, translation_on: true, summary_available: true };
     const w = await render(f);
+    expect(w.byLabel('Summary so far').props.disabled).toBe(false);
+    f.calls.length = 0;
     await act(async () => { w.byLabel('Summary so far').props.onClick(); });
-    expect(f.calls.filter(c => c[0] === 'emit')).toEqual([['emit', { event: 'widget-summary-request', payload: undefined }]]);
+    // The window comes back even if no listener runs in the main window.
+    expect(f.calls).toEqual([['show_main_window'], ['emit', { event: 'widget-summary-request', payload: undefined }]]);
+  });
+
+  test('sparkle is disabled with a local summary provider', async () => {
+    f.state.snapshot = { lines: [line(1, 'Hello there everyone')], live_on: true, translation_on: true, summary_available: false };
+    const w = await render(f);
+    expect(w.byLabel('Summary so far').props.disabled).toBe(true);
+    expect(w.byLabel('Summary so far').props.title).toContain('cloud summary provider');
+  });
+
+  test('the transcript lines start a window drag', async () => {
+    f.state.snapshot = { lines: [line(1, 'Hello there everyone', 'مرحبًا بالجميع')], live_on: true, translation_on: true };
+    const w = await render(f);
+    const p = w.r.root.findAll((n: any) => n.props?.['data-widget-line'] !== undefined)[0];
+    // Tauri only drags from the clicked element itself unless an ancestor says "deep".
+    let n = p;
+    while (n && n.props?.['data-tauri-drag-region'] === undefined) n = n.parent;
+    expect(n.props['data-tauri-drag-region']).toBe('deep');
+    // The width handles are outside it, so they never start a drag.
+    const handles = w.r.root.findAll((x: any) => x.props?.className?.includes?.('cursor-ew-resize'));
+    expect(handles.length).toBe(2);
+    for (const h of handles) {
+      let a = h;
+      while (a && a.props?.['data-tauri-drag-region'] !== 'deep') a = a.parent;
+      expect(a).toBeNull();
+    }
+  });
+
+  test('a window stretched taller by hand is fitted back to the card', async () => {
+    f.state.windowHeight = 80;
+    const w = await render(f);
+    expect(f.fits).toEqual([80]);
+    // Same height: nothing to do.
+    f.resize();
+    expect(f.fits).toEqual([80]);
+    // The user dragged the bottom edge: the transparent area would block clicks.
+    f.state.windowHeight = 200;
+    f.resize();
+    expect(f.fits).toEqual([80, 80]);
+    act(() => w.r.unmount());
+    f.state.windowHeight = 300;
+    f.resize();
+    expect(f.fits).toEqual([80, 80]);
   });
 
   test('x calls hide_recording_widget', async () => {

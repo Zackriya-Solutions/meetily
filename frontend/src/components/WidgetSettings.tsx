@@ -20,8 +20,9 @@ export function WidgetSettings() {
   const update = (widgetEnabled: boolean) => {
     const previous = settings;
     setSettings({ ...settings, widgetEnabled });
-    // Only the switches are sent; a position and width left out stay as stored.
-    saveWidgetSettings({ widgetEnabled, widgetShowTranslation: settings.widgetShowTranslation })
+    // Only this flag: the widget's 🌐 choice and the geometry stay as stored.
+    // Turning it off during a recording hides the widget now (Rust).
+    saveWidgetSettings({ widgetEnabled })
       .catch(error => {
         console.error('Failed to save widget settings:', error);
         setSettings(previous);

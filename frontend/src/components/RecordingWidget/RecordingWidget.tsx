@@ -8,6 +8,7 @@ import {
   applyTranscriptUpdate,
   applyTranslationChanged,
   applyTranslationUpdate,
+  clampWidgetHeight,
   defaultWidgetDeps,
   emptyWidgetLines,
   formatClock,
@@ -41,6 +42,7 @@ export function RecordingWidget({ deps: depsOverride }: { deps?: Partial<WidgetD
   const [clock, setClock] = useState<RecordingClock>({ state: 'recording', seconds: 0 });
   const [lineState, setLineState] = useState<WidgetLinesState>(emptyWidgetLines);
   const [showTranslation, setShowTranslation] = useState(true);
+  const [summaryAvailable, setSummaryAvailable] = useState(true);
   const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null);
   const [capturing, setCapturing] = useState(false);
   const cardRef = useRef<HTMLDivElement>(null);
@@ -71,7 +73,11 @@ export function RecordingWidget({ deps: depsOverride }: { deps?: Partial<WidgetD
       on<{ selection?: unknown }>('live-transcription-changed', applyLiveChanged),
       on<{ enabled?: boolean }>('live-translation-changed', applyTranslationChanged),
     ]).then(() => deps.getSnapshot())
-      .then(snapshot => { if (!disposed) setLineState(s => mergeSnapshot(s, snapshot)); })
+      .then(snapshot => {
+        if (disposed) return;
+        setLineState(s => mergeSnapshot(s, snapshot));
+        setSummaryAvailable(snapshot?.summary_available !== false);
+      })
       .catch(e => console.warn('Recording widget: snapshot unavailable', e));
 
     deps.getSettings()
@@ -92,12 +98,16 @@ export function RecordingWidget({ deps: depsOverride }: { deps?: Partial<WidgetD
 
   // Window height follows the card (translation shown/hidden, wrapped lines); only
   // changes reach the native side, not every clock tick.
+  // The window is also resizable from its edges: one stretched taller by hand is
+  // fitted back, or its transparent part would catch clicks meant for the app below.
   const lastHeight = useRef(0);
   const fit = useCallback(() => {
     const el = cardRef.current;
     if (!el) return;
     const height = Math.ceil(el.getBoundingClientRect().height);
-    if (height > 0 && height !== lastHeight.current) {
+    if (height <= 0) return;
+    const windowHeight = deps.windowHeight();
+    if (height !== lastHeight.current || (windowHeight > 0 && Math.abs(windowHeight - clampWidgetHeight(height)) > 1)) {
       lastHeight.current = height;
       deps.fitHeight(height);
     }
@@ -110,14 +120,14 @@ export function RecordingWidget({ deps: depsOverride }: { deps?: Partial<WidgetD
     observer.observe(el);
     return () => observer.disconnect();
   }, [fit]);
+  useEffect(() => deps.onWindowResize(fit), [deps, fit]);
 
   const toggleTranslation = useCallback(async () => {
     const next = !showTranslation;
     setShowTranslation(next);
     try {
-      // Re-read so the Settings switch is never overwritten; geometry stays with Rust.
-      const current = await deps.getSettings();
-      await deps.saveSettings({ widgetEnabled: current.widgetEnabled, widgetShowTranslation: next });
+      // Only this flag: the Settings switch and the geometry keep their stored values.
+      await deps.saveSettings({ widgetShowTranslation: next });
     } catch (e) {
       console.warn('Recording widget: failed to save the translation setting', e);
     }
@@ -136,8 +146,17 @@ export function RecordingWidget({ deps: depsOverride }: { deps?: Partial<WidgetD
     }
   }, [capturing, deps]);
 
-  const canSummarize = lineState.liveOn && lineState.lines.length > 0;
-  const summaryTip = canSummarize ? 'Summary so far (opens Meetily)' : 'Needs live transcript';
+  const canSummarize = summaryAvailable && lineState.liveOn && lineState.lines.length > 0;
+  const summaryTip = !summaryAvailable
+    ? 'The live summary needs a cloud summary provider'
+    : canSummarize ? 'Summary so far (opens Meetily)' : 'Needs live transcript';
+
+  // The main window runs the summary; showing it here too means it comes back
+  // even if its listener is missing.
+  const summarize = useCallback(() => {
+    void deps.showMain().catch(() => {});
+    void deps.emit(WIDGET_SUMMARY_REQUEST_EVENT).catch(() => {});
+  }, [deps]);
 
   return (
     <div ref={cardRef} className="relative select-none p-1" data-tauri-drag-region>
@@ -161,7 +180,7 @@ export function RecordingWidget({ deps: depsOverride }: { deps?: Partial<WidgetD
           <button type="button" aria-label="Take screenshot" title="Take screenshot" disabled={capturing}
             onClick={() => void capture()} className={iconBtn}>📷</button>
           <button type="button" aria-label="Summary so far" title={summaryTip} disabled={!canSummarize}
-            onClick={() => void deps.emit(WIDGET_SUMMARY_REQUEST_EVENT).catch(() => {})} className={iconBtn}>✨</button>
+            onClick={summarize} className={iconBtn}>✨</button>
           <button type="button" aria-label={showTranslation ? 'Hide translation' : 'Show translation'}
             title={showTranslation ? 'Hide translation' : 'Show translation'} aria-pressed={showTranslation}
             onClick={() => void toggleTranslation()} className={`${iconBtn} ${showTranslation ? '' : 'opacity-40'}`}>🌐</button>
@@ -170,7 +189,7 @@ export function RecordingWidget({ deps: depsOverride }: { deps?: Partial<WidgetD
         </div>
 
         {showTranslation && (
-          <div className="space-y-1 border-t border-white/10 px-3 py-2 text-[15px] leading-snug" data-tauri-drag-region>
+          <div className="space-y-1 border-t border-white/10 px-3 py-2 text-[15px] leading-snug" data-tauri-drag-region="deep">
             {shown.off ? (
               <p className="text-sm text-white/50">Live transcription is off</p>
             ) : shown.lines.length === 0 ? (

@@ -15,6 +15,11 @@ export const MAX_WIDGET_LINES = 6;
 export const MIN_WIDGET_HEIGHT = 44;
 export const MAX_WIDGET_HEIGHT = 320;
 
+/** The window height for a card of `height` points, within the native limits. */
+export function clampWidgetHeight(height: number): number {
+  return Math.min(MAX_WIDGET_HEIGHT, Math.max(MIN_WIDGET_HEIGHT, Math.ceil(height)));
+}
+
 export type ClockState = 'recording' | 'paused' | 'stopped';
 
 /** `get_recording_clock`: active seconds without pauses. */
@@ -34,6 +39,8 @@ export interface WidgetSnapshot {
   lines: WidgetLine[];
   live_on: boolean;
   translation_on: boolean;
+  /** ✨ can work: a cloud summary provider is configured (missing: assume yes). */
+  summary_available?: boolean;
 }
 
 /** `get_widget_settings` / `save_widget_settings` (camelCase wire format). */
@@ -49,8 +56,11 @@ export function getWidgetSettings(): Promise<WidgetSettings> {
   return invoke<WidgetSettings>('get_widget_settings');
 }
 
-/** Geometry left out keeps the stored position and width. */
-export function saveWidgetSettings(settings: WidgetSettings): Promise<void> {
+/** A save: fields left out keep their stored value (geometry is written by Rust). */
+export type WidgetSettingsPatch = Partial<Pick<WidgetSettings, 'widgetEnabled' | 'widgetShowTranslation'>>;
+
+/** Each caller sends only its own field, so the Settings switch and 🌐 never overwrite each other. */
+export function saveWidgetSettings(settings: WidgetSettingsPatch): Promise<void> {
   return invoke<void>('save_widget_settings', { settings });
 }
 
@@ -197,7 +207,7 @@ export interface WidgetDeps {
   getClock(): Promise<RecordingClock>;
   getSnapshot(): Promise<WidgetSnapshot>;
   getSettings(): Promise<WidgetSettings>;
-  saveSettings(settings: WidgetSettings): Promise<void>;
+  saveSettings(settings: WidgetSettingsPatch): Promise<void>;
   /** `capture_screenshot({ mode: "auto" })`; null when nothing was captured. */
   capture(): Promise<AttachmentItem | null>;
   hide(): Promise<void>;
@@ -209,6 +219,10 @@ export interface WidgetDeps {
   /** Fit the window height to the card (logical points). */
   fitHeight(height: number): void;
   startResize(direction: 'East' | 'West'): void;
+  /** Current window height (logical points). */
+  windowHeight(): number;
+  /** Called when the window is resized (also by hand, from its edges). */
+  onWindowResize(fn: () => void): Unlisten;
 }
 
 export const defaultWidgetDeps: WidgetDeps = {
@@ -226,12 +240,16 @@ export const defaultWidgetDeps: WidgetDeps = {
     return () => clearInterval(id);
   },
   fitHeight: (height) => {
-    const h = Math.min(MAX_WIDGET_HEIGHT, Math.max(MIN_WIDGET_HEIGHT, Math.ceil(height)));
-    getCurrentWindow().setSize(new LogicalSize(window.innerWidth, h))
+    getCurrentWindow().setSize(new LogicalSize(window.innerWidth, clampWidgetHeight(height)))
       .catch(e => console.warn('Recording widget: resize failed', e));
   },
   startResize: (direction) => {
     getCurrentWindow().startResizeDragging(direction)
       .catch(e => console.warn('Recording widget: resize drag failed', e));
+  },
+  windowHeight: () => window.innerHeight,
+  onWindowResize: (fn) => {
+    window.addEventListener('resize', fn);
+    return () => window.removeEventListener('resize', fn);
   },
 };
