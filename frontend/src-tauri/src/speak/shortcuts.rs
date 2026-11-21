@@ -182,7 +182,7 @@ mod imp {
         Shortcut::new(Some(Modifiers::ALT), Code::Space)
     }
 
-    fn escape() -> [Entry; 3] {
+    pub(super) fn escape() -> [Entry; 3] {
         [
             (Shortcut::new(None, Code::Escape), Action::TalkCancel, ESCAPE_LABELS[0]),
             (Shortcut::new(Some(Modifiers::ALT), Code::Escape), Action::TalkCancel, ESCAPE_LABELS[1]),
@@ -392,9 +392,17 @@ mod tests {
     }
 
     /// N-1: during an ⌥Space hold Option is down, so Esc arrives as ⌥Esc.
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     #[test]
     fn escape_cancels_with_or_without_option() {
+        use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
         assert_eq!(ESCAPE_LABELS, ["Esc", "⌥Esc", "⌥⇧Esc"]);
+        let entries = imp::escape();
+        let keys: Vec<Shortcut> = entries.iter().map(|e| e.0).collect();
+        assert!(keys.contains(&Shortcut::new(None, Code::Escape)));
+        assert!(keys.contains(&Shortcut::new(Some(Modifiers::ALT), Code::Escape)), "⌥Esc during an ⌥Space hold");
+        assert!(keys.contains(&Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::Escape)));
+        assert!(entries.iter().all(|e| e.1 == Action::TalkCancel));
     }
 
     #[test]

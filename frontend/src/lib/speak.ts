@@ -788,7 +788,7 @@ export const STICK_THRESHOLD_PX = 40;
 /**
  * Stick-to-bottom for a scrolling list: on each change of `dep` the list scrolls to the
  * end while the user is at the bottom; scrolled up, it stays put and `showLatest` turns
- * on (a "↓ Latest" pill calls `toLatest`). "At the bottom" is decided by the scroll
+ * on (a "↓ Latest" pill calls `toLatest`, an instant jump). "At the bottom" is decided by the scroll
  * handler, before new content grows the list.
  */
 export function useStickToBottom(dep: unknown) {
@@ -816,9 +816,9 @@ export function useStickToBottom(dep: unknown) {
     const el = ref.current;
     stuck.current = true;
     setShowLatest(false);
-    if (!el) return;
-    if (typeof el.scrollTo === 'function') el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-    else el.scrollTop = el.scrollHeight;
+    // Instant: a smooth scroll fires intermediate scroll events that would read as
+    // "scrolled up" and stop following mid-animation.
+    if (el) el.scrollTop = el.scrollHeight;
   }, []);
   return { ref, onScroll, showLatest, toLatest };
 }
