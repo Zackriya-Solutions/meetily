@@ -284,23 +284,46 @@ impl CloudProvider {
     /// Post-meeting `scribe_v2`: one multipart upload of a WAV file. The consent gate already
     /// ran in `new`; the key travels only in the `xi-api-key` header.
     pub async fn transcribe_file_scribe_v2(&self, wav: Vec<u8>) -> Result<TranscriptResult, TranscriptionError> {
+        let keyterms = self.keyterms.lock().map(|k| k.clone()).unwrap_or_default();
+        if keyterms.is_empty() {
+            return self.upload_scribe_v2(wav, &[]).await.map_err(|(e, _)| e);
+        }
+        match self.upload_scribe_v2(wav.clone(), &keyterms).await {
+            // Refused with the glossary (any 4xx but rate limiting): the glossary never
+            // stops transcription; this provider stops sending it.
+            Err((_, Some(status))) if (400..500).contains(&status) && status != 429 => {
+                log::warn!("ElevenLabs refused the glossary keyterms; continuing without them");
+                if let Ok(mut k) = self.keyterms.lock() {
+                    k.clear();
+                }
+                self.upload_scribe_v2(wav, &[]).await.map_err(|(e, _)| e)
+            }
+            other => other.map_err(|(e, _)| e),
+        }
+    }
+
+    /// One `scribe_v2` upload; a refusal also returns its HTTP status.
+    async fn upload_scribe_v2(
+        &self,
+        wav: Vec<u8>,
+        keyterms: &[String],
+    ) -> Result<TranscriptResult, (TranscriptionError, Option<u16>)> {
         let url = format!("{}/v1/speech-to-text", self.base_url);
         let file = reqwest::multipart::Part::bytes(wav)
             .file_name("audio.wav")
             .mime_str("audio/wav")
-            .map_err(|_| http::parse_error(self.kind))?;
+            .map_err(|_| (http::parse_error(self.kind), None))?;
         let mut form = reqwest::multipart::Form::new();
-        let keyterms = self.keyterms.lock().map(|k| k.clone()).unwrap_or_default();
         for (name, value) in elevenlabs::form_fields(&self.model, self.language)
             .into_iter()
-            .chain(elevenlabs::keyterm_fields(&keyterms))
+            .chain(elevenlabs::keyterm_fields(keyterms))
         {
             form = form.text(name, value);
         }
         form = form.part("file", file);
         // Marked sensitive: never printed by a Debug of the request (defence in depth).
         let mut key = reqwest::header::HeaderValue::from_str(&self.api_key)
-            .map_err(|_| http::status_error(self.kind, 401, None))?;
+            .map_err(|_| (http::status_error(self.kind, 401, None), None))?;
         key.set_sensitive(true);
         let started = Instant::now();
         let response = self
@@ -310,7 +333,7 @@ impl CloudProvider {
             .multipart(form)
             .send()
             .await
-            .map_err(|e| http::transport_error(self.kind, &e))?;
+            .map_err(|e| (http::transport_error(self.kind, &e), None))?;
         let status = response.status();
         perf_debug!(
             "cloud {} status={} latency_ms={}",
@@ -324,13 +347,13 @@ impl CloudProvider {
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
-            return Err(http::status_error(self.kind, status.as_u16(), retry_after.as_deref()));
+            return Err((http::status_error(self.kind, status.as_u16(), retry_after.as_deref()), Some(status.as_u16())));
         }
         let body = response
             .bytes()
             .await
-            .map_err(|e| http::transport_error(self.kind, &e))?;
-        let text = elevenlabs::parse_response(&body).ok_or_else(|| http::parse_error(self.kind))?;
+            .map_err(|e| (http::transport_error(self.kind, &e), None))?;
+        let text = elevenlabs::parse_response(&body).ok_or_else(|| (http::parse_error(self.kind), None))?;
         Ok(TranscriptResult { text, confidence: None, is_partial: false })
     }
 }
@@ -1024,6 +1047,27 @@ mod tests {
         let body = multipart_text(&reqs[1]);
         assert_eq!(body.matches("name=\"keyterms\"").count(), 2, "{body}");
         assert!(body.contains("Meetily") && body.contains("نضال"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn scribe_v2_upload_goes_on_without_refused_keyterms() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(|req: &wiremock::Request| req.body.windows(8).any(|w| w == b"keyterms"))
+            .respond_with(ResponseTemplate::new(422))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": "ok"})))
+            .mount(&server)
+            .await;
+        let p = scribe_v2_provider(&server, TranscriptLanguage::En, true).unwrap();
+        TranscriptionProvider::set_keyterms(&p, vec!["Meetily".into()]);
+        assert_eq!(p.transcribe(vec![0.0; 1600], None).await.unwrap().text, "ok");
+        assert_eq!(p.transcribe(vec![0.0; 1600], None).await.unwrap().text, "ok");
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 3, "one retry without the terms, then none sent");
+        assert!(!multipart_text(&reqs[1]).contains("keyterms") && !multipart_text(&reqs[2]).contains("keyterms"));
     }
 
     #[tokio::test]

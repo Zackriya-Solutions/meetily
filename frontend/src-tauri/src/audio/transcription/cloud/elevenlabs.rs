@@ -213,7 +213,9 @@ pub fn with_keyterms(url: &str, keyterms: &[String]) -> String {
     let mut url = url.to_string();
     for term in keyterms {
         url.push_str("&keyterms=");
-        url.extend(url::form_urlencoded::byte_serialize(term.as_bytes()));
+        // Spaces as %20 (form encoding's `+` is not read as a space by every decoder).
+        let encoded: String = url::form_urlencoded::byte_serialize(term.as_bytes()).collect();
+        url.push_str(&encoded.replace('+', "%20"));
     }
     url
 }
@@ -273,6 +275,9 @@ fn timeout_error() -> TranscriptionError {
 fn rejected_error() -> TranscriptionError {
     error("rejected")
 }
+fn is_rejected(e: &TranscriptionError) -> bool {
+    matches!(e, TranscriptionError::EngineFailed(m) if *m == format!("{PROVIDER_ID}:rejected"))
+}
 fn closed_error() -> TranscriptionError {
     error("closed")
 }
@@ -313,6 +318,8 @@ struct Connection {
     /// when the socket is dropped or retired, so no late partial of it can
     /// follow the clear that replaced it.
     partial_gate: Arc<std::sync::Mutex<bool>>,
+    /// Opened with glossary keyterms.
+    keyterms: bool,
 }
 
 /// Drop the open socket after a failure or a mismatch, with a Close frame.
@@ -471,10 +478,15 @@ impl Inner {
     async fn connect_within(&self, timeout: Duration) -> Result<Connection, Failure> {
         let keyterms = self.keyterms();
         match self.connect_with(timeout, &keyterms).await {
-            Err((_, Some(400 | 413 | 414 | 422))) if !keyterms.is_empty() => {
+            // Any refusal but rate limiting (a plan without keyterms may answer 403).
+            Err((_, Some(status))) if !keyterms.is_empty() && (400..500).contains(&status) && status != 429 => {
                 log::warn!("ElevenLabs refused the glossary keyterms; continuing without them");
                 self.keyterms_refused.store(true, Ordering::SeqCst);
                 self.connect_with(timeout, &[]).await.map_err(|(failure, _)| failure)
+            }
+            Ok(mut conn) => {
+                conn.keyterms = !keyterms.is_empty();
+                Ok(conn)
             }
             other => other.map_err(|(failure, _)| failure),
         }
@@ -554,7 +566,16 @@ impl Inner {
             show(String::new());
             let _ = tx.send(Incoming::Closed);
         });
-        Ok(Connection { sink, events, alive, reader, streamed: Vec::new(), streamed_speech: 0, partial_gate })
+        Ok(Connection {
+            sink,
+            events,
+            alive,
+            reader,
+            streamed: Vec::new(),
+            streamed_speech: 0,
+            partial_gate,
+            keyterms: false,
+        })
     }
 
     /// The open connection, reconnecting when there is none or it was closed.
@@ -782,6 +803,18 @@ impl ScribeLiveSession {
             let outcome = match inner.exchange(&mut slot, part, part_streamed).await {
                 Err(Failure::Retry(_)) if !inner.closed.load(Ordering::SeqCst) => {
                     perf_debug!("elevenlabs live: transient failure, retrying on a new socket");
+                    discard(&mut slot);
+                    inner.exchange(&mut slot, part, 0).await
+                }
+                // Rejected on a socket opened with keyterms: the glossary never stops
+                // transcription, so go on without it.
+                Err(Failure::Fail(e))
+                    if is_rejected(&e)
+                        && slot.as_ref().is_some_and(|c| c.keyterms)
+                        && !inner.closed.load(Ordering::SeqCst) =>
+                {
+                    log::warn!("ElevenLabs rejected a request with the glossary keyterms; continuing without them");
+                    inner.keyterms_refused.store(true, Ordering::SeqCst);
                     discard(&mut slot);
                     inner.exchange(&mut slot, part, 0).await
                 }
@@ -1107,7 +1140,7 @@ mod tests {
         let url = with_keyterms(&base, &["Meetily".to_string(), "نضال & co".to_string()]);
         assert_eq!(
             url,
-            format!("{base}&keyterms=Meetily&keyterms=%D9%86%D8%B6%D8%A7%D9%84+%26+co")
+            format!("{base}&keyterms=Meetily&keyterms=%D9%86%D8%B6%D8%A7%D9%84%20%26%20co")
         );
         // scribe_v2 upload: one `keyterms` form field per term.
         assert_eq!(
@@ -1133,6 +1166,34 @@ mod tests {
         let requests = mock.requests.lock().unwrap().clone();
         assert_eq!(requests.len(), 2);
         assert!(requests[0].0.contains("keyterms=") && !requests[1].0.contains("keyterms="));
+    }
+
+    #[tokio::test]
+    async fn keyterms_never_stop_live_transcription() {
+        // Any refused handshake (a plan without keyterms may answer 403) is tried once
+        // more without the terms.
+        let mock = Mock::start(vec![Script::Reject(403)], "seg").await;
+        let s = session(&mock);
+        s.set_keyterms(vec!["Meetily".into()]);
+        assert_eq!(s.transcribe_segment(&speech(1.0)).await.unwrap(), "seg1");
+        let requests = mock.requests.lock().unwrap().clone();
+        assert!(requests[0].0.contains("keyterms=") && !requests[1].0.contains("keyterms="));
+
+        // Accepted socket, then the request is rejected in-band: reconnect once without them.
+        let mock = Mock::start(vec![Script::ErrorOnCommit("invalid_request")], "seg").await;
+        let s = session(&mock);
+        s.set_keyterms(vec!["Meetily".into()]);
+        assert_eq!(s.transcribe_segment(&speech(1.0)).await.unwrap(), "seg1");
+        let requests = mock.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].0.contains("keyterms=") && !requests[1].0.contains("keyterms="));
+        // Later connections stay without them.
+        assert_eq!(s.transcribe_segment(&speech(1.0)).await.unwrap(), "seg2");
+
+        // Without terms, a rejection is still an error (nothing to drop).
+        let mock = Mock::start(vec![Script::ErrorOnCommit("invalid_request")], "seg").await;
+        assert!(session(&mock).transcribe_segment(&speech(1.0)).await.is_err());
+        assert_eq!(mock.accepted(), 1);
     }
 
     #[tokio::test]
