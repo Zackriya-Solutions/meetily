@@ -758,6 +758,10 @@ async fn stt_worker(
                     break;
                 }
                 let Ok(id) = id_rx.await else { break };
+                // Cancelled while the sentence was being created: not transcribed.
+                if talk.is_cancelled(hold) {
+                    continue;
+                }
                 let result = stt.transcribe(&pcm).await;
                 if tx.send(Msg::Transcribed { id, result, pcm }).is_err() {
                     break;
@@ -848,6 +852,13 @@ impl Actor {
                     let id = self.new_utt(UtteranceSource::Voice, String::new(), UtteranceStatus::Transcribing);
                     if let Some(u) = self.utts.get_mut(&id) {
                         u.hold = hold;
+                    }
+                    if self.talk.is_cancelled(hold) {
+                        // Its hold was cancelled after the STT worker checked: nothing of
+                        // it becomes a sentence.
+                        self.set_status(id, UtteranceStatus::Discarded);
+                        let _ = reply.send(id);
+                        continue;
                     }
                     // Reaching the session while paused, or captured before a pause since,
                     // it was said before the pause.

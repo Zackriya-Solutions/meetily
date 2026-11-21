@@ -346,6 +346,35 @@ describe('C: push to talk like voice messages', () => {
     expect(f.called('speak_talk_end').length).toBe(1);
   });
 
+  test('a hold ended by the session (Esc, ⌥Space) resets the button, also when locked', async () => {
+    const f = fakeApi({ get_speak_state: LISTENING });
+    await mount(<SpeakPanel api={f.api} variant="column" />);
+    await act(async () => { mic().props.onPointerDown(ev(100, 200)); });
+    await act(async () => { mic().props.onPointerMove(ev(100, 120)); });
+    await act(async () => { mic().props.onPointerUp(ev(100, 120)); });
+    f.fire('speak-talk', { holding: true, gen: 1 });
+    expect(byAria('Send voice message')).toBeDefined();
+    f.fire('speak-talk', { holding: false, gen: 1 });
+    expect(byAria('Send voice message')).toBeUndefined();
+    expect(all()).not.toContain('Slide to cancel');
+    // Lost pointer capture mid-press (the widget is never key, so no blur): sent.
+    await act(async () => { mic().props.onPointerDown(ev(100, 100)); });
+    await act(async () => { mic().props.onLostPointerCapture(ev(100, 100)); });
+    expect(f.called('speak_talk_end').length).toBe(1);
+  });
+
+  test('an expanded widget card scrolls its text, the buttons stay', async () => {
+    const long = 'كلمة '.repeat(80);
+    const f = fakeApi({ get_speak_state: LISTENING });
+    await mount(<RecordingWidget deps={widgetDeps(f)} />);
+    f.fire('speak-utterance', utt(1, { said: long, heard: 'word '.repeat(80), back: long }));
+    await act(async () => { byAria('Show the whole sentence').props.onClick(); });
+    const box = root().findAll(n => typeof n.type === 'string' && n.props['data-card-text'] !== undefined)[0];
+    expect(String(box.props.className)).toContain('overflow-y-auto');
+    expect(String(box.props.className)).toMatch(/max-h-/);
+    expect(button('✓ Send')).toBeDefined();
+  });
+
   test('an interrupted press (pointer cancel) never leaves the microphone open', async () => {
     const f = fakeApi({ get_speak_state: LISTENING });
     await mount(<SpeakPanel api={f.api} variant="column" />);

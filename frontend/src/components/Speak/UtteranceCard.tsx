@@ -91,6 +91,9 @@ export function UtteranceCard({ utterance: u, actions, compact = false, onEdit, 
       data-utterance={u.id}
       className={`rounded-lg border bg-white ${compact ? 'space-y-1 p-2.5' : 'space-y-1.5 p-3'} ${highlighted ? 'border-blue-300' : 'border-gray-200'}`}
     >
+      {/* Expanded in the widget: the text scrolls inside a bounded box, so the buttons
+          below always fit the window (I-2). */}
+      <div data-card-text="" className={compact && expanded ? 'max-h-44 space-y-1 overflow-y-auto' : 'contents'}>
       {u.said.trim() !== '' && (
         <p dir="rtl" className={`${text} text-gray-900${clamp}`} title={clamp ? u.said : undefined}>
           <span className={`${tag} ml-1 text-gray-500`}>قلتَ</span> {u.said}
@@ -106,6 +109,7 @@ export function UtteranceCard({ utterance: u, actions, compact = false, onEdit, 
           <span className={`${tag} ml-1`}>عكسية</span> {u.back}
         </p>
       )}
+      </div>
       {long && (
         <button type="button" aria-label={expanded ? 'Show less' : 'Show the whole sentence'}
           className={`${tag} text-blue-700 hover:underline`} onMouseDown={keepFocus}

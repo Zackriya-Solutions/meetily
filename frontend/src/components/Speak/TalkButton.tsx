@@ -75,6 +75,17 @@ export function TalkButton({ speak, compact = false }: Props) {
   const end = () => { if (phaseRef.current !== 'idle') { setPhase('idle'); setDragX(0); void speak.talkEnd(); } };
   const cancel = () => { if (phaseRef.current !== 'idle') { setPhase('idle'); setDragX(0); void speak.talkCancel(); } };
 
+  // The session ended the hold (Esc, ⌥Space released, a pause): the button follows,
+  // also when locked (talking into a closed gate would be lost).
+  const wasHolding = useRef(false);
+  useEffect(() => {
+    if (wasHolding.current && !speak.holding && phaseRef.current !== 'idle') {
+      phaseRef.current = 'idle';
+      setPhaseState('idle');
+      setDragX(0);
+    }
+    wasHolding.current = speak.holding;
+  }, [speak.holding]);
   // A hold from ⌥Space: its timer starts now.
   useEffect(() => { if (speak.holding && phaseRef.current === 'idle') setSince(speakClock.now()); }, [speak.holding]);
   // The session stopped or paused: no hold is left open here.
@@ -110,6 +121,9 @@ export function TalkButton({ speak, compact = false }: Props) {
   };
   const onPointerUp = () => { if (phaseRef.current === 'holding') end(); };
   const onPointerCancel = () => { if (phaseRef.current === 'holding') cancel(); };
+  // Capture lost mid-press (the widget is never key, so it gets no blur): the press is
+  // over, send what was said. A locked hold keeps going.
+  const onLostPointerCapture = () => { if (phaseRef.current === 'holding') end(); };
 
   const active = phase !== 'idle' || remote;
   const micSize = compact ? 'h-9 w-9 text-base' : 'h-12 w-12 text-xl';
@@ -153,6 +167,7 @@ export function TalkButton({ speak, compact = false }: Props) {
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
         onPointerCancel={onPointerCancel}
+        onLostPointerCapture={onLostPointerCapture}
         style={{ touchAction: 'none' }}
         className={`flex shrink-0 select-none items-center justify-center rounded-full ${micSize} ${
           active ? 'scale-110 bg-red-500 text-white' : 'bg-gray-900 text-white hover:bg-gray-800'

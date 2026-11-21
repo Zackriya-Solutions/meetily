@@ -31,8 +31,11 @@ export default function SettingsPage() {
 
   // Animation state for tabs
   // "Open settings" from a voice ID error lands on the Speak translated tab.
-  const [activeTab, setActiveTab] = useState(() => (consumeSpeakSettingsTabRequest() ? 'speak' : 'general'));
-  useEffect(() => onSpeakSettingsRequest(() => { if (consumeSpeakSettingsTabRequest()) setActiveTab('speak'); }), []);
+  const [activeTab, setActiveTab] = useState('general');
+  useEffect(() => {
+    if (consumeSpeakSettingsTabRequest()) setActiveTab('speak');
+    return onSpeakSettingsRequest(() => { if (consumeSpeakSettingsTabRequest()) setActiveTab('speak'); });
+  }, []);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const [underlineStyle, setUnderlineStyle] = useState({ left: 0, width: 0 });
 
