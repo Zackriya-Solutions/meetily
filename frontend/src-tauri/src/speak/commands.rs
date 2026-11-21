@@ -56,8 +56,9 @@ pub async fn save_speak_settings<R: Runtime>(
     let _ = app.emit("speak-settings-changed", &settings);
     if settings.enabled {
         shortcuts::register_toggle(&app);
-        shortcuts::set_talk_key(&app, settings.push_to_talk());
-        if let Some(session) = current_session(&app).await {
+        let session = current_session(&app).await;
+        shortcuts::set_talk_key(&app, shortcuts::talk_key_wanted(true, settings.push_to_talk(), session.is_some()));
+        if let Some(session) = session {
             let _ = session.configure(session_config(&settings)).await;
         }
     } else {
@@ -202,6 +203,8 @@ pub fn session_config(s: &SpeakSettings) -> SessionConfig {
         other_voice_timeout: super::session::OTHER_VOICE_TIMEOUT,
         push_to_talk: s.push_to_talk(),
         also_speak_english: s.also_speak_english,
+        hold_timeout: super::session::HOLD_TIMEOUT,
+        locked_hold_timeout: super::session::LOCKED_HOLD_TIMEOUT,
     }
 }
 
@@ -402,11 +405,12 @@ fn follow_hold_escape<R: Runtime>(app: &AppHandle<R>, mut holding: tokio::sync::
     });
 }
 
-/// ⌥Space follows the saved listening mode (enabled + push to talk).
+/// ⌥Space follows the saved listening mode while a session runs.
 async fn refresh_talk_key<R: Runtime>(app: &AppHandle<R>) {
     let Some(state) = app.try_state::<crate::state::AppState>() else { return };
+    let running = current_session(app).await.is_some();
     if let Ok(s) = settings::load_speak_settings(state.db_manager.pool()).await {
-        shortcuts::set_talk_key(app, s.enabled && s.push_to_talk());
+        shortcuts::set_talk_key(app, shortcuts::talk_key_wanted(s.enabled, s.push_to_talk(), running));
     }
 }
 
@@ -439,6 +443,7 @@ fn follow_device_faults<R: Runtime>(
         drop(running);
         shortcuts::set_review(&app, false);
         shortcuts::set_escape(&app, false);
+        shortcuts::set_talk_key(&app, false);
         crate::widget::on_speak_ended(&app);
     });
 }
@@ -454,6 +459,7 @@ pub async fn stop<R: Runtime>(app: &AppHandle<R>) {
     }
     shortcuts::set_review(app, false);
     shortcuts::set_escape(app, false);
+    shortcuts::set_talk_key(app, false);
 }
 
 /// ⌥⇧S: off -> start, listening -> pause, paused -> resume.
@@ -485,22 +491,29 @@ pub async fn speak_stop<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     Ok(())
 }
 
-/// Push to talk: the button (or ⌥Space) is pressed.
+/// Push to talk: the button is pressed. Returns the hold's number (end and cancel
+/// name it, so they never act on another hold).
 #[tauri::command]
-pub async fn speak_talk_start<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+pub async fn speak_talk_start<R: Runtime>(app: AppHandle<R>) -> Result<u64, String> {
     with_session(&app, |s| async move { s.talk_start().await }).await
 }
 
-/// Released (or Send while locked): what was said goes to translation at once.
+/// Released (or Send while locked): what was said in hold `gen` goes to translation.
 #[tauri::command]
-pub async fn speak_talk_end<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
-    with_session(&app, |s| async move { s.talk_end().await }).await
+pub async fn speak_talk_end<R: Runtime>(app: AppHandle<R>, gen: Option<u64>) -> Result<(), String> {
+    with_session(&app, |s| async move { s.talk_end(gen).await }).await
 }
 
-/// Slide to cancel (or Cancel while locked): nothing of this hold is sent.
+/// Slide to cancel (or Cancel while locked): nothing of hold `gen` is sent.
 #[tauri::command]
-pub async fn speak_talk_cancel<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
-    with_session(&app, |s| async move { s.talk_cancel().await }).await
+pub async fn speak_talk_cancel<R: Runtime>(app: AppHandle<R>, gen: Option<u64>) -> Result<(), String> {
+    with_session(&app, |s| async move { s.talk_cancel(gen).await }).await
+}
+
+/// Hold `gen` was locked (hands-free): its safety timeout becomes the longer one.
+#[tauri::command]
+pub async fn speak_talk_lock<R: Runtime>(app: AppHandle<R>, gen: u64) -> Result<(), String> {
+    with_session(&app, |s| async move { s.talk_lock(gen).await }).await
 }
 
 #[tauri::command]

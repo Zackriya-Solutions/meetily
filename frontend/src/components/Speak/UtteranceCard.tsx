@@ -94,7 +94,7 @@ export function UtteranceCard({ utterance: u, actions, compact = false, onEdit, 
     >
       {/* Expanded in the widget: the text scrolls inside a bounded box, so the buttons
           below always fit the window (I-2). */}
-      <div data-card-text="" className={compact && expanded ? 'max-h-44 space-y-1 overflow-y-auto' : 'contents'}>
+      <div data-card-text="" className={compact ? (expanded ? 'max-h-44 space-y-1 overflow-y-auto' : 'space-y-1') : 'space-y-1.5'}>
       {u.said.trim() !== '' && (
         <p dir="rtl" className={`${text} text-gray-900${clamp}`} title={clamp ? u.said : undefined}>
           <span className={`${tag} ml-1 text-gray-500`}>قلتَ</span> {u.said}

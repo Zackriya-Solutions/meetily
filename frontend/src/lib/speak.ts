@@ -408,10 +408,14 @@ export interface SpeakController {
   partial: string;
   /** Push to talk: a hold is in progress (from the button or ⌥Space). */
   holding: boolean;
-  /** Push to talk: press, release (send) and slide to cancel. */
-  talkStart(): Promise<void>;
-  talkEnd(): Promise<void>;
-  talkCancel(): Promise<void>;
+  /** The last hold the session ended (Esc, ⌥Space, a pause, the safety timeout). */
+  talkEnded: { gen: number; n: number } | null;
+  /** Push to talk: press (resolves to the hold's number, null when refused). */
+  talkStart(): Promise<number | null>;
+  /** Release (send) / slide to cancel / lock: always for one hold, by its number. */
+  talkEnd(gen: number): Promise<void>;
+  talkCancel(gen: number): Promise<void>;
+  talkLock(gen: number): Promise<void>;
   /** Start, or resume when paused. */
   start(): Promise<void>;
   pause(): Promise<void>;
@@ -445,6 +449,7 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
   const levelStore = levelStoreRef.current;
   const [partial, setPartial] = useState('');
   const [holding, setHolding] = useState(false);
+  const [talkEnded, setTalkEnded] = useState<{ gen: number; n: number } | null>(null);
   const stateRef = useRef<SpeakStateName>('off');
   // A state event already received is newer than the snapshot read after subscribing.
   const stateEventSeen = useRef(false);
@@ -496,7 +501,11 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
           out: Math.min(1, Math.max(0, Number(l?.out) || 0)),
         });
       }),
-      on<{ holding?: boolean }>(SPEAK_TALK_EVENT, p => setHolding(p?.holding === true)),
+      on<{ holding?: boolean; gen?: number }>(SPEAK_TALK_EVENT, p => {
+        setHolding(p?.holding === true);
+        const gen = p?.gen;
+        if (p?.holding !== true && typeof gen === 'number') setTalkEnded(e => ({ gen, n: (e?.n ?? 0) + 1 }));
+      }),
       on<{ text?: string }>(SPEAK_PARTIAL_EVENT, p => {
         if (stateRef.current === 'listening' || !p?.text) setPartial((p?.text ?? '').trim());
       }),
@@ -549,10 +558,22 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
   }, [api, settings]);
 
   return {
-    settings, state, utterances, cost, error, levelStore, partial, holding,
-    talkStart: () => act('speak_talk_start'),
-    talkEnd: () => act('speak_talk_end'),
-    talkCancel: () => act('speak_talk_cancel'),
+    settings, state, utterances, cost, error, levelStore, partial, holding, talkEnded,
+    talkStart: async () => {
+      try {
+        const gen = await api.invoke<number>('speak_talk_start');
+        setError(null);
+        return typeof gen === 'number' ? gen : null;
+      } catch (e) {
+        const message = errorText(e);
+        setError(message);
+        onErrorRef.current?.(message);
+        return null;
+      }
+    },
+    talkEnd: gen => act('speak_talk_end', { gen }),
+    talkCancel: gen => act('speak_talk_cancel', { gen }),
+    talkLock: gen => act('speak_talk_lock', { gen }),
     start: () => act('speak_start'),
     pause: () => act('speak_pause'),
     stopAudio: () => act('speak_stop_audio'),

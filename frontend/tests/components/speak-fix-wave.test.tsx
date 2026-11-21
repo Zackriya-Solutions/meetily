@@ -38,6 +38,8 @@ function fakeApi(over: Record<string, unknown> = {}) {
     get_speak_settings: SETTINGS,
     get_speak_state: { state: 'off', utterances: [], cost: { sttSeconds: 0, ttsChars: 0 } },
     is_recording_widget_visible: true,
+    // A hold's number (end and cancel name it).
+    speak_talk_start: (() => { let g = 0; return () => ++g; })(),
     ...over,
   };
   const api: SpeakApi = {
@@ -357,10 +359,13 @@ describe('C: push to talk like voice messages', () => {
     f.fire('speak-talk', { holding: false, gen: 1 });
     expect(byAria('Send voice message')).toBeUndefined();
     expect(all()).not.toContain('Slide to cancel');
-    // Lost pointer capture mid-press (the widget is never key, so no blur): sent.
+    // Lost pointer capture mid-press (the widget is never key, so no blur): cancelled
+    // (ruling after the re-review: nothing unintended is sent).
     await act(async () => { mic().props.onPointerDown(ev(100, 100)); });
     await act(async () => { mic().props.onLostPointerCapture(ev(100, 100)); });
-    expect(f.called('speak_talk_end').length).toBe(1);
+    await flush();
+    expect(f.called('speak_talk_end').length).toBe(0);
+    expect(f.called('speak_talk_cancel').length).toBe(1);
   });
 
   test('an expanded widget card scrolls its text, the buttons stay', async () => {

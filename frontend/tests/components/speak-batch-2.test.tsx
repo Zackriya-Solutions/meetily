@@ -187,3 +187,81 @@ describe('the card list follows the latest sentence', () => {
     void speakClock;
   });
 });
+
+describe('push to talk holds are ordered and always end (re-review N-2, rulings)', () => {
+  const ev = (x: number, y: number) => ({
+    preventDefault: () => {}, clientX: x, clientY: y, pointerId: 1,
+    currentTarget: { setPointerCapture: () => {}, releasePointerCapture: () => {} },
+  });
+  const mic = () => byAria('Hold to talk')[0];
+  const talkApi = (over: Record<string, unknown> = {}) => {
+    let gen = 0;
+    return fakeApi({ speak_talk_start: () => ++gen, ...over });
+  };
+
+  test('end and cancel name their hold; a release before the start answered still ends that hold', async () => {
+    let answer: (g: number) => void = () => {};
+    const f = talkApi({ speak_talk_start: () => new Promise<number>(r => { answer = r; }) });
+    await mount(<SpeakPanel api={f.api} variant="column" />);
+    await act(async () => { mic().props.onPointerDown(ev(100, 100)); });
+    await act(async () => { mic().props.onPointerUp(ev(100, 100)); });
+    expect(f.called('speak_talk_end').length).toBe(0);
+    await act(async () => { answer(7); });
+    await flush();
+    expect(f.called('speak_talk_end').map(c => c[1])).toEqual([{ gen: 7 }]);
+  });
+
+  test("another hold's end does not reset the button", async () => {
+    const f = talkApi();
+    await mount(<SpeakPanel api={f.api} variant="column" />);
+    await act(async () => { mic().props.onPointerDown(ev(100, 100)); });
+    await flush();
+    await act(async () => { mic().props.onPointerUp(ev(100, 100)); });
+    await flush();
+    // Pressed again before hold 1's end arrived.
+    await act(async () => { mic().props.onPointerDown(ev(100, 100)); });
+    await flush();
+    await f.fire('speak-talk', { holding: true, gen: 1 });
+    await f.fire('speak-talk', { holding: false, gen: 1 });
+    await f.fire('speak-talk', { holding: true, gen: 2 });
+    expect(all()).toContain('Slide to cancel');
+    await act(async () => { mic().props.onPointerUp(ev(100, 100)); });
+    await flush();
+    expect(f.called('speak_talk_end').map(c => c[1])).toEqual([{ gen: 1 }, { gen: 2 }]);
+    // Its own end (Esc, a pause) does.
+    await act(async () => { mic().props.onPointerDown(ev(100, 100)); });
+    await flush();
+    await f.fire('speak-talk', { holding: true, gen: 3 });
+    await f.fire('speak-talk', { holding: false, gen: 3 });
+    expect(all()).not.toContain('Slide to cancel');
+  });
+
+  test('lost pointer capture or a window blur mid-press cancels (nothing is sent)', async () => {
+    const f = talkApi();
+    await mount(<SpeakPanel api={f.api} variant="column" />);
+    await act(async () => { mic().props.onPointerDown(ev(100, 100)); });
+    await flush();
+    await act(async () => { mic().props.onLostPointerCapture(ev(100, 100)); });
+    await flush();
+    expect(f.called('speak_talk_end').length).toBe(0);
+    expect(f.called('speak_talk_cancel').map(c => c[1])).toEqual([{ gen: 1 }]);
+  });
+
+  test('locking tells the session (longer safety timeout)', async () => {
+    const f = talkApi();
+    await mount(<SpeakPanel api={f.api} variant="column" />);
+    await act(async () => { mic().props.onPointerDown(ev(100, 200)); });
+    await flush();
+    await act(async () => { mic().props.onPointerMove(ev(100, 120)); });
+    await flush();
+    expect(f.called('speak_talk_lock').map(c => c[1])).toEqual([{ gen: 1 }]);
+  });
+
+  test('card lines keep their spacing (column and widget)', async () => {
+    await mount(<UtteranceCard utterance={utt(1, { back: 'عكس' })} actions={actions} />);
+    const box = () => root().findAll(n => typeof n.type === 'string' && n.props['data-card-text'] !== undefined)[0];
+    expect(String(box().props.className)).toContain('space-y-1.5');
+    await act(async () => { renderer!.update(<UtteranceCard compact utterance={utt(1, { back: 'عكس' })} actions={actions} />); });
+    expect(String(box().props.className)).toContain('space-y-1');
+  });
+});

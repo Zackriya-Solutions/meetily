@@ -44,6 +44,10 @@ pub const NOTICE_SENTENCE_FAILED: &str = "sentence-failed";
 /// An English voice sentence (maybe another participant on open speakers) nobody sent
 /// or edited is discarded after this long.
 pub const OTHER_VOICE_TIMEOUT: Duration = Duration::from_secs(60);
+/// A push-to-talk hold nobody ended is cancelled (never sent) after this long…
+pub const HOLD_TIMEOUT: Duration = Duration::from_secs(90);
+/// …or this long once locked (hands-free).
+pub const LOCKED_HOLD_TIMEOUT: Duration = Duration::from_secs(300);
 /// A spoken line saved with the recording in progress, for the live meeting transcript
 /// (display only): `{ session, id, arabic, english, audio_start_time }`. A re-save (an
 /// accepted addition) carries the same `(session, id)`.
@@ -383,6 +387,9 @@ pub struct SessionConfig {
     /// Always listening: keep English voice sentences (flagged "maybe another
     /// participant"); off, they are dropped.
     pub also_speak_english: bool,
+    /// See `HOLD_TIMEOUT` / `LOCKED_HOLD_TIMEOUT` (shorter in tests).
+    pub hold_timeout: Duration,
+    pub locked_hold_timeout: Duration,
 }
 
 pub struct SessionDeps {
@@ -435,8 +442,10 @@ enum Command {
     Snapshot,
     Configure(SessionConfig),
     TalkStart,
-    TalkEnd,
-    TalkCancel,
+    /// The hold to end or cancel (None: the one in progress).
+    TalkEnd(Option<u64>),
+    TalkCancel(Option<u64>),
+    TalkLock(u64),
     Shutdown(Option<String>),
 }
 
@@ -458,6 +467,8 @@ enum Msg {
     Queue(QueueEvent),
     /// An English voice sentence waited `other_voice_timeout` (since that instant).
     ExpireOther { id: u64, since: Instant },
+    /// A hold's safety timer fired.
+    HoldTimeout(u64),
 }
 
 const ERR_NOT_RUNNING: &str = "Speak translated is not running.";
@@ -551,6 +562,7 @@ impl SpeakSession {
             side_tasks,
             talk: talk.clone(),
             hold: None,
+            hold_deadline: None,
             holding_tx,
         };
         actor.output.set_source(OutputSource::Silence);
@@ -591,17 +603,26 @@ impl SpeakSession {
         self.talk.read()
     }
 
-    /// Push to talk: start a hold (a second start during a hold is the same hold).
-    pub async fn talk_start(&self) -> Result<(), String> {
-        self.unit(Command::TalkStart).await
+    /// Push to talk: starts a hold (a second start during a hold is the same hold).
+    /// Returns its number.
+    pub async fn talk_start(&self) -> Result<u64, String> {
+        match self.call(Command::TalkStart).await? {
+            Reply::Id(gen) => Ok(gen),
+            _ => Err(ERR_NOT_RUNNING.to_string()),
+        }
     }
-    /// Release: what was said goes to translation at once.
-    pub async fn talk_end(&self) -> Result<(), String> {
-        self.unit(Command::TalkEnd).await
+    /// Release: hold `gen` (None: the one in progress) goes to translation at once;
+    /// another hold is left alone.
+    pub async fn talk_end(&self, gen: Option<u64>) -> Result<(), String> {
+        self.unit(Command::TalkEnd(gen)).await
     }
-    /// Slide to cancel: nothing of this hold becomes a sentence.
-    pub async fn talk_cancel(&self) -> Result<(), String> {
-        self.unit(Command::TalkCancel).await
+    /// Slide to cancel: nothing of hold `gen` (None: the one in progress) is sent.
+    pub async fn talk_cancel(&self, gen: Option<u64>) -> Result<(), String> {
+        self.unit(Command::TalkCancel(gen)).await
+    }
+    /// Hold `gen` was locked (hands-free): the longer safety timeout applies.
+    pub async fn talk_lock(&self, gen: u64) -> Result<(), String> {
+        self.unit(Command::TalkLock(gen)).await
     }
 
     pub fn is_paused(&self) -> bool {
@@ -845,6 +866,8 @@ struct Actor {
     talk: Arc<TalkFlags>,
     /// The hold in progress (push to talk).
     hold: Option<u64>,
+    /// When the hold in progress is cancelled if nobody ended it.
+    hold_deadline: Option<Instant>,
     holding_tx: watch::Sender<bool>,
 }
 
@@ -888,6 +911,7 @@ impl Actor {
                 Msg::Enriched { id, epoch, items } => self.on_enriched(id, epoch, items),
                 Msg::Queue(e) => self.on_queue(e),
                 Msg::ExpireOther { id, since } => self.expire_other(id, since),
+                Msg::HoldTimeout(gen) => self.hold_timeout(gen),
             }
         }
     }
@@ -1474,10 +1498,29 @@ impl Actor {
         self.events.emit_json(TALK_EVENT, serde_json::json!({ "holding": st.holding, "gen": st.gen }));
     }
 
+    /// Hold `gen` is cancelled at `after` unless it ended (or moved its deadline).
+    fn arm_hold_timer(&mut self, gen: u64, after: Duration) {
+        self.hold_deadline = Some(Instant::now() + after);
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            let _ = tx.send(Msg::HoldTimeout(gen));
+        });
+    }
+
+    fn hold_timeout(&mut self, gen: u64) {
+        if self.hold != Some(gen) || self.hold_deadline.is_some_and(|d| Instant::now() < d) {
+            return;
+        }
+        self.cancel_hold();
+        self.notice("The hold was cancelled because it went on too long. Nothing of it was sent.");
+    }
+
     /// Slide to cancel (or a pause during a hold): the hold's sentences are discarded
     /// and its audio still on the way never reaches STT.
     fn cancel_hold(&mut self) {
         let Some(gen) = self.hold.take() else { return };
+        self.hold_deadline = None;
         self.talk.cancel(gen);
         let ids: Vec<u64> = self.utts.values().filter(|u| u.hold == gen).map(|u| u.u.id).collect();
         for id in ids {
@@ -1700,23 +1743,38 @@ impl Actor {
                 if self.state != RunState::Listening {
                     return Err("Resume speaking first.".to_string());
                 }
-                if self.hold.is_none() {
-                    let gen = self.talk.start();
-                    self.hold = Some(gen);
-                    self.emit_talk();
+                if let Some(gen) = self.hold {
+                    return Ok(Reply::Id(gen));
                 }
+                let gen = self.talk.start();
+                self.hold = Some(gen);
+                self.arm_hold_timer(gen, self.config.hold_timeout);
+                self.emit_talk();
+                return Ok(Reply::Id(gen));
             }
-            Command::TalkEnd => {
-                if self.hold.take().is_some() {
+            Command::TalkEnd(gen) => {
+                if self.hold.is_some() && gen.is_none_or(|g| self.hold == Some(g)) {
+                    self.hold = None;
+                    self.hold_deadline = None;
                     self.talk.end();
                     self.emit_talk();
                     self.release_auto();
                 }
             }
-            Command::TalkCancel => self.cancel_hold(),
+            Command::TalkCancel(gen) => {
+                if gen.is_none_or(|g| self.hold == Some(g)) {
+                    self.cancel_hold();
+                }
+            }
+            Command::TalkLock(gen) => {
+                if self.hold == Some(gen) {
+                    self.arm_hold_timer(gen, self.config.locked_hold_timeout);
+                }
+            }
             Command::Configure(config) => {
                 self.talk.ptt.store(config.push_to_talk, Ordering::SeqCst);
                 if !config.push_to_talk && self.hold.take().is_some() {
+                    self.hold_deadline = None;
                     // Always listening from now on: the hold simply ends.
                     self.talk.end();
                     self.emit_talk();
@@ -1937,6 +1995,8 @@ mod tests {
             // fallback); the push to talk and English-drop tests set their own.
             push_to_talk: false,
             also_speak_english: true,
+            hold_timeout: HOLD_TIMEOUT,
+            locked_hold_timeout: LOCKED_HOLD_TIMEOUT,
         }
     }
 
@@ -2873,7 +2933,7 @@ mod tests {
         wait_for(&h, 1, "translated", |u| u.heard.is_some()).await;
         settle().await;
         assert!(tts_calls(&h).is_empty(), "nothing of a hold is spoken before its release");
-        h.session.talk_end().await.unwrap();
+        h.session.talk_end(None).await.unwrap();
         assert!(!h.session.talk_state().holding);
         wait_status(&h, 1, UtteranceStatus::Spoken).await;
         assert_eq!(talk_events(&h), vec![true, false]);
@@ -2884,7 +2944,7 @@ mod tests {
         assert!(g2 > g);
         h.session.capture_event_in_hold(CaptureEvent::Segment(vec![0.2; 1600]), g2);
         wait_for(&h, 2, "transcribed", |u| u.status != UtteranceStatus::Transcribing).await;
-        h.session.talk_cancel().await.unwrap();
+        h.session.talk_cancel(None).await.unwrap();
         wait_status(&h, 2, UtteranceStatus::Discarded).await;
         assert_eq!(h.session.talk_state().cancelled_gen, g2);
         let sent = h.stt.segments.lock().unwrap().len();
@@ -2912,8 +2972,66 @@ mod tests {
         assert_eq!(h.session.talk_state().cancelled_gen, h.session.talk_state().gen);
         // End and cancel without a hold are harmless.
         h.session.resume().await.unwrap();
-        h.session.talk_end().await.unwrap();
-        h.session.talk_cancel().await.unwrap();
+        h.session.talk_end(None).await.unwrap();
+        h.session.talk_cancel(None).await.unwrap();
+    }
+
+    /// N-2: end and cancel act only on their own hold; a stale end of an earlier hold
+    /// leaves the new one open, and an end without a number ends whatever is held.
+    #[tokio::test]
+    async fn talk_end_and_cancel_are_bound_to_their_hold() {
+        let meeting = Arc::new(MockMeeting::default());
+        let h = harness_with(ptt("review"), MockTranslator::default(), meeting);
+        let g1 = h.session.talk_start().await.unwrap();
+        h.session.talk_end(Some(g1)).await.unwrap();
+        let g2 = h.session.talk_start().await.unwrap();
+        assert!(g2 > g1);
+        h.session.talk_end(Some(g1)).await.unwrap();
+        h.session.talk_cancel(Some(g1)).await.unwrap();
+        assert!(h.session.talk_state().holding, "an earlier hold's end or cancel does not touch this one");
+        assert_eq!(h.session.talk_start().await.unwrap(), g2, "a repeat press is the same hold");
+        h.session.talk_cancel(Some(g2)).await.unwrap();
+        assert!(!h.session.talk_state().holding);
+        let g3 = h.session.talk_start().await.unwrap();
+        h.session.talk_end(None).await.unwrap();
+        assert!(!h.session.talk_state().holding, "no number: the hold in progress");
+        let events: Vec<serde_json::Value> =
+            h.events.0.lock().unwrap().iter().filter(|(e, _)| e == TALK_EVENT).map(|(_, p)| p.clone()).collect();
+        assert_eq!(events.last().unwrap()["gen"], g3);
+        assert_eq!(events.last().unwrap()["holding"], false);
+    }
+
+    /// N-2: a hold nobody ends is cancelled (never sent) after the safety timeout, longer
+    /// once locked, with a notice.
+    #[tokio::test]
+    async fn a_forgotten_hold_is_cancelled_with_a_notice() {
+        let meeting = Arc::new(MockMeeting::default());
+        let cfg = SessionConfig {
+            hold_timeout: Duration::from_millis(150),
+            locked_hold_timeout: Duration::from_millis(600),
+            ..ptt("auto")
+        };
+        let h = harness_with(cfg, MockTranslator::default(), meeting);
+        let g = h.session.talk_start().await.unwrap();
+        h.session.capture_event_in_hold(CaptureEvent::Segment(vec![0.2; 1600]), g);
+        wait_for(&h, 1, "translated", |u| u.heard.is_some()).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!h.session.talk_state().holding);
+        assert_eq!(h.session.talk_state().cancelled_gen, g, "cancelled, not sent");
+        wait_status(&h, 1, UtteranceStatus::Discarded).await;
+        assert!(tts_calls(&h).is_empty());
+        let notices: Vec<String> = h.events.0.lock().unwrap().iter()
+            .filter(|(e, _)| e == NOTICE_EVENT).map(|(_, p)| p["message"].as_str().unwrap_or("").to_string()).collect();
+        assert!(notices.iter().any(|m| m.contains("cancelled")), "{notices:?}");
+
+        // Locked: the longer limit.
+        let g = h.session.talk_start().await.unwrap();
+        h.session.talk_lock(g).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(h.session.talk_state().holding, "a locked hold lasts longer");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!h.session.talk_state().holding);
+        assert_eq!(h.session.talk_state().cancelled_gen, g);
     }
 
     /// D: always listening drops English voice sentences (the user speaks Arabic) unless
@@ -2936,7 +3054,7 @@ mod tests {
         h.session.talk_start().await.unwrap();
         let g = h.session.talk_state().gen;
         h.session.capture_event_in_hold(CaptureEvent::Segment(vec![0.2; 1600]), g);
-        h.session.talk_end().await.unwrap();
+        h.session.talk_end(None).await.unwrap();
         let u = wait_status(&h, 1, UtteranceStatus::PendingReview).await;
         assert!(!u.maybe_other, "held by the user: their own English");
     }
@@ -2956,7 +3074,7 @@ mod tests {
         h.session.talk_start().await.unwrap();
         let g = h.session.talk_state().gen;
         h.session.capture_event_in_hold(CaptureEvent::Segment(vec![0.2; 1600]), g);
-        h.session.talk_end().await.unwrap();
+        h.session.talk_end(None).await.unwrap();
         wait_status(&h, 1, UtteranceStatus::PendingReview).await;
 
         let h = harness_gated(config("review", "correct"), false);

@@ -977,6 +977,7 @@ pub fn run() {
             speak::commands::speak_talk_start,
             speak::commands::speak_talk_end,
             speak::commands::speak_talk_cancel,
+            speak::commands::speak_talk_lock,
             speak::meeting::get_live_spoken_lines,
             speak::commands::speak_pause,
             speak::commands::speak_stop,

@@ -72,28 +72,43 @@ export function TalkButton({ speak, compact = false }: Props) {
   const enabled = speak.state === 'listening';
   const remote = speak.holding && phase === 'idle';
 
-  const end = () => { if (phaseRef.current !== 'idle') { setPhase('idle'); setDragX(0); void speak.talkEnd(); } };
-  const cancel = () => { if (phaseRef.current !== 'idle') { setPhase('idle'); setDragX(0); void speak.talkCancel(); } };
+  // This button's hold: its number once the session answered the press. End, cancel and
+  // lock wait for it, so they always reach that hold, in order, never another (N-2).
+  const holdRef = useRef<Promise<number | null> | null>(null);
+  const myGen = useRef<number | null>(null);
+  const withHold = (fn: (gen: number) => Promise<void>) => {
+    const hold = holdRef.current;
+    void hold?.then(gen => { if (gen !== null) void fn(gen); });
+  };
+  const finish = (fn: (gen: number) => Promise<void>) => {
+    if (phaseRef.current === 'idle') return;
+    setPhase('idle');
+    setDragX(0);
+    withHold(fn);
+    holdRef.current = null;
+  };
+  const end = () => finish(speak.talkEnd);
+  const cancel = () => finish(speak.talkCancel);
 
-  // The session ended the hold (Esc, ⌥Space released, a pause): the button follows,
-  // also when locked (talking into a closed gate would be lost).
-  const wasHolding = useRef(false);
+  // The session ended this button's hold (Esc, ⌥Space, a pause, the safety timeout):
+  // the button follows, also when locked. The end of another hold is ignored.
   useEffect(() => {
-    if (wasHolding.current && !speak.holding && phaseRef.current !== 'idle') {
+    const ended = speak.talkEnded;
+    if (ended && ended.gen === myGen.current && phaseRef.current !== 'idle') {
       phaseRef.current = 'idle';
       setPhaseState('idle');
       setDragX(0);
+      holdRef.current = null;
     }
-    wasHolding.current = speak.holding;
-  }, [speak.holding]);
+  }, [speak.talkEnded]);
   // A hold from ⌥Space: its timer starts now.
   useEffect(() => { if (speak.holding && phaseRef.current === 'idle') setSince(speakClock.now()); }, [speak.holding]);
   // The session stopped or paused: no hold is left open here.
   useEffect(() => { if (!enabled) { phaseRef.current = 'idle'; setPhaseState('idle'); } }, [enabled]);
-  // The window lost focus mid-press (not locked): the press is over, send it.
+  // The window lost focus mid-press (not locked): cancel — nothing unintended is sent.
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const onBlur = () => { if (phaseRef.current === 'holding') end(); };
+    const onBlur = () => { if (phaseRef.current === 'holding') cancel(); };
     window.addEventListener('blur', onBlur);
     return () => window.removeEventListener('blur', onBlur);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -109,21 +124,24 @@ export function TalkButton({ speak, compact = false }: Props) {
     setSince(speakClock.now());
     setDragX(0);
     setPhase('holding');
-    void speak.talkStart();
+    myGen.current = null;
+    const hold = speak.talkStart();
+    holdRef.current = hold;
+    void hold.then(gen => { if (holdRef.current === hold) myGen.current = gen; });
   };
   const onPointerMove = (e: PointerLike) => {
     if (phaseRef.current !== 'holding') return;
     const dx = e.clientX - origin.current.x;
     const dy = origin.current.y - e.clientY;
     if (dx <= -CANCEL_PX[size]) cancel();
-    else if (dy >= LOCK_PX[size]) { setDragX(0); setPhase('locked'); }
+    else if (dy >= LOCK_PX[size]) { setDragX(0); setPhase('locked'); withHold(speak.talkLock); }
     else setDragX(Math.min(0, dx));
   };
   const onPointerUp = () => { if (phaseRef.current === 'holding') end(); };
   const onPointerCancel = () => { if (phaseRef.current === 'holding') cancel(); };
-  // Capture lost mid-press (the widget is never key, so it gets no blur): the press is
-  // over, send what was said. A locked hold keeps going.
-  const onLostPointerCapture = () => { if (phaseRef.current === 'holding') end(); };
+  // Capture lost mid-press (the widget is never key, so it gets no blur): cancel, so
+  // nothing unintended is sent. A locked hold keeps going.
+  const onLostPointerCapture = () => { if (phaseRef.current === 'holding') cancel(); };
 
   const active = phase !== 'idle' || remote;
   const micSize = compact ? 'h-9 w-9 text-base' : 'h-12 w-12 text-xl';
