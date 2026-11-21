@@ -80,4 +80,8 @@ pub trait TranscriptionProvider: Send + Sync {
     fn live_stream(&self) -> Option<super::cloud::elevenlabs::ScribeLiveSession> {
         None
     }
+
+    /// Glossary terms the engine is biased towards (ElevenLabs `keyterms`), applied from
+    /// the next request or connection. Engines without such a hint ignore them.
+    fn set_keyterms(&self, _keyterms: Vec<String>) {}
 }

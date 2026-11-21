@@ -73,13 +73,20 @@ pub fn normalize_glossary(text: &str) -> Vec<String> {
 }
 
 /// Scribe keyterms from the meeting glossary (first, it is the most specific) and the
-/// global one: deduplicated, terms longer than 20 characters skipped, at most 50.
+/// global one: deduplicated, terms longer than 20 characters (or that Scribe refuses)
+/// skipped, at most 50.
 pub fn scribe_keyterms(global: &[String], meeting: &[String]) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for term in meeting.iter().chain(global.iter()) {
         let term = term.trim();
-        if term.is_empty() || term.chars().count() > MAX_KEYTERM_CHARS || !seen.insert(term.to_lowercase()) {
+        // Scribe refuses these characters and terms of more than 5 words.
+        let refused = term.contains(['<', '>', '{', '}', '[', ']', '\\']) || term.split_whitespace().count() > 5;
+        if term.is_empty()
+            || refused
+            || term.chars().count() > MAX_KEYTERM_CHARS
+            || !seen.insert(term.to_lowercase())
+        {
             continue;
         }
         out.push(term.to_string());
@@ -212,13 +219,17 @@ async fn meeting_folder(
 
 /// Keyterms for the current recording: global glossary + the recording's own.
 pub async fn current_keyterms(pool: &SqlitePool) -> Vec<String> {
+    let folder = crate::audio::recording_commands::current_recording_folder_and_time().map(|(folder, _)| folder);
+    keyterms_for_folder(pool, folder.as_deref()).await
+}
+
+/// Keyterms for a meeting: global glossary + the meeting's own (from its folder).
+pub async fn keyterms_for_folder(pool: &SqlitePool, folder: Option<&std::path::Path>) -> Vec<String> {
     let global = load_enhancement_settings(pool)
         .await
         .map(|s| normalize_glossary(&s.glossary))
         .unwrap_or_default();
-    let meeting = crate::audio::recording_commands::current_recording_folder_and_time()
-        .map(|(folder, _)| read_meeting_glossary(&folder))
-        .unwrap_or_default();
+    let meeting = folder.map(read_meeting_glossary).unwrap_or_default();
     scribe_keyterms(&global, &meeting)
 }
 
@@ -367,6 +378,16 @@ mod tests {
         let exact = "y".repeat(20);
         let kt = scribe_keyterms(&[long, exact.clone(), "ok".into()], &["ok".into(), "مرحبا".into()]);
         assert_eq!(kt, vec!["ok".to_string(), "مرحبا".into(), exact]);
+    }
+
+    #[test]
+    fn keyterms_skip_what_scribe_refuses() {
+        // Scribe refuses `< > { } [ ] \` and terms of more than 5 words.
+        let g: Vec<String> = ["a<b", "c{d}", "[x]", "back\\slash", "one two three four five six", "a b c d e", "Meetily"]
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        assert_eq!(scribe_keyterms(&g, &[]), vec!["a b c d e".to_string(), "Meetily".into()]);
     }
 
     #[test]

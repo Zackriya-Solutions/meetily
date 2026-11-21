@@ -883,6 +883,10 @@ pub(crate) async fn refresh_live_enhancement<R: Runtime>(app: &AppHandle<R>) {
     let meeting = current_recording_folder_and_time()
         .map(|(folder, _)| crate::translation::enhancement::read_meeting_glossary(&folder))
         .unwrap_or_default();
+    // ElevenLabs live engine: the glossary as Scribe keyterms from its next connection.
+    if let Some((_, transcription::TranscriptionEngine::Provider(provider))) = slot.current().await {
+        provider.set_keyterms(crate::translation::enhancement::scribe_keyterms(&global, &meeting));
+    }
     let mut glossary = meeting;
     for term in global {
         if !glossary.iter().any(|t| t.eq_ignore_ascii_case(&term)) {

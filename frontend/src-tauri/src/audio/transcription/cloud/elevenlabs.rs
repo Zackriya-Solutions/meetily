@@ -207,6 +207,22 @@ pub fn realtime_url(base: &str, language: TranscriptLanguage) -> String {
     url
 }
 
+/// `url` with one `keyterms` query parameter per term (repeated, form-encoded): the
+/// glossary terms Scribe is biased towards. No terms: `url` unchanged.
+pub fn with_keyterms(url: &str, keyterms: &[String]) -> String {
+    let mut url = url.to_string();
+    for term in keyterms {
+        url.push_str("&keyterms=");
+        url.extend(url::form_urlencoded::byte_serialize(term.as_bytes()));
+    }
+    url
+}
+
+/// `scribe_v2` upload form fields for the glossary: one `keyterms` field per term.
+pub fn keyterm_fields(keyterms: &[String]) -> Vec<(&'static str, String)> {
+    keyterms.iter().map(|t| ("keyterms", t.clone())).collect()
+}
+
 /// Auth header name of the HTTP endpoint (the key is sent here only, never in a URL).
 pub const AUTH_HEADER: &str = "xi-api-key";
 
@@ -423,6 +439,11 @@ struct Inner {
     finished_speech: AtomicU64,
     /// No forwarder connect before this instant (after a failed one).
     push_backoff_until: std::sync::Mutex<Option<tokio::time::Instant>>,
+    /// Glossary terms sent with every new connection (never logged).
+    keyterms: std::sync::Mutex<Vec<String>>,
+    /// Scribe refused a handshake with the current terms: connect without them until
+    /// the glossary changes.
+    keyterms_refused: AtomicBool,
 }
 
 impl Inner {
@@ -438,32 +459,55 @@ impl Inner {
         self.connect_within(self.connect_timeout).await
     }
 
+    fn keyterms(&self) -> Vec<String> {
+        if self.keyterms_refused.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        self.keyterms.lock().map(|k| k.clone()).unwrap_or_default()
+    }
+
+    /// Connect with the glossary terms; a handshake refused as a bad request while terms
+    /// were sent is tried once more without them (the glossary never stops transcription).
     async fn connect_within(&self, timeout: Duration) -> Result<Connection, Failure> {
-        let url = realtime_url(&self.base_url, self.language);
+        let keyterms = self.keyterms();
+        match self.connect_with(timeout, &keyterms).await {
+            Err((_, Some(400 | 413 | 414 | 422))) if !keyterms.is_empty() => {
+                log::warn!("ElevenLabs refused the glossary keyterms; continuing without them");
+                self.keyterms_refused.store(true, Ordering::SeqCst);
+                self.connect_with(timeout, &[]).await.map_err(|(failure, _)| failure)
+            }
+            other => other.map_err(|(failure, _)| failure),
+        }
+    }
+
+    /// One connection attempt; a refused handshake also returns its HTTP status.
+    async fn connect_with(&self, timeout: Duration, keyterms: &[String]) -> Result<Connection, (Failure, Option<u16>)> {
+        let url = with_keyterms(&realtime_url(&self.base_url, self.language), keyterms);
         let connector = if url.starts_with("wss://") {
-            let config = tls_config().await.ok_or(Failure::Fail(network_error()))?;
+            let config = tls_config().await.ok_or((Failure::Fail(network_error()), None))?;
             Some(Connector::Rustls(config))
         } else {
             None
         };
-        let mut request = url.into_client_request().map_err(|_| Failure::Fail(rejected_error()))?;
-        let key = HeaderValue::from_str(&self.api_key).map_err(|_| Failure::Fail(auth_error()))?;
+        let mut request = url.into_client_request().map_err(|_| (Failure::Fail(rejected_error()), None))?;
+        let key = HeaderValue::from_str(&self.api_key).map_err(|_| (Failure::Fail(auth_error()), None))?;
         request.headers_mut().insert("xi-api-key", key);
         let connect = tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector);
         let socket = match tokio::time::timeout(timeout, connect).await {
             // A stalled network: no second 10 s wait here (the worker retries once).
-            Err(_) => return Err(Failure::Fail(timeout_error())),
+            Err(_) => return Err((Failure::Fail(timeout_error()), None)),
             Ok(Err(tungstenite::Error::Http(response))) => {
                 let status = response.status().as_u16();
                 perf_debug!("elevenlabs live handshake refused status={}", status);
-                return Err(match status {
+                let failure = match status {
                     401 | 403 => Failure::Fail(auth_error()),
                     429 => Failure::Retry(rate_limited_error()),
                     500..=599 => Failure::Retry(network_error()),
                     _ => Failure::Fail(rejected_error()),
-                });
+                };
+                return Err((failure, Some(status)));
             }
-            Ok(Err(_)) => return Err(Failure::Retry(network_error())),
+            Ok(Err(_)) => return Err((Failure::Retry(network_error()), None)),
             Ok(Ok((socket, _response))) => socket,
         };
         perf_debug!("elevenlabs live socket connected");
@@ -706,7 +750,19 @@ impl ScribeLiveSession {
                 partials,
                 finished_speech: AtomicU64::new(0),
                 push_backoff_until: std::sync::Mutex::new(None),
+                keyterms: std::sync::Mutex::new(Vec::new()),
+                keyterms_refused: AtomicBool::new(false),
             }),
+        }
+    }
+
+    /// Glossary terms for connections opened from now on (an open socket keeps its own).
+    pub fn set_keyterms(&self, keyterms: Vec<String>) {
+        if let Ok(mut k) = self.inner.keyterms.lock() {
+            if *k != keyterms {
+                *k = keyterms;
+                self.inner.keyterms_refused.store(false, Ordering::SeqCst);
+            }
         }
     }
 
@@ -1042,6 +1098,55 @@ mod tests {
 
         let v: serde_json::Value = serde_json::from_str(&encode_audio_message(&[0.0], false)).unwrap();
         assert_eq!(v["commit"], false);
+    }
+
+    #[test]
+    fn keyterms_are_repeated_encoded_query_params() {
+        let base = realtime_url(DEFAULT_BASE_URL, TranscriptLanguage::En);
+        assert_eq!(with_keyterms(&base, &[]), base, "no glossary: the URL is unchanged");
+        let url = with_keyterms(&base, &["Meetily".to_string(), "نضال & co".to_string()]);
+        assert_eq!(
+            url,
+            format!("{base}&keyterms=Meetily&keyterms=%D9%86%D8%B6%D8%A7%D9%84+%26+co")
+        );
+        // scribe_v2 upload: one `keyterms` form field per term.
+        assert_eq!(
+            keyterm_fields(&["A".to_string(), "B c".to_string()]),
+            vec![("keyterms", "A".to_string()), ("keyterms", "B c".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn live_session_sends_keyterms_and_goes_on_without_them_if_refused() {
+        let mock = Mock::start(vec![], "seg").await;
+        let s = session(&mock);
+        s.set_keyterms(vec!["Meetily".into()]);
+        assert_eq!(s.transcribe_segment(&speech(1.0)).await.unwrap(), "seg1");
+        let uri = mock.requests.lock().unwrap()[0].0.clone();
+        assert!(uri.ends_with("&language_code=en&keyterms=Meetily"), "{uri}");
+
+        // Refused (bad request): transcription goes on without the glossary.
+        let mock = Mock::start(vec![Script::Reject(400)], "seg").await;
+        let s = session(&mock);
+        s.set_keyterms(vec!["Meetily".into()]);
+        assert_eq!(s.transcribe_segment(&speech(1.0)).await.unwrap(), "seg1");
+        let requests = mock.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].0.contains("keyterms=") && !requests[1].0.contains("keyterms="));
+    }
+
+    #[tokio::test]
+    async fn provider_keyterms_apply_from_the_next_connection() {
+        let mock = Mock::start(vec![Script::CloseAfter(1)], "seg").await;
+        let (provider, _engine) = scribe_engine(&mock);
+        assert_eq!(provider.transcribe(speech(1.0), None).await.unwrap().text, "seg1");
+        provider.set_keyterms(vec!["Scribe".into()]);
+        // The first socket closes after one segment; the reconnect carries the terms.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(provider.transcribe(speech(1.0), None).await.unwrap().text, "seg2");
+        let requests = mock.requests.lock().unwrap().clone();
+        assert!(!requests[0].0.contains("keyterms="));
+        assert!(requests[1].0.ends_with("&keyterms=Scribe"), "{:?}", requests[1].0);
     }
 
     #[test]

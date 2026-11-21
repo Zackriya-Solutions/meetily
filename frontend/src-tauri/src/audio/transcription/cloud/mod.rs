@@ -90,6 +90,8 @@ pub struct CloudProvider {
     language: TranscriptLanguage,
     /// The live Scribe session (model `scribe_v3_live`), one per engine selection.
     scribe: Option<elevenlabs::ScribeLiveSession>,
+    /// ElevenLabs glossary terms (`keyterms`), never logged.
+    keyterms: std::sync::Mutex<Vec<String>>,
 }
 
 impl CloudProvider {
@@ -133,7 +135,26 @@ impl CloudProvider {
             model,
             language,
             scribe,
+            keyterms: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    /// ElevenLabs only: glossary terms Scribe is biased towards, from the next request
+    /// (upload) or the next live connection on. Other providers ignore them.
+    pub fn set_keyterms(&self, keyterms: Vec<String>) {
+        if self.kind != CloudKind::ElevenLabs {
+            return;
+        }
+        if let Some(scribe) = &self.scribe {
+            scribe.set_keyterms(keyterms.clone());
+        }
+        if let Ok(mut k) = self.keyterms.lock() {
+            *k = keyterms;
+        }
+    }
+
+    pub fn is_elevenlabs(&self) -> bool {
+        self.kind == CloudKind::ElevenLabs
     }
 
     /// Build from a session selection; the language comes from the selection.
@@ -269,7 +290,11 @@ impl CloudProvider {
             .mime_str("audio/wav")
             .map_err(|_| http::parse_error(self.kind))?;
         let mut form = reqwest::multipart::Form::new();
-        for (name, value) in elevenlabs::form_fields(&self.model, self.language) {
+        let keyterms = self.keyterms.lock().map(|k| k.clone()).unwrap_or_default();
+        for (name, value) in elevenlabs::form_fields(&self.model, self.language)
+            .into_iter()
+            .chain(elevenlabs::keyterm_fields(&keyterms))
+        {
             form = form.text(name, value);
         }
         form = form.part("file", file);
@@ -349,6 +374,10 @@ impl TranscriptionProvider for CloudProvider {
 
     fn live_stream(&self) -> Option<elevenlabs::ScribeLiveSession> {
         self.scribe.clone()
+    }
+
+    fn set_keyterms(&self, keyterms: Vec<String>) {
+        CloudProvider::set_keyterms(self, keyterms)
     }
 
     async fn is_model_loaded(&self) -> bool {
@@ -977,6 +1006,24 @@ mod tests {
             let reqs = server.received_requests().await.unwrap();
             assert!(reqs[0].headers.get("authorization").is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn scribe_v2_upload_carries_the_glossary_keyterms() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": "ok"})))
+            .mount(&server)
+            .await;
+        let p = scribe_v2_provider(&server, TranscriptLanguage::En, true).unwrap();
+        p.transcribe(vec![0.0; 1600], None).await.unwrap();
+        TranscriptionProvider::set_keyterms(&p, vec!["Meetily".into(), "نضال".into()]);
+        p.transcribe(vec![0.0; 1600], None).await.unwrap();
+        let reqs = server.received_requests().await.unwrap();
+        assert!(!multipart_text(&reqs[0]).contains("keyterms"));
+        let body = multipart_text(&reqs[1]);
+        assert_eq!(body.matches("name=\"keyterms\"").count(), 2, "{body}");
+        assert!(body.contains("Meetily") && body.contains("نضال"), "{body}");
     }
 
     #[tokio::test]

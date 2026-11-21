@@ -684,6 +684,14 @@ async fn run_retranscription<R: Runtime>(
             ));
         }
         let engine = init_engine_for(&app, &selection).await.map_err(|e| anyhow!(e))?;
+        // ElevenLabs upload: this meeting's glossary (not the recording in progress).
+        if let (super::transcription::TranscriptionEngine::Provider(provider), Some(state)) =
+            (&engine, app.try_state::<crate::state::AppState>())
+        {
+            let terms =
+                crate::translation::enhancement::keyterms_for_folder(state.db_manager.pool(), Some(&folder_path)).await;
+            provider.set_keyterms(terms);
+        }
         *RETRANSCRIPTION_ENGINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(selection.clone());
         engine
     };

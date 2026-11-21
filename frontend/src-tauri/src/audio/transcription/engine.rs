@@ -555,6 +555,12 @@ pub async fn init_engine_for<R: Runtime>(
         // Consent was just verified from the stored settings.
         let provider =
             super::cloud::CloudProvider::from_selection_with_base(selection, api_key, true, base_url)?;
+        // ElevenLabs: the glossary (global + the recording's) as Scribe keyterms.
+        if provider.is_elevenlabs() {
+            if let Some(state) = app.try_state::<crate::state::AppState>() {
+                provider.set_keyterms(crate::translation::enhancement::current_keyterms(state.db_manager.pool()).await);
+            }
+        }
         return Ok(TranscriptionEngine::Provider(Arc::new(provider)));
     }
     if let Some(engine) = lookup_cached_engine(&LOCAL_ENGINE_CACHE, selection).await {
