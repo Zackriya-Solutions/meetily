@@ -59,11 +59,6 @@ pub enum TickOutcome {
     Disabled,
 }
 
-/// Whether the loop may run for these settings (cloud summary providers only).
-pub fn should_run(enabled: bool, provider: &str) -> bool {
-    enabled && interim::is_cloud_provider(provider)
-}
-
 fn system_prompt(language: &str) -> String {
     let lang = interim::language_name(language);
     format!(
@@ -195,6 +190,22 @@ where
     }
 }
 
+/// What is logged for a failed update: a class only (HTTP status, timeout), never the
+/// message itself, which may carry a provider error body echoing the meeting text.
+fn failure_summary(message: &str) -> String {
+    if let Some(rest) = message.split("status ").nth(1) {
+        let code: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if code.len() == 3 {
+            return format!("HTTP {code}");
+        }
+    }
+    let lower = message.to_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return "timeout".to_string();
+    }
+    "request error".to_string()
+}
+
 /// How often the loop looks at the clock.
 pub const POLL: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -212,7 +223,9 @@ pub async fn run<F, Fut>(
         tokio::time::sleep(poll).await;
         match roller.tick(clock()).await {
             TickOutcome::Updated { text, covers_until } => emit(&text, covers_until),
-            TickOutcome::Failed(message) => log::warn!("Rolling summary update failed: {message}"),
+            TickOutcome::Failed(message) => {
+                log::warn!("Rolling summary update failed: {}", failure_summary(&message))
+            }
             TickOutcome::Disabled => {
                 log::info!("Rolling summary stopped: the summary provider is not a cloud provider");
                 return;
@@ -342,11 +355,13 @@ mod tests {
     }
 
     #[test]
-    fn local_provider_disables() {
-        assert!(should_run(true, "claude"));
-        assert!(!should_run(true, "ollama"));
-        assert!(!should_run(true, "builtin-ai"));
-        assert!(!should_run(false, "claude"), "setting off");
+    fn failure_is_logged_without_provider_text() {
+        // A provider error body may echo the meeting text: only a class is logged.
+        let body = "LLM API request failed with status 400: {\"error\":\"we discussed the merger\"}";
+        assert_eq!(failure_summary(body), "HTTP 400");
+        assert_eq!(failure_summary("Request timed out after 180s"), "timeout");
+        assert_eq!(failure_summary("the merger plan"), "request error");
+        assert!(!failure_summary(body).contains("merger"));
     }
 
     #[tokio::test]

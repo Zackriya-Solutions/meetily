@@ -1,0 +1,56 @@
+[
+  {
+    "name": "improved text with accepted additions after their anchor; pending and rejected left out",
+    "original": "we shud version the api",
+    "improved": "We should version the API before the release",
+    "items": [
+      { "text": "Application Programming Interface", "anchor": "the API", "status": "accepted" },
+      { "text": "pending idea", "anchor": "", "status": "pending" },
+      { "text": "rejected idea", "anchor": "release", "status": "rejected" },
+      { "text": "accepted at the end", "anchor": "not in the text", "status": "accepted" }
+    ],
+    "expected": "We should version the API [+ Application Programming Interface] before the release [+ accepted at the end]"
+  },
+  {
+    "name": "whole words only, against the base text, same position keeps list order",
+    "original": "We ship with it through the API today",
+    "improved": null,
+    "items": [
+      { "text": "the API gateway", "anchor": "API", "status": "accepted" },
+      { "text": "the gateway", "anchor": "it", "status": "accepted" },
+      { "text": "second at the same place", "anchor": "API", "status": "accepted" }
+    ],
+    "expected": "We ship with it [+ the gateway] through the API [+ the API gateway] [+ second at the same place] today"
+  },
+  {
+    "name": "a later anchor never matches inside an earlier addition",
+    "original": "please review it",
+    "improved": null,
+    "items": [
+      { "text": "the budget", "anchor": "review", "status": "accepted" },
+      { "text": "Q3", "anchor": "budget", "status": "accepted" }
+    ],
+    "expected": "please review [+ the budget] it [+ Q3]"
+  },
+  {
+    "name": "original trimmed when the improvement is blank; anchor not found goes to the end",
+    "original": " hello there ",
+    "improved": "   ",
+    "items": [{ "text": "x", "anchor": "nowhere", "status": "accepted" }],
+    "expected": "hello there [+ x]"
+  },
+  {
+    "name": "Arabic anchor",
+    "original": "راجعنا الميزانية اليوم",
+    "improved": null,
+    "items": [{ "text": "للربع الثالث", "anchor": "الميزانية", "status": "accepted" }],
+    "expected": "راجعنا الميزانية [+ للربع الثالث] اليوم"
+  },
+  {
+    "name": "nothing accepted: unchanged",
+    "original": "plain line",
+    "improved": null,
+    "items": [{ "text": "pending idea", "anchor": "", "status": "pending" }],
+    "expected": "plain line"
+  }
+]

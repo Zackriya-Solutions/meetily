@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import exportCases from '../fixtures/export-lines.json';
 import {
   ENHANCEMENT_LEVELS,
   applyEnrichmentList,
@@ -67,6 +68,18 @@ describe('copy uses improved and accepted only', () => {
     const items = [e('a', 'one', 'API'), e('b', 'two', 'API')];
     expect(renderLineForExport('the API works', undefined, items)).toBe('the API [+ one] [+ two] works');
   });
+});
+
+describe('export text matches the shared fixture (same cases as the Rust test)', () => {
+  for (const c of exportCases as Array<{
+    name: string; original: string; improved: string | null;
+    items: Array<{ text: string; anchor: string; status: Enrichment['status'] }>; expected: string;
+  }>) {
+    test(c.name, () => {
+      const items = c.items.map((it, i) => e(`f-${i}`, it.text, it.anchor, it.status));
+      expect(renderLineForExport(c.original, c.improved ?? undefined, items)).toBe(c.expected);
+    });
+  }
 });
 
 describe('placement and display', () => {

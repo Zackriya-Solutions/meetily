@@ -668,6 +668,42 @@ mod tests {
         assert_eq!(screen(&proposal("  ", "high", general()), &l, &c, "e3-1".into()), None);
     }
 
+    /// Same cases as the UI's `renderLineForExport` test (tests/lib/enhancement.test.ts):
+    /// one fixture keeps the Rust rule and its TypeScript mirror in step.
+    #[test]
+    fn export_text_matches_the_shared_fixture() {
+        #[derive(serde::Deserialize)]
+        struct Item {
+            text: String,
+            anchor: String,
+            status: EnrichmentStatus,
+        }
+        #[derive(serde::Deserialize)]
+        struct Case {
+            name: String,
+            original: String,
+            improved: Option<String>,
+            items: Vec<Item>,
+            expected: String,
+        }
+        let cases: Vec<Case> = serde_json::from_str(include_str!("../../../tests/fixtures/export-lines.json")).unwrap();
+        assert!(cases.len() >= 5);
+        for case in cases {
+            let items: Vec<Enrichment> = case
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, it)| item(&format!("f-{i}"), &it.text, &it.anchor, it.status))
+                .collect();
+            assert_eq!(
+                render_line_for_export(&case.original, case.improved.as_deref(), &items),
+                case.expected,
+                "{}",
+                case.name
+            );
+        }
+    }
+
     #[test]
     fn only_accepted_in_export_text() {
         let items = vec![
