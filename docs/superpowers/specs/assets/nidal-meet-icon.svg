@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4F46E5"/>
+      <stop offset="1" stop-color="#0EA5A4"/>
+    </linearGradient>
+  </defs>
+  <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#bg)"/>
+  <!-- back bubble (English) -->
+  <path d="M430 250 h340 a70 70 0 0 1 70 70 v200 a70 70 0 0 1 -70 70 h-40 l10 80 l-100 -80 h-210 a70 70 0 0 1 -70 -70 v-200 a70 70 0 0 1 70 -70 z" fill="#FFFFFF" fill-opacity="0.35"/>
+  <text x="752" y="410" font-family="Helvetica Neue, Arial" font-weight="700" font-size="150" fill="#FFFFFF" text-anchor="middle">A</text>
+  <!-- front bubble (Arabic) -->
+  <path d="M250 430 h340 a70 70 0 0 1 70 70 v200 a70 70 0 0 1 -70 70 h-210 l-100 80 l10 -80 h-40 a70 70 0 0 1 -70 -70 v-200 a70 70 0 0 1 70 -70 z" fill="#FFFFFF"/>
+  <text x="420" y="650" font-family="Geeza Pro, Arial" font-weight="700" font-size="230" fill="#4F46E5" text-anchor="middle">ع</text>
+</svg>
