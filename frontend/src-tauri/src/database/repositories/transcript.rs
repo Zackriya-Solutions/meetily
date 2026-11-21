@@ -148,7 +148,78 @@ impl TranscriptsRepository {
         Ok(result.rows_affected())
     }
 
-    /// Fill translations and improved lines from `<folder>/transcripts.json` into the saved
+    /// Late enrichments: set the `enrichments` JSON of the row matched like
+    /// `apply_late_translation`, only when the row has none yet (a status the user set on
+    /// the saved meeting is never overwritten by the recording folder's older copy).
+    pub async fn apply_late_enrichments(
+        pool: &SqlitePool,
+        folder_path: &str,
+        audio_start_time: f64,
+        enrichments_json: &str,
+    ) -> Result<u64, SqlxError> {
+        let result = sqlx::query(
+            "UPDATE transcripts
+             SET enrichments = ?
+             WHERE enrichments IS NULL AND id = (
+                 SELECT t.id FROM transcripts t
+                 JOIN meetings m ON m.id = t.meeting_id
+                 WHERE m.folder_path = ?
+                   AND t.audio_start_time IS NOT NULL
+                   AND ABS(t.audio_start_time - ?) <= 0.05
+                 ORDER BY ABS(t.audio_start_time - ?) ASC
+                 LIMIT 1
+             )",
+        )
+        .bind(enrichments_json)
+        .bind(folder_path)
+        .bind(audio_start_time)
+        .bind(audio_start_time)
+        .execute(pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Accept or reject enrichment `item_id` of a saved meeting. Item ids are unique within
+    /// a meeting. Returns the row's updated list.
+    pub async fn set_enrichment_status(
+        pool: &SqlitePool,
+        meeting_id: &str,
+        item_id: &str,
+        status: crate::translation::enrich::EnrichmentStatus,
+    ) -> Result<Vec<crate::translation::enrich::Enrichment>, String> {
+        use crate::translation::enrich::{self, Enrichment};
+        // Read-modify-write of a JSON column: two quick clicks on the same row must not
+        // lose one of the statuses.
+        static STATUS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = STATUS_LOCK.lock().await;
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, enrichments FROM transcripts WHERE meeting_id = ? AND enrichments IS NOT NULL",
+        )
+        .bind(meeting_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        for (row_id, json) in rows {
+            let Ok(mut items) = serde_json::from_str::<Vec<Enrichment>>(&json) else {
+                continue;
+            };
+            if !items.iter().any(|e| e.id == item_id) {
+                continue;
+            }
+            enrich::set_status(&mut items, item_id, status)?;
+            let json = serde_json::to_string(&items).map_err(|e| e.to_string())?;
+            sqlx::query("UPDATE transcripts SET enrichments = ? WHERE id = ?")
+                .bind(json)
+                .bind(row_id)
+                .execute(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(items);
+        }
+        Err(enrich::ERR_NOT_FOUND.to_string())
+    }
+
+    /// Fill translations, improved lines and enrichments from `<folder>/transcripts.json` into the saved
     /// rows (the file is written as they arrive, so it holds ones the UI never saw). Returns
     /// how many row updates were made; a missing or unreadable file updates nothing.
     pub async fn apply_translations_from_folder(
@@ -170,6 +241,13 @@ impl TranscriptsRepository {
                 segment["enhancement_level"].as_str(),
             ) {
                 updated += Self::apply_late_enhancement(pool, folder_path, start, improved, level).await? as usize;
+            }
+            if let (Some(start), Some(items)) = (
+                segment["audio_start_time"].as_f64(),
+                segment["enrichments"].as_array().filter(|a| !a.is_empty()),
+            ) {
+                let json = serde_json::Value::Array(items.clone()).to_string();
+                updated += Self::apply_late_enrichments(pool, folder_path, start, &json).await? as usize;
             }
             let (Some(start), Some(translation)) = (
                 segment["audio_start_time"].as_f64(),
@@ -469,6 +547,61 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(b, ("English b".to_string(), Some("B fixed".to_string()), Some("correct".to_string())));
+    }
+
+    #[tokio::test]
+    async fn accept_and_reject_persist() {
+        use crate::translation::enrich::EnrichmentStatus;
+        let pool = test_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_string_lossy().to_string();
+        let meeting_id = TranscriptsRepository::save_transcript(
+            &pool,
+            "Enriched",
+            &[segment("a", 1.0, None), segment("b", 5.0, None)],
+            Some(folder.clone()),
+        )
+        .await
+        .unwrap();
+        let item = |id: &str, status: &str| serde_json::json!({
+            "id": id, "text": "an addition", "anchor": "", "confidence": "high",
+            "source": {"kind": "general"}, "status": status
+        });
+        // Live proposals reached transcripts.json; the meeting row is filled from it.
+        let file = serde_json::json!({"version": "1.0", "segments": [
+            {"audio_start_time": 1.0, "text": "a", "enrichments": [item("e1-1", "pending"), item("e1-2", "accepted")]},
+            {"audio_start_time": 5.0, "text": "b"}
+        ]});
+        std::fs::write(dir.path().join("transcripts.json"), file.to_string()).unwrap();
+        assert_eq!(TranscriptsRepository::apply_translations_from_folder(&pool, &folder).await.unwrap(), 1);
+
+        let stored = |pool: SqlitePool| async move {
+            let rows: Vec<(Option<String>,)> =
+                sqlx::query_as("SELECT enrichments FROM transcripts ORDER BY audio_start_time").fetch_all(&pool).await.unwrap();
+            rows.into_iter().map(|(e,)| e.map(|t| serde_json::from_str::<serde_json::Value>(&t).unwrap())).collect::<Vec<_>>()
+        };
+        let rows = stored(pool.clone()).await;
+        assert_eq!(rows[0].as_ref().unwrap()[1]["status"], "accepted");
+        assert_eq!(rows[1], None);
+
+        // Accept and reject on the saved meeting.
+        let list = TranscriptsRepository::set_enrichment_status(&pool, &meeting_id, "e1-1", EnrichmentStatus::Accepted)
+            .await
+            .unwrap();
+        assert_eq!(list[0].status, EnrichmentStatus::Accepted);
+        TranscriptsRepository::set_enrichment_status(&pool, &meeting_id, "e1-2", EnrichmentStatus::Rejected).await.unwrap();
+        let rows = stored(pool.clone()).await;
+        assert_eq!(rows[0].as_ref().unwrap()[0]["status"], "accepted");
+        assert_eq!(rows[0].as_ref().unwrap()[1]["status"], "rejected");
+
+        // A later fill from the (older) file never overwrites a stored status.
+        TranscriptsRepository::apply_translations_from_folder(&pool, &folder).await.unwrap();
+        assert_eq!(stored(pool.clone()).await[0].as_ref().unwrap()[1]["status"], "rejected");
+
+        // Unknown item or meeting: an error, nothing changed.
+        assert!(TranscriptsRepository::set_enrichment_status(&pool, &meeting_id, "e9-9", EnrichmentStatus::Accepted).await.is_err());
+        assert!(TranscriptsRepository::set_enrichment_status(&pool, "meeting-x", "e1-1", EnrichmentStatus::Rejected).await.is_err());
+        assert_eq!(stored(pool.clone()).await[0].as_ref().unwrap()[0]["status"], "accepted");
     }
 
     #[tokio::test]

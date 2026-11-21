@@ -94,6 +94,9 @@ impl MeetingsRepository {
                     duration: t.duration,
                     translation: t.translation,
                     translation_provider: t.translation_provider,
+                    improved_text: t.improved_text,
+                    enhancement_level: t.enhancement_level,
+                    enrichments: t.enrichments.as_deref().and_then(|j| serde_json::from_str(j).ok()),
                 })
                 .collect::<Vec<_>>();
 

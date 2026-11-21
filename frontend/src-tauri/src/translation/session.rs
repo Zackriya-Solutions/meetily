@@ -20,6 +20,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio::task::JoinHandle;
 
 use super::detect::{needs_translation, worth_enhancing};
+use super::enrich::{self, EnrichContext, EnrichLine, Enrichment, EnrichmentStatus, TRANSCRIPT_ENRICHMENT_EVENT};
 use super::prompt::EnhanceLevel;
 use super::rolling_summary::{FinalLines, DEFAULT_LANGUAGE};
 use super::settings::{TranslationSettings, TRANSLATION_PROVIDER_CLAUDE, TRANSLATION_PROVIDER_OLLAMA};
@@ -131,6 +132,12 @@ struct State {
     rolling: Option<JoinHandle<()>>,
     /// Language of the rolling summary (None = default Arabic).
     summary_language: Option<String>,
+    /// Level `enrich` chosen: lines also get an enrichment request (its own task).
+    enrich_on: bool,
+    /// Some while the enrichment task runs; dropping it lets the task finish its queue.
+    enrich_sender: Option<UnboundedSender<EnrichLine>>,
+    /// Screened proposals per line, with their status.
+    enrichments: BTreeMap<u64, Vec<Enrichment>>,
 }
 
 impl State {
@@ -151,6 +158,9 @@ struct Inner {
     context: SharedEnhanceContext,
     /// Every final line not yet folded into the rolling summary.
     final_lines: FinalLines,
+    /// Every final line of the meeting, never drained: what enrichment additions are
+    /// checked against. `(sequence_id, start, text)`.
+    meeting_lines: Mutex<Vec<(u64, f64, String)>>,
 }
 
 impl Inner {
@@ -230,6 +240,7 @@ impl LiveTranslation {
                 clock,
                 context: SharedEnhanceContext::default(),
                 final_lines: FinalLines::default(),
+                meeting_lines: Mutex::new(Vec::new()),
                 state: Mutex::new(State {
                     sender: None,
                     translate_on: false,
@@ -244,6 +255,9 @@ impl LiveTranslation {
                     changes: Vec::new(),
                     rolling: None,
                     summary_language: None,
+                    enrich_on: false,
+                    enrich_sender: None,
+                    enrichments: BTreeMap::new(),
                 }),
             }),
         }
@@ -306,6 +320,7 @@ impl LiveTranslation {
         if live_on {
             false
         } else {
+            self.stop_enrichment();
             self.inner.stop_all()
         }
     }
@@ -413,7 +428,20 @@ impl LiveTranslation {
     pub fn forward(&self, sequence_id: u64, text: &str, audio_start_time: f64) -> bool {
         // The rolling summary sees every final line, whether or not a worker runs.
         self.inner.final_lines.push(text, audio_start_time);
+        if !text.trim().is_empty() {
+            self.inner.meeting_lines.lock().unwrap_or_else(|e| e.into_inner()).push((
+                sequence_id,
+                audio_start_time,
+                text.to_string(),
+            ));
+        }
         let mut state = self.state();
+        // Enrichment has its own queue: it never waits on (or delays) translation.
+        if state.enrich_on && worth_enhancing(text) {
+            if let Some(tx) = &state.enrich_sender {
+                let _ = tx.send(EnrichLine { sequence_id, text: text.to_string(), audio_start_time });
+            }
+        }
         let Some(sender) = &state.sender else {
             return false;
         };
@@ -462,6 +490,7 @@ impl LiveTranslation {
         let mut workers = {
             let mut state = self.state();
             drop(state.sender.take());
+            drop(state.enrich_sender.take());
             state.translate_on = false;
             if let Some(task) = state.rolling.take() {
                 task.abort();
@@ -510,6 +539,121 @@ impl LiveTranslation {
                 sink.emit_json("translation-delay", serde_json::json!({ "seconds": 0 }));
             }
         }
+    }
+
+    /// Level `enrich` on or off for lines forwarded from now on. Off lets a running
+    /// enrichment task finish what is queued and end.
+    pub fn set_enrich(&self, on: bool) {
+        let mut state = self.state();
+        state.enrich_on = on;
+        if !on {
+            drop(state.enrich_sender.take());
+        }
+    }
+
+    pub fn enrich_on(&self) -> bool {
+        self.state().enrich_on
+    }
+
+    /// Enrich is on but its task does not run.
+    pub fn needs_enrichment_task(&self) -> bool {
+        let state = self.state();
+        state.enrich_on && state.enrich_sender.is_none()
+    }
+
+    fn stop_enrichment(&self) {
+        drop(self.state().enrich_sender.take());
+    }
+
+    /// Context for an enrichment batch starting at `first`: the rolling summary and
+    /// glossary, the lines just before it and every meeting line (the screening corpus).
+    fn enrich_context(inner: &Inner, first: u64) -> EnrichContext {
+        let (rolling_summary, glossary) = inner
+            .context
+            .lock()
+            .map(|c| (c.rolling_summary.clone(), c.glossary.clone()))
+            .unwrap_or_default();
+        let lines = inner.meeting_lines.lock().unwrap_or_else(|e| e.into_inner());
+        let improved = &inner.lock().improved;
+        let before: Vec<(f64, String)> = lines
+            .iter()
+            .filter(|(seq, _, _)| *seq < first)
+            .map(|(seq, start, text)| (*start, improved.get(seq).map(|(t, _)| t.clone()).unwrap_or_else(|| text.clone())))
+            .collect();
+        let recent = before[before.len().saturating_sub(enrich::RECENT_LINES)..].to_vec();
+        let meeting_text = lines.iter().map(|(_, _, t)| t.as_str()).collect::<Vec<_>>().join("\n");
+        EnrichContext { rolling_summary, glossary, recent, meeting_text }
+    }
+
+    /// Start the enrichment task (enrich on, live on). `llm` is the cloud summary
+    /// provider; results are kept here and emitted as `transcript-enrichment`.
+    /// Ok(false) when it already runs or enrich is off.
+    pub fn start_enrichment<F, Fut>(
+        &self,
+        live_on: bool,
+        llm: F,
+        sink: Arc<dyn TranslationSink>,
+        delay: Duration,
+    ) -> Result<bool, String>
+    where
+        F: Fn(String, String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<String, String>> + Send + 'static,
+    {
+        if !live_on {
+            return Err(ERR_LIVE_OFF.to_string());
+        }
+        let mut state = self.state();
+        if !state.enrich_on || state.enrich_sender.is_some() {
+            return Ok(false);
+        }
+        let (tx, rx) = unbounded_channel::<EnrichLine>();
+        let (for_context, for_improved, for_result) =
+            (Arc::downgrade(&self.inner), Arc::downgrade(&self.inner), Arc::downgrade(&self.inner));
+        let task = tokio::spawn(enrich::run(
+            rx,
+            llm,
+            move |first| for_context.upgrade().map(|i| Self::enrich_context(&i, first)).unwrap_or_default(),
+            move |seq| for_improved.upgrade().and_then(|i| i.lock().improved.get(&seq).map(|(t, _)| t.clone())),
+            delay,
+            move |sequence_id, items| {
+                let Some(inner) = for_result.upgrade() else {
+                    return;
+                };
+                {
+                    let mut state = inner.lock();
+                    // A line is enriched once; a second result would reset its statuses.
+                    if state.enrichments.contains_key(&sequence_id) {
+                        return;
+                    }
+                    state.enrichments.insert(sequence_id, items.clone());
+                }
+                sink.emit_json(
+                    TRANSCRIPT_ENRICHMENT_EVENT,
+                    serde_json::json!({ "sequence_id": sequence_id, "items": items }),
+                );
+            },
+        ));
+        state.workers.push(task);
+        state.enrich_sender = Some(tx);
+        Ok(true)
+    }
+
+    /// Accept or reject one proposal of a line of this recording. Returns the line's list.
+    pub fn set_enrichment_status(
+        &self,
+        sequence_id: u64,
+        id: &str,
+        status: EnrichmentStatus,
+    ) -> Result<Vec<Enrichment>, String> {
+        let mut state = self.state();
+        let items = state.enrichments.get_mut(&sequence_id).ok_or_else(|| enrich::ERR_NOT_FOUND.to_string())?;
+        enrich::set_status(items, id, status)?;
+        Ok(items.clone())
+    }
+
+    /// Enrichment proposals per line, with their status.
+    pub fn enrichments(&self) -> BTreeMap<u64, Vec<Enrichment>> {
+        self.state().enrichments.clone()
     }
 
     /// Improved text and level per improved line.
@@ -989,5 +1133,91 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, EN);
         assert_eq!(lines[0].start, 12.0);
+    }
+
+    async fn wait_for(rec: &Recorder, event: &str, n: usize) -> Vec<Value> {
+        for _ in 0..200 {
+            let events = rec.events(event);
+            if events.len() >= n {
+                return events;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        rec.events(event)
+    }
+
+    fn enrich_llm(
+        calls: Arc<Mutex<Vec<String>>>,
+    ) -> impl Fn(String, String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>>
+           + Send
+           + Sync
+           + 'static {
+        move |_system, user| {
+            calls.lock().unwrap().push(user);
+            Box::pin(async {
+                Ok(r#"{"items":[{"n":1,"text":"a short clarification","anchor":"","confidence":"high","source":{"kind":"general"}}]}"#
+                    .to_string())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn enrichment_proposals_tracked_and_status_set() {
+        use crate::translation::enrich::EnrichmentStatus;
+        let s = session();
+        let rec = Recorder::default();
+        let calls: Arc<Mutex<Vec<String>>> = Arc::default();
+        // Enrich off: nothing to start, nothing queued.
+        assert!(!s.needs_enrichment_task());
+        s.set_enrich(true);
+        assert!(s.needs_enrichment_task());
+        assert_eq!(
+            s.start_enrichment(false, enrich_llm(calls.clone()), Arc::new(rec.clone()), Duration::from_millis(5)),
+            Err(ERR_LIVE_OFF.to_string())
+        );
+        assert_eq!(
+            s.start_enrichment(true, enrich_llm(calls.clone()), Arc::new(rec.clone()), Duration::from_millis(5)),
+            Ok(true)
+        );
+        assert!(!s.needs_enrichment_task());
+
+        // No translation worker runs: the line still goes to enrichment (its own queue).
+        s.forward(1, EN, 1.0);
+        s.forward(2, "ok", 2.0); // too short to enrich
+        let events = wait_for(&rec, crate::translation::enrich::TRANSCRIPT_ENRICHMENT_EVENT, 1).await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["sequence_id"], 1);
+        assert_eq!(events[0]["items"][0]["id"], "e1-1");
+        assert_eq!(events[0]["items"][0]["status"], "pending");
+        assert!(rec.events("translation-update").is_empty(), "translation untouched");
+
+        let list = s.set_enrichment_status(1, "e1-1", EnrichmentStatus::Accepted).unwrap();
+        assert_eq!(list[0].status, EnrichmentStatus::Accepted);
+        assert_eq!(s.enrichments()[&1][0].status, EnrichmentStatus::Accepted);
+        s.set_enrichment_status(1, "e1-1", EnrichmentStatus::Rejected).unwrap();
+        assert_eq!(s.enrichments()[&1][0].status, EnrichmentStatus::Rejected);
+        assert!(s.set_enrichment_status(1, "e1-9", EnrichmentStatus::Accepted).is_err());
+        assert!(s.set_enrichment_status(7, "e7-1", EnrichmentStatus::Accepted).is_err());
+
+        // Enrich switched off: new lines are not sent.
+        s.set_enrich(false);
+        s.forward(3, EN, 3.0);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn live_off_and_stop_end_enrichment() {
+        let s = session();
+        let rec = Recorder::default();
+        s.set_enrich(true);
+        s.start_enrichment(true, enrich_llm(Arc::default()), Arc::new(rec.clone()), Duration::from_millis(5)).unwrap();
+        assert!(s.on_live_switched(false) == false);
+        assert!(s.needs_enrichment_task(), "live on again restarts it");
+        // A queued line at stop is still processed within the drain.
+        s.start_enrichment(true, enrich_llm(Arc::default()), Arc::new(rec.clone()), Duration::from_secs(60)).unwrap();
+        s.forward(1, EN, 1.0);
+        s.finish(Duration::from_secs(2)).await;
+        assert_eq!(s.enrichments().len(), 1, "settled before the recording is saved");
     }
 }

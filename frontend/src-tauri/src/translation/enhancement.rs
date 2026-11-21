@@ -114,15 +114,18 @@ pub async fn save_enhancement_settings(pool: &SqlitePool, s: &EnhancementSetting
     s.validate()?;
     let glossary = normalize_glossary(&s.glossary).join("\n");
     // Legacy provider/model columns are NOT NULL: set on first insert, untouched on update.
+    // `lastNonEnrichLevel` follows every non-enrich level (enrich lasts one recording).
+    let last_non_enrich = (s.enhancement_level != LEVEL_ENRICH).then_some(s.enhancement_level.as_str());
     sqlx::query(
         r#"
         INSERT INTO transcript_settings
-            (id, provider, model, enhancementLevel, rollingSummaryEnabled, glossary)
-        VALUES ('1', $1, $2, $3, $4, $5)
+            (id, provider, model, enhancementLevel, rollingSummaryEnabled, glossary, lastNonEnrichLevel)
+        VALUES ('1', $1, $2, $3, $4, $5, COALESCE($6, 'correct'))
         ON CONFLICT(id) DO UPDATE SET
             enhancementLevel = excluded.enhancementLevel,
             rollingSummaryEnabled = excluded.rollingSummaryEnabled,
-            glossary = excluded.glossary
+            glossary = excluded.glossary,
+            lastNonEnrichLevel = COALESCE($6, transcript_settings.lastNonEnrichLevel)
         "#,
     )
     .bind(crate::audio::transcription::engine_selection::PROVIDER_PARAKEET)
@@ -130,10 +133,25 @@ pub async fn save_enhancement_settings(pool: &SqlitePool, s: &EnhancementSetting
     .bind(&s.enhancement_level)
     .bind(s.rolling_summary_enabled as i64)
     .bind(glossary)
+    .bind(last_non_enrich)
     .execute(pool)
     .await
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// A new recording starts: a saved `enrich` level goes back to the last saved non-enrich
+/// level. Returns true when it was reset.
+pub async fn reset_enrich_for_new_recording(pool: &SqlitePool) -> Result<bool, String> {
+    let result = sqlx::query(
+        "UPDATE transcript_settings SET enhancementLevel = lastNonEnrichLevel
+         WHERE id = '1' AND enhancementLevel = $1",
+    )
+    .bind(LEVEL_ENRICH)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(result.rows_affected() > 0)
 }
 
 /// Read the meeting glossary from `<folder>/metadata.json` (empty when absent or unreadable).
@@ -274,6 +292,30 @@ mod tests {
             .unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         pool
+    }
+
+    #[tokio::test]
+    async fn enrich_resets_to_saved_level_at_new_recording() {
+        let pool = pool().await;
+        let with = |level: &str| EnhancementSettings { enhancement_level: level.into(), ..EnhancementSettings::defaults() };
+        // Enrich chosen before any other save: back to the default level.
+        save_enhancement_settings(&pool, &with("enrich")).await.unwrap();
+        assert!(reset_enrich_for_new_recording(&pool).await.unwrap());
+        assert_eq!(load_enhancement_settings(&pool).await.unwrap().enhancement_level, "correct");
+
+        // Rephrase saved, then enrich for one meeting: the next recording is back on rephrase.
+        save_enhancement_settings(&pool, &with("rephrase")).await.unwrap();
+        save_enhancement_settings(&pool, &with("enrich")).await.unwrap();
+        assert_eq!(load_enhancement_settings(&pool).await.unwrap().enhancement_level, "enrich", "kept during the meeting");
+        assert!(reset_enrich_for_new_recording(&pool).await.unwrap());
+        assert_eq!(load_enhancement_settings(&pool).await.unwrap().enhancement_level, "rephrase");
+
+        // Off is a saved level too; a non-enrich level is left alone.
+        save_enhancement_settings(&pool, &with("off")).await.unwrap();
+        assert!(!reset_enrich_for_new_recording(&pool).await.unwrap());
+        save_enhancement_settings(&pool, &with("enrich")).await.unwrap();
+        reset_enrich_for_new_recording(&pool).await.unwrap();
+        assert_eq!(load_enhancement_settings(&pool).await.unwrap().enhancement_level, "off");
     }
 
     #[tokio::test]

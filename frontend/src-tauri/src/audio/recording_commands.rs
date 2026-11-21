@@ -153,6 +153,9 @@ static TRANSLATION_LISTENER_ID: Mutex<Option<tauri::EventId>> = Mutex::new(None)
 /// `transcript-enhanced` listener that writes improved lines into the recording saver.
 /// Removed with the translation listener at stop.
 static ENHANCED_LISTENER_ID: Mutex<Option<tauri::EventId>> = Mutex::new(None);
+/// `transcript-enrichment` listener that writes enrichment proposals into the recording
+/// saver. Removed with the translation listener at stop.
+static ENRICHMENT_LISTENER_ID: Mutex<Option<tauri::EventId>> = Mutex::new(None);
 
 const TRANSCRIPTION_RUNTIME_START_ERROR_CODE: &str =
     "TRANSCRIPTION_RUNTIME_INITIALIZATION_FAILED";
@@ -695,6 +698,7 @@ fn activate_recording_session<R: Runtime>(
                     translation_provider: None,
                     improved_text: None,
                     enhancement_level: None,
+                    enrichments: None,
                 };
 
                 if !update.is_partial {
@@ -752,6 +756,96 @@ fn activate_recording_session<R: Runtime>(
         });
         *ENHANCED_LISTENER_ID.lock().unwrap() = Some(listener_id);
     }
+
+    // Persist enrichment proposals (pending) as they arrive; accept / reject rewrite them.
+    {
+        use tauri::Listener;
+        if let Some(old) = ENRICHMENT_LISTENER_ID.lock().unwrap().take() {
+            app.unlisten(old);
+        }
+        let listener_id = app.listen(crate::translation::enrich::TRANSCRIPT_ENRICHMENT_EVENT, move |event: tauri::Event| {
+            let Some((sequence_id, items)) = parse_transcript_enrichment(event.payload()) else {
+                return;
+            };
+            if let Ok(manager_guard) = RECORDING_MANAGER.lock() {
+                if let Some(manager) = manager_guard.as_ref() {
+                    manager.set_segment_enrichments(sequence_id, items);
+                }
+            }
+        });
+        *ENRICHMENT_LISTENER_ID.lock().unwrap() = Some(listener_id);
+    }
+}
+
+/// `(sequence_id, items)` from a `transcript-enrichment` payload.
+fn parse_transcript_enrichment(payload: &str) -> Option<(u64, Vec<crate::translation::enrich::Enrichment>)> {
+    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let items = serde_json::from_value(value["items"].clone()).ok()?;
+    Some((value["sequence_id"].as_u64()?, items))
+}
+
+/// A new recording: a saved `enrich` level goes back to the last saved non-enrich level
+/// (enrich lasts one recording).
+async fn reset_enrich_for_new_recording<R: Runtime>(app: &AppHandle<R>) {
+    let Some(state) = app.try_state::<crate::state::AppState>() else {
+        return;
+    };
+    match crate::translation::enhancement::reset_enrich_for_new_recording(state.db_manager.pool()).await {
+        Ok(true) => info!("Enhancement level enrich reset for the new recording"),
+        Ok(false) => {}
+        Err(e) => warn!("Could not reset the enrich level: {}", e),
+    }
+}
+
+/// Accept or reject an enrichment proposal of the recording in progress: the session
+/// and transcripts.json are updated. Returns the line's list.
+pub(crate) fn set_live_enrichment_status(
+    sequence_id: u64,
+    id: &str,
+    status: crate::translation::enrich::EnrichmentStatus,
+) -> Result<Vec<crate::translation::enrich::Enrichment>, String> {
+    if !recording_live() {
+        return Err("No recording in progress".to_string());
+    }
+    let guard = RECORDING_MANAGER.lock().unwrap();
+    let manager = guard.as_ref().ok_or("No recording in progress")?;
+    let items = manager.live_translation().set_enrichment_status(sequence_id, id, status)?;
+    manager.set_segment_enrichments(sequence_id, items.clone());
+    Ok(items)
+}
+
+/// Start the enrichment task when the level is `enrich`, live transcription is on and the
+/// summary provider is a cloud one (the rolling summary's gate). Missing key or a local
+/// provider: it stays off silently. A running task is left alone.
+async fn sync_live_enrichment<R: Runtime>(app: &AppHandle<R>) {
+    use crate::attachments::interim_summary as interim;
+    use crate::translation::enrich;
+
+    let Ok((slot, _session, translation)) = current_live_session() else {
+        return;
+    };
+    if !translation.needs_enrichment_task() || slot.current().await.is_none() {
+        return;
+    }
+    let Some(state) = app.try_state::<crate::state::AppState>() else {
+        return;
+    };
+    let pool = state.db_manager.pool().clone();
+    if let Err(reason) = interim::resolve_llm_config(&pool).await {
+        info!("Enrichment not started: {}", reason);
+        return;
+    }
+    let client = reqwest::Client::new();
+    let llm = move |system: String, user: String| {
+        let (pool, client) = (pool.clone(), client.clone());
+        async move { interim::resolve_llm_config(&pool).await?.complete(&client, &system, &user).await }
+    };
+    let live_on = slot.current().await.is_some();
+    match translation.start_enrichment(live_on, llm, std::sync::Arc::new(app.clone()), enrich::ENRICH_DELAY) {
+        Ok(true) => info!("Enrichment on"),
+        Ok(false) => {}
+        Err(e) => warn!("Enrichment not started: {}", e),
+    }
 }
 
 /// `(sequence_id, improved text, level)` from a `transcript-enhanced` payload.
@@ -783,6 +877,8 @@ pub(crate) async fn refresh_live_enhancement<R: Runtime>(app: &AppHandle<R>) {
         .unwrap_or_else(|_| crate::translation::enhancement::EnhancementSettings::defaults());
     // The session applies "correct only with translation on" itself.
     translation.set_level(crate::translation::prompt::EnhanceLevel::from_setting(&settings.enhancement_level));
+    // `enrich` also rephrases (above) and adds the separate enrichment request.
+    translation.set_enrich(settings.enhancement_level == crate::translation::enhancement::LEVEL_ENRICH);
     let global = crate::translation::enhancement::normalize_glossary(&settings.glossary);
     let meeting = current_recording_folder_and_time()
         .map(|(folder, _)| crate::translation::enhancement::read_meeting_glossary(&folder))
@@ -795,6 +891,7 @@ pub(crate) async fn refresh_live_enhancement<R: Runtime>(app: &AppHandle<R>) {
     }
     translation.set_glossary(glossary);
     sync_rolling_summary(app).await;
+    sync_live_enrichment(app).await;
 
     if !translation.needs_enhancement_worker() || slot.current().await.is_none() {
         return;
@@ -1042,6 +1139,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     if translation_on {
         let _ = app.emit(LIVE_TRANSLATION_CHANGED_EVENT, serde_json::json!({ "enabled": true }));
     }
+    reset_enrich_for_new_recording(&app).await;
     refresh_live_enhancement(&app).await;
 
     // Emit success event
@@ -1193,6 +1291,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     if translation_on {
         let _ = app.emit(LIVE_TRANSLATION_CHANGED_EVENT, serde_json::json!({ "enabled": true }));
     }
+    reset_enrich_for_new_recording(&app).await;
     refresh_live_enhancement(&app).await;
 
     // Emit success event
@@ -1448,6 +1547,9 @@ async fn stop_recording_for_session<R: Runtime>(
             for (sequence_id, (text, level)) in translation.improvements() {
                 manager.set_segment_improved(sequence_id, text, level);
             }
+            for (sequence_id, items) in translation.enrichments() {
+                manager.set_segment_enrichments(sequence_id, items);
+            }
         }
     }
     {
@@ -1456,6 +1558,9 @@ async fn stop_recording_for_session<R: Runtime>(
             app.unlisten(listener_id);
         }
         if let Some(listener_id) = ENHANCED_LISTENER_ID.lock().unwrap().take() {
+            app.unlisten(listener_id);
+        }
+        if let Some(listener_id) = ENRICHMENT_LISTENER_ID.lock().unwrap().take() {
             app.unlisten(listener_id);
         }
     }
@@ -1865,7 +1970,7 @@ pub async fn set_live_transcription<R: Runtime>(
         let _ = app.emit(LIVE_TRANSLATION_CHANGED_EVENT, serde_json::json!({ "enabled": false }));
     }
     // Live on again: the enhancement level resumes (translation does not).
-    if selection.is_some() && translation.needs_enhancement_worker() {
+    if selection.is_some() && (translation.needs_enhancement_worker() || translation.needs_enrichment_task()) {
         refresh_live_enhancement(&app).await;
     }
     // Rolling summary follows live transcription (off stops it, on resumes it).

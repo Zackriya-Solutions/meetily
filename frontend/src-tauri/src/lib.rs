@@ -959,6 +959,8 @@ pub fn run() {
             translation::enhancement::commands::get_enhancement_settings,
             translation::enhancement::commands::save_enhancement_settings,
             translation::enhancement::commands::set_meeting_glossary,
+            translation::enrich::commands::accept_enrichment,
+            translation::enrich::commands::reject_enrichment,
             translation::enhancement::commands::get_meeting_glossary,
             meeting_detect::commands::get_meeting_detection_settings,
             meeting_detect::commands::save_meeting_detection_settings,

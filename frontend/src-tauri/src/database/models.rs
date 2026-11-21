@@ -39,6 +39,10 @@ pub struct Transcript {
     pub translation: Option<String>,
     pub translation_lang: Option<String>,
     pub translation_provider: Option<String>,
+    // Live enhancement: improved line, its level, enrichment proposals (JSON)
+    pub improved_text: Option<String>,
+    pub enhancement_level: Option<String>,
+    pub enrichments: Option<String>,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]

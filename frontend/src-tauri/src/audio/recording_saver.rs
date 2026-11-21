@@ -35,6 +35,9 @@ pub struct TranscriptSegment {
     /// "correct" | "rephrase": the level `improved_text` was made with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enhancement_level: Option<String>,
+    /// Enrichment proposals with their status (pending / accepted / rejected).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrichments: Option<Vec<crate::translation::enrich::Enrichment>>,
 }
 
 /// Serialize `metadata`, keeping the `glossary` a user set on the existing file
@@ -101,6 +104,8 @@ pub struct RecordingSaver {
     pending_translations: Arc<Mutex<std::collections::HashMap<u64, (String, Option<String>)>>>,
     /// Improvements that arrived before their segment: sequence_id -> (text, level).
     pending_improvements: Arc<Mutex<std::collections::HashMap<u64, (String, String)>>>,
+    /// Enrichments that arrived before their segment.
+    pending_enrichments: Arc<Mutex<std::collections::HashMap<u64, Vec<crate::translation::enrich::Enrichment>>>>,
     is_saving: Arc<Mutex<bool>>,
 }
 
@@ -118,6 +123,7 @@ impl RecordingSaver {
             transcript_segments: Arc::new(Mutex::new(Vec::new())),
             pending_translations: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pending_improvements: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            pending_enrichments: Arc::new(Mutex::new(std::collections::HashMap::new())),
             is_saving: Arc::new(Mutex::new(false)),
         }
     }
@@ -185,6 +191,9 @@ impl RecordingSaver {
                     segment.improved_text = existing.improved_text.take();
                     segment.enhancement_level = existing.enhancement_level.take();
                 }
+                if segment.enrichments.is_none() {
+                    segment.enrichments = existing.enrichments.take();
+                }
                 *existing = segment.clone();
                 info!("Updated transcript segment {} (seq: {}) - total segments: {}",
                       segment.id, segment.sequence_id, segments.len());
@@ -211,6 +220,13 @@ impl RecordingSaver {
                         segment.improved_text = Some(text);
                         segment.enhancement_level = Some(level);
                     }
+                }
+                if segment.enrichments.is_none() {
+                    segment.enrichments = self
+                        .pending_enrichments
+                        .lock()
+                        .ok()
+                        .and_then(|mut p| p.remove(&segment.sequence_id));
                 }
                 segments.push(segment.clone());
                 info!("Added new transcript segment {} (seq: {}) - total segments: {}",
@@ -290,6 +306,36 @@ impl RecordingSaver {
         }
     }
 
+    /// Set the enrichment proposals (with their status) of the segment with this
+    /// sequence id, replacing the previous list, and rewrite transcripts.json. A list that
+    /// arrives before its segment is kept and attached when the segment is added.
+    pub fn set_segment_enrichments(&self, sequence_id: u64, items: Vec<crate::translation::enrich::Enrichment>) {
+        let attached = match self.transcript_segments.lock() {
+            Ok(mut segments) => match segments.iter_mut().find(|s| s.sequence_id == sequence_id) {
+                Some(segment) => {
+                    segment.enrichments = Some(items.clone());
+                    true
+                }
+                None => false,
+            },
+            Err(_) => {
+                error!("Failed to lock transcript segments for enrichments");
+                return;
+            }
+        };
+        if !attached {
+            if let Ok(mut pending) = self.pending_enrichments.lock() {
+                pending.insert(sequence_id, items);
+            }
+            return;
+        }
+        if let Some(folder) = &self.meeting_folder {
+            if self.write_transcripts_json(folder).is_err() {
+                warn!("Failed to write transcript enrichment update");
+            }
+        }
+    }
+
     /// Legacy method for backward compatibility - converts text to basic segment
     pub fn add_transcript_chunk(&self, text: String) {
         let segment = TranscriptSegment {
@@ -305,6 +351,7 @@ impl RecordingSaver {
             translation_provider: None,
             improved_text: None,
             enhancement_level: None,
+            enrichments: None,
         };
         self.add_transcript_segment(segment);
     }
@@ -722,6 +769,7 @@ mod metadata_live_tests {
             translation_provider: None,
             improved_text: None,
             enhancement_level: None,
+            enrichments: None,
         }
     }
 
@@ -787,6 +835,39 @@ mod metadata_live_tests {
         let json = written(dir.path());
         assert_eq!(json["segments"][1]["improved_text"], "Second.");
         assert_eq!(json["segments"][1]["enhancement_level"], "correct");
+    }
+
+    #[test]
+    fn segment_enrichments_written_and_kept_across_upserts() {
+        use crate::translation::enrich::{Confidence, EnrichSource, Enrichment, EnrichmentStatus, SourceKind};
+        let item = |id: &str, status| Enrichment {
+            id: id.into(),
+            text: "an addition".into(),
+            anchor: String::new(),
+            confidence: Confidence::High,
+            source: EnrichSource { kind: SourceKind::General, at: None },
+            status,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut saver = RecordingSaver::new();
+        saver.meeting_folder = Some(dir.path().to_path_buf());
+
+        saver.add_transcript_segment(seg(1, 0.0));
+        saver.set_segment_enrichments(1, vec![item("e1-1", EnrichmentStatus::Pending)]);
+        let json = written(dir.path());
+        assert_eq!(json["segments"][0]["enrichments"][0]["id"], "e1-1");
+        assert_eq!(json["segments"][0]["enrichments"][0]["status"], "pending");
+
+        // Accepting replaces the list; the transcript upsert keeps it.
+        saver.set_segment_enrichments(1, vec![item("e1-1", EnrichmentStatus::Accepted)]);
+        saver.add_transcript_segment(seg(1, 0.0));
+        assert_eq!(written(dir.path())["segments"][0]["enrichments"][0]["status"], "accepted");
+
+        // Early arrival is attached with the segment.
+        saver.set_segment_enrichments(2, vec![item("e2-1", EnrichmentStatus::Pending)]);
+        saver.add_transcript_segment(seg(2, 3.0));
+        assert_eq!(written(dir.path())["segments"][1]["enrichments"][0]["id"], "e2-1");
+        assert!(written(dir.path())["segments"][0].get("translation").is_none());
     }
 
     #[test]

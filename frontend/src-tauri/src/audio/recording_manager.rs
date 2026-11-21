@@ -588,6 +588,11 @@ impl RecordingManager {
         self.recording_saver.set_segment_improved(sequence_id, text, level);
     }
 
+    /// Set a transcript line's enrichment proposals (with their status) in transcripts.json.
+    pub fn set_segment_enrichments(&self, sequence_id: u64, items: Vec<crate::translation::enrich::Enrichment>) {
+        self.recording_saver.set_segment_enrichments(sequence_id, items);
+    }
+
     /// Attach a live translation to a transcript line (persisted to transcripts.json).
     pub fn set_segment_translation(&self, sequence_id: u64, text: String, provider: Option<String>) {
         self.recording_saver.set_segment_translation(sequence_id, text, provider);
