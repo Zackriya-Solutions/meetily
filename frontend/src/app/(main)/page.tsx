@@ -225,7 +225,7 @@ export default function Home() {
           status !== RecordingStatus.SAVING && (
             <div className="absolute bottom-12 left-0 right-0 z-10">
               <div className="flex justify-center pl-8">
-                <div className="w-2/3 max-w-[750px] flex justify-center">
+                <div className="w-full max-w-[750px] px-4 flex justify-center">
                   <div className="bg-white rounded-full shadow-lg flex items-center">
                     <RecordingControls
                       isRecording={recordingState.isRecording}

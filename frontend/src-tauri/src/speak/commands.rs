@@ -219,15 +219,18 @@ where
     f(session).await
 }
 
+/// `enable`: the switch in the live controls turns the feature on with this start; it is
+/// saved as enabled only once the session started (see `start_enabling`).
 async fn build_running<R: Runtime>(
     app: &AppHandle<R>,
     faults: super::output::FaultSender,
+    enable: bool,
 ) -> Result<Running, String> {
     let state = app.try_state::<crate::state::AppState>().ok_or("The app is still starting.")?;
     let pool = state.db_manager.pool().clone();
     let s = settings::load_speak_settings(&pool).await?;
     crate::audio::sentence_limit::refresh_from_db(&pool).await;
-    if !s.enabled {
+    if !s.enabled && !enable {
         // Shortcuts are registered only while the feature is enabled; so is the session.
         return Err("Turn on speak translated in the settings first.".to_string());
     }
@@ -320,18 +323,44 @@ fn follow_review_shortcuts<R: Runtime>(app: &AppHandle<R>, mut review: tokio::sy
 /// Start, or resume when paused. ⌥⇧S stays registered; the review shortcuts follow the
 /// pending sentences.
 pub async fn start<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    start_enabling(app, false).await
+}
+
+/// Saves the feature as enabled (after a start that turned it on): the panel, the
+/// widget and the column follow the settings event.
+async fn persist_enabled<R: Runtime>(app: &AppHandle<R>) {
+    let Some(state) = app.try_state::<crate::state::AppState>() else { return };
+    let pool = state.db_manager.pool();
+    let Ok(mut s) = settings::load_speak_settings(pool).await else { return };
+    if s.enabled {
+        return;
+    }
+    s.enabled = true;
+    if settings::save_speak_settings(pool, &s).await.is_ok() {
+        let _ = app.emit("speak-settings-changed", &s);
+    } else {
+        log::warn!("Speak translated started, but turning it on in the settings failed");
+    }
+}
+
+/// `enable`: also turn the feature on, saved only when the start succeeds (M-6: a
+/// refused start leaves it off, without its column or shortcuts).
+pub async fn start_enabling<R: Runtime>(app: &AppHandle<R>, enable: bool) -> Result<(), String> {
     let manager = app.try_state::<SpeakManager>().ok_or("The app is still starting.")?;
     let mut guard = manager.running.lock().await;
     if let Some(running) = guard.as_ref() {
         return running.session.resume().await;
     }
     let (faults, fault_rx) = tokio::sync::mpsc::unbounded_channel();
-    match build_running(app, faults).await {
+    match build_running(app, faults, enable).await {
         Ok(running) => {
             let review = running.session.review_watch();
             let session = running.session.clone();
             *guard = Some(running);
             drop(guard);
+            if enable {
+                persist_enabled(app).await;
+            }
             shortcuts::reset_taken_reports();
             shortcuts::register_toggle(app);
             follow_review_shortcuts(app, review);
@@ -401,9 +430,10 @@ pub async fn toggle<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     }
 }
 
+/// `enable`: turn the feature on with this start (saved only if it starts).
 #[tauri::command]
-pub async fn speak_start<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
-    start(&app).await
+pub async fn speak_start<R: Runtime>(app: AppHandle<R>, enable: Option<bool>) -> Result<(), String> {
+    start_enabling(&app, enable.unwrap_or(false)).await
 }
 
 #[tauri::command]

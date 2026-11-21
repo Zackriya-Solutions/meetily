@@ -458,3 +458,20 @@ describe('ElevenLabs Scribe in the live bar', () => {
     expect(store.get('meetily.liveEngineChosen')).toBe('1');
   });
 });
+
+describe('beside the speak column (I-3)', () => {
+  test('the controls go compact while the speak column is open', async () => {
+    const { SpeakColumnContext } = await import('../../src/lib/speak');
+    await act(async () => {
+      renderer = create(
+        <SpeakColumnContext.Provider value={true}><LiveTranscriptionControl isRecording={false} /></SpeakColumnContext.Provider>,
+      );
+    });
+    await act(async () => { await new Promise(r => setTimeout(r, 0)); });
+    const box = renderer!.root.findAll(n => typeof n.type === 'string' && n.props['data-compact'] !== undefined)[0];
+    expect(box).toBeDefined();
+    expect(String(box.props.className)).not.toContain('max-w-xl');
+    // The switches keep their accessible names.
+    expect(switches().map(s => s.props['aria-label'])).toContain('Live transcript');
+  });
+});

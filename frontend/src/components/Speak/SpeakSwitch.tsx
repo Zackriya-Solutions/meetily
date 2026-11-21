@@ -14,8 +14,8 @@ interface Props {
 }
 
 /**
- * "Speak translated" in the live controls row. On: turns the feature on (saved, so the
- * shortcuts and the column follow) when it is off, then starts or resumes the session.
+ * "Speak translated" in the live controls row. On: starts or resumes the session; when
+ * the feature is off the start turns it on (saved only after a successful start).
  * Off: pauses it (the session, its sentences and ⌥⇧S stay; "Off" in the panel ends it).
  */
 export function SpeakSwitch({ api = defaultSpeakApi, disabled = false, onError }: Props) {
@@ -23,12 +23,12 @@ export function SpeakSwitch({ api = defaultSpeakApi, disabled = false, onError }
   const [busy, setBusy] = useState(false);
 
   const turnOn = async () => {
-    // A fresh read: the hook's copy may be older than a save made elsewhere.
+    // A fresh read: the hook's copy may be older than a save made elsewhere. When the
+    // feature is off, the start turns it on and saves that only once it started (a
+    // refused start leaves it off: no column, no shortcuts).
     const current = await api.invoke<SpeakSettingsData>('get_speak_settings');
-    if (current && !current.enabled) {
-      await api.invoke('save_speak_settings', { settings: { ...current, enabled: true } });
-    }
-    await api.invoke('speak_start');
+    if (current && !current.enabled) await api.invoke('speak_start', { enable: true });
+    else await api.invoke('speak_start');
   };
 
   const onChange = async (checked: boolean) => {

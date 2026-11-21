@@ -2,16 +2,31 @@
 
 import { useEffect, useState, type ReactNode } from 'react';
 import { SpeakPanel } from '@/components/Speak/SpeakPanel';
-import { defaultSpeakApi, onCardEditRequest, useSpeakEnabled, type SpeakApi } from '@/lib/speak';
+import {
+  defaultSpeakApi,
+  onCardEditRequest,
+  onTypeBoxFocusRequest,
+  SpeakColumnContext,
+  useSpeakEnabled,
+  type SpeakApi,
+} from '@/lib/speak';
 
 const COLLAPSED_KEY = 'speakColumnCollapsed';
+/** Below this window width the column starts collapsed (unless the user opened it before). */
+export const COLUMN_AUTO_COLLAPSE_WIDTH = 1280;
 
-function readCollapsed(): boolean {
+/** The remembered choice, or null when the user never chose. */
+function readCollapsed(): boolean | null {
   try {
-    return typeof window !== 'undefined' && window.localStorage?.getItem(COLLAPSED_KEY) === '1';
+    const v = typeof window !== 'undefined' ? window.localStorage?.getItem(COLLAPSED_KEY) : null;
+    return v === '1' ? true : v === '0' ? false : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+function currentWidth(): number {
+  return typeof window !== 'undefined' && typeof window.innerWidth === 'number' ? window.innerWidth : 1400;
 }
 
 function writeCollapsed(value: boolean) {
@@ -28,6 +43,8 @@ interface Props {
   /** The floating recording bar and live controls, centred over the transcript. */
   bar: ReactNode;
   api?: SpeakApi;
+  /** Window width used for the default (tests). */
+  windowWidth?: number;
 }
 
 /**
@@ -35,23 +52,26 @@ interface Props {
  * column on the right (only while the feature is on; collapsible). The recording bar
  * sits over the transcript column.
  */
-export function RecordingColumns({ transcript, bar, api = defaultSpeakApi }: Props) {
+export function RecordingColumns({ transcript, bar, api = defaultSpeakApi, windowWidth }: Props) {
   const enabled = useSpeakEnabled(api);
-  const [collapsed, setCollapsed] = useState(readCollapsed);
+  const [collapsed, setCollapsed] = useState(
+    () => readCollapsed() ?? (windowWidth ?? currentWidth()) < COLUMN_AUTO_COLLAPSE_WIDTH,
+  );
 
   const setAndRemember = (value: boolean) => {
     setCollapsed(value);
     writeCollapsed(value);
   };
 
-  // ✎ Edit in the widget: the card must be visible.
+  // ✎ Edit and ⌨ in the widget: the card / the type box must be visible.
   useEffect(() => onCardEditRequest(() => setAndRemember(false)), []);
+  useEffect(() => onTypeBoxFocusRequest(() => setAndRemember(false)), []);
 
   return (
     <div className="relative flex min-w-0 flex-1 overflow-hidden">
       <div className="relative flex min-w-0 flex-1">
         {transcript}
-        {bar}
+        <SpeakColumnContext.Provider value={enabled && !collapsed}>{bar}</SpeakColumnContext.Provider>
       </div>
       {enabled && (collapsed ? (
         <button type="button" aria-label="Show Speak translated" title="Show Speak translated"

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { Enrichment } from '@/lib/enhancement';
@@ -22,7 +22,13 @@ export interface SpeakSettingsData {
   voiceId: string;
   passThroughWhenPaused: boolean;
   monitor: boolean;
+  /** "ptt": the microphone is heard only while the talk button (or ⌥Space) is held. */
+  listenMode: ListenMode;
+  /** Always listening only: keep English voice sentences (else they are dropped). */
+  alsoSpeakEnglish: boolean;
 }
+
+export type ListenMode = 'ptt' | 'always';
 
 /** `list_speak_devices`. */
 export interface SpeakDevices {
@@ -231,20 +237,20 @@ export function speakWidgetStatus(state: SpeakStateName, list: Utterance[]): Spe
 
 // A "focus the type box" request made while the panel is not mounted (the widget's ⌨).
 let focusRequested = false;
-const FOCUS_WINDOW_EVENT = 'speak-focus-request';
+const focusListeners = new Set<() => void>();
 export function requestTypeBoxFocus() {
   focusRequested = true;
-  if (typeof window !== 'undefined') window.dispatchEvent(new Event(FOCUS_WINDOW_EVENT));
+  focusListeners.forEach(fn => fn());
 }
 export function consumeTypeBoxFocusRequest(): boolean {
   const was = focusRequested;
   focusRequested = false;
   return was;
 }
+/** Listeners see every request (the column opens); the panel consumes it. */
 export function onTypeBoxFocusRequest(fn: () => void): Unlisten {
-  if (typeof window === 'undefined') return () => {};
-  window.addEventListener(FOCUS_WINDOW_EVENT, fn);
-  return () => window.removeEventListener(FOCUS_WINDOW_EVENT, fn);
+  focusListeners.add(fn);
+  return () => { focusListeners.delete(fn); };
 }
 
 // "Edit this card" from the widget's ✎, also when no panel is mounted yet.
@@ -321,14 +327,75 @@ export function useWidgetHidden(api: SpeakApi): boolean {
   return hidden;
 }
 
+// ---------------------------------------------------------------------------------------
+// Card clicks (C-1): a click acts only on a sentence the user has seen.
+// ---------------------------------------------------------------------------------------
+
+/** Clock of the click guards (replaceable in tests). */
+export const speakClock = { now: () => Date.now() };
+/** A card's Send / ✕ act only once it has waited for review this long (as ⌥⏎ / ⌥⌫). */
+export const CARD_MIN_AGE_MS = 500;
+/** After a send or discard, a click on another card this soon is ignored (a double click after the layout moved). */
+export const CARD_SWITCH_LOCK_MS = 700;
+let lastCardAction: { id: number; at: number } | null = null;
+
+/** True when a Send / ✕ click on card `id`, actionable since `since`, may act; records it. */
+export function takeCardClick(id: number, since: number | null): boolean {
+  const now = speakClock.now();
+  if (since === null || now - since < CARD_MIN_AGE_MS) return false;
+  if (lastCardAction && lastCardAction.id !== id) {
+    const d = now - lastCardAction.at;
+    if (d >= 0 && d < CARD_SWITCH_LOCK_MS) return false;
+  }
+  lastCardAction = { id, at: now };
+  return true;
+}
+
+// ---------------------------------------------------------------------------------------
+// Levels (M-7): a small store read only by the meters, so level events re-render nothing else.
+// ---------------------------------------------------------------------------------------
+
+export interface LevelStore {
+  get(): SpeakLevels;
+  set(levels: SpeakLevels): void;
+  subscribe(fn: () => void): Unlisten;
+}
+
+const ZERO_LEVELS: SpeakLevels = { mic: 0, out: 0 };
+
+export function createLevelStore(): LevelStore {
+  let current = ZERO_LEVELS;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => current,
+    set: next => {
+      if (next.mic === current.mic && next.out === current.out) return;
+      current = next;
+      listeners.forEach(fn => fn());
+    },
+    subscribe: fn => { listeners.add(fn); return () => { listeners.delete(fn); }; },
+  };
+}
+
+/** The current levels (re-renders only the caller). */
+export function useLevels(store: LevelStore): SpeakLevels {
+  return useSyncExternalStore(store.subscribe, store.get, store.get);
+}
+
+/** True inside the recording page while the speak column is open (the live controls go compact). */
+export const SpeakColumnContext = createContext(false);
+export function useSpeakColumnOpen(): boolean {
+  return useContext(SpeakColumnContext);
+}
+
 export interface SpeakController {
   settings: SpeakSettingsData | null;
   state: SpeakStateName;
   utterances: Utterance[];
   cost: SpeakCost;
   error: string | null;
-  /** Mic and "To Meet" levels (0..1). */
-  levels: SpeakLevels;
+  /** Mic and "To Meet" levels (0..1), read with `useLevels`. */
+  levelStore: LevelStore;
   /** Scribe's partial text of the speech in progress ('' when none). */
   partial: string;
   /** Start, or resume when paused. */
@@ -359,7 +426,9 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
   const [utterances, setUtterances] = useState<Utterance[]>([]);
   const [cost, setCost] = useState<SpeakCost>({ sttSeconds: 0, ttsChars: 0 });
   const [error, setError] = useState<string | null>(null);
-  const [levels, setLevels] = useState<SpeakLevels>({ mic: 0, out: 0 });
+  const levelStoreRef = useRef<LevelStore | null>(null);
+  if (!levelStoreRef.current) levelStoreRef.current = createLevelStore();
+  const levelStore = levelStoreRef.current;
   const [partial, setPartial] = useState('');
   const stateRef = useRef<SpeakStateName>('off');
   // A state event already received is newer than the snapshot read after subscribing.
@@ -387,7 +456,7 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
       setState(next);
       if (next !== 'listening') {
         setPartial('');
-        if (next === 'off') setLevels({ mic: 0, out: 0 });
+        if (next === 'off') levelStore.set(ZERO_LEVELS);
       }
     };
 
@@ -403,10 +472,14 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
         setUtterances(list => applyUtterance(list, u));
       }),
       on<SpeakCost>('speak-cost', c => setCost(c)),
-      on<SpeakLevels>(SPEAK_LEVELS_EVENT, l => setLevels({
-        mic: Math.min(1, Math.max(0, Number(l?.mic) || 0)),
-        out: Math.min(1, Math.max(0, Number(l?.out) || 0)),
-      })),
+      on<SpeakLevels>(SPEAK_LEVELS_EVENT, l => {
+        // A late event from a session that already ended.
+        if (stateRef.current === 'off') return;
+        levelStore.set({
+          mic: Math.min(1, Math.max(0, Number(l?.mic) || 0)),
+          out: Math.min(1, Math.max(0, Number(l?.out) || 0)),
+        });
+      }),
       on<{ text?: string }>(SPEAK_PARTIAL_EVENT, p => {
         if (stateRef.current === 'listening' || !p?.text) setPartial((p?.text ?? '').trim());
       }),
@@ -428,7 +501,7 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
     ]));
 
     return () => { disposed = true; unlisteners.forEach(un => un()); };
-  }, [api]);
+  }, [api, levelStore]);
 
   const run = useCallback(async (command: string, args?: Record<string, unknown>): Promise<boolean> => {
     try {
@@ -459,7 +532,7 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
   }, [api, settings]);
 
   return {
-    settings, state, utterances, cost, error, levels, partial,
+    settings, state, utterances, cost, error, levelStore, partial,
     start: () => act('speak_start'),
     pause: () => act('speak_pause'),
     stopAudio: () => act('speak_stop_audio'),

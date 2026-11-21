@@ -13,8 +13,10 @@ import {
   onTypeBoxFocusRequest,
   wantsHeadphonesHint,
   startBlockedReason,
+  useLevels,
   useSpeak,
   useWidgetHidden,
+  type LevelStore,
   type SpeakApi,
 } from '@/lib/speak';
 import { UtteranceCard } from './UtteranceCard';
@@ -33,12 +35,15 @@ interface Props {
   onCollapse?: () => void;
 }
 
-function Meter({ label, level, color }: { label: string; level: number; color: string }) {
+function Meter({ label, store, pick, color, dim = false }: {
+  label: string; store: LevelStore; pick: 'mic' | 'out'; color: string; dim?: boolean;
+}) {
+  const level = useLevels(store)[pick];
   return (
     <div className="flex items-center gap-2 text-xs text-gray-500">
       <span className="w-12 shrink-0">{label}</span>
       <div className="relative h-1.5 flex-1 rounded-full bg-gray-200">
-        <div data-meter={label} className={`absolute h-full rounded-full ${color} transition-[width] duration-75`}
+        <div data-meter={label} className={`absolute h-full rounded-full ${dim ? 'bg-gray-400' : color} transition-[width] duration-75`}
           style={{ width: `${Math.round(level * 100)}%` }} />
       </div>
     </div>
@@ -55,7 +60,7 @@ export function SpeakPanel({ api = defaultSpeakApi, variant = 'page', onCollapse
   const typeRef = useRef<HTMLTextAreaElement>(null);
   const widgetHidden = useWidgetHidden(api);
   const [editRequest, setEditRequest] = useState<{ id: number; n: number } | null>(null);
-  const { settings, state, utterances, cost, error, levels, partial } = speak;
+  const { settings, state, utterances, cost, error, levelStore, partial } = speak;
   const column = variant === 'column';
 
   // ⌨ in the widget: focus the type box (also when the panel opens because of it).
@@ -100,8 +105,8 @@ export function SpeakPanel({ api = defaultSpeakApi, variant = 'page', onCollapse
           </div>
         </div>
         <div className="mt-3 space-y-2">
-          <Meter label="Mic" level={levels.mic} color="bg-green-500" />
-          <Meter label="To Meet" level={levels.out} color="bg-blue-500" />
+          <Meter label="Mic" store={levelStore} pick="mic" color="bg-green-500" />
+          <Meter label="To Meet" store={levelStore} pick="out" color="bg-blue-500" />
         </div>
         {partial && <p dir="rtl" className="mt-3 text-sm text-gray-500">يسمع: {partial}…</p>}
         {blocked && <p role="note" className="mt-2 text-sm text-amber-700">{blocked}</p>}

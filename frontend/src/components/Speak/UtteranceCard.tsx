@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { MAYBE_OTHER_LABEL, STATUS_LABEL, stageLine, type Utterance } from '@/lib/speak';
+import { MAYBE_OTHER_LABEL, speakClock, STATUS_LABEL, stageLine, takeCardClick, type Utterance } from '@/lib/speak';
 import type { SpeakController } from '@/lib/speak';
 
 type Actions = Pick<SpeakController, 'send' | 'discard' | 'edit' | 'retry' | 'acceptEnrichment' | 'rejectEnrichment'>;
@@ -27,6 +27,18 @@ const STATUS_TONE: Partial<Record<Utterance['status'], string>> = {
 /** One sentence: what you said, what they heard, the back-translation, additions. */
 export function UtteranceCard({ utterance: u, actions, compact = false, onEdit, editRequest }: Props) {
   const [editing, setEditing] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  // When the card last became actionable (waiting for review, or stopped): Send / ✕ act
+  // only after the user had time to see it (C-1). Kept in a ref, set during render, so a
+  // click in the same frame as the change already sees it.
+  const actionable = u.status === 'pending_review' || u.status === 'interrupted';
+  const seenStatus = useRef<string | null>(null);
+  const actionableSince = useRef<number | null>(null);
+  if (seenStatus.current !== u.status) {
+    seenStatus.current = u.status;
+    actionableSince.current = actionable ? speakClock.now() : null;
+  }
+  const guarded = (fn: () => void) => () => { if (takeCardClick(u.id, actionableSince.current)) fn(); };
   const [arabic, setArabic] = useState('');
   const [english, setEnglish] = useState('');
   const cardRef = useRef<HTMLDivElement>(null);
@@ -64,6 +76,9 @@ export function UtteranceCard({ utterance: u, actions, compact = false, onEdit, 
   const keepFocus = compact ? (e: { preventDefault(): void }) => e.preventDefault() : undefined;
 
   const text = compact ? 'text-[14px]' : 'text-base';
+  // The widget's card must fit its window with the buttons: long texts are clamped (I-2).
+  const clamp = compact && !expanded ? ' line-clamp-3' : '';
+  const long = compact && (u.said.length + (u.heard ?? '').length + (u.back ?? '').length) > 140;
   const tag = compact ? 'text-[11px]' : 'text-xs';
   const btnSize = compact ? 'px-2.5 py-0.5 text-[13px]' : 'px-3 py-1 text-sm';
   const primary = `rounded-md bg-gray-900 text-white hover:bg-gray-800 disabled:opacity-50 ${btnSize}`;
@@ -77,19 +92,24 @@ export function UtteranceCard({ utterance: u, actions, compact = false, onEdit, 
       className={`rounded-lg border bg-white ${compact ? 'space-y-1 p-2.5' : 'space-y-1.5 p-3'} ${highlighted ? 'border-blue-300' : 'border-gray-200'}`}
     >
       {u.said.trim() !== '' && (
-        <p dir="rtl" className={`${text} text-gray-900`}>
+        <p dir="rtl" className={`${text} text-gray-900${clamp}`} title={clamp ? u.said : undefined}>
           <span className={`${tag} ml-1 text-gray-500`}>قلتَ</span> {u.said}
         </p>
       )}
       {u.heard && (
-        <p dir="ltr" lang="en" className={`${text} font-medium text-gray-900`}>
+        <p dir="ltr" lang="en" className={`${text} font-medium text-gray-900${clamp}`} title={clamp ? u.heard : undefined}>
           <span className={`${tag} mr-1 font-normal text-gray-500`}>سمعوا</span> {u.heard}
         </p>
       )}
       {u.back && (
-        <p dir="rtl" lang="ar" className={`${compact ? 'text-[12px]' : 'text-sm'} text-gray-500`}>
+        <p dir="rtl" lang="ar" className={`${compact ? 'text-[12px]' : 'text-sm'} text-gray-500${clamp}`} title={clamp ? u.back : undefined}>
           <span className={`${tag} ml-1`}>عكسية</span> {u.back}
         </p>
+      )}
+      {long && (
+        <button type="button" aria-label={expanded ? 'Show less' : 'Show the whole sentence'}
+          className={`${tag} text-blue-700 hover:underline`} onMouseDown={keepFocus}
+          onClick={() => setExpanded(v => !v)}>{expanded ? 'Less' : 'More'}</button>
       )}
       {u.maybeOther && <p className={`${tag} text-amber-700`}>{MAYBE_OTHER_LABEL}</p>}
 
@@ -138,11 +158,11 @@ export function UtteranceCard({ utterance: u, actions, compact = false, onEdit, 
           )}
           {u.status === 'pending_review' && (
             <button type="button" aria-label={compact ? 'Send sentence' : undefined} title={u.maybeOther ? undefined : 'Send (⌥⏎)'}
-              className={primary} onMouseDown={keepFocus} onClick={() => void actions.send(u.id)}>✓ Send</button>
+              className={primary} onMouseDown={keepFocus} onClick={guarded(() => void actions.send(u.id))}>✓ Send</button>
           )}
           {u.status === 'interrupted' && (
             <button type="button" aria-label={compact ? 'Send sentence again' : undefined} className={primary}
-              onMouseDown={keepFocus} onClick={() => void actions.send(u.id)}>↻ Send again</button>
+              onMouseDown={keepFocus} onClick={guarded(() => void actions.send(u.id))}>↻ Send again</button>
           )}
           {canEdit && (
             <button type="button" className={secondary} onMouseDown={keepFocus}
@@ -150,7 +170,11 @@ export function UtteranceCard({ utterance: u, actions, compact = false, onEdit, 
           )}
           {canDiscard && (
             <button type="button" aria-label={compact ? 'Discard sentence' : 'Discard'} className={secondary}
-              onMouseDown={keepFocus} onClick={() => void actions.discard(u.id)}>✕</button>
+              onMouseDown={keepFocus} onClick={() => {
+                // Only a sentence waiting for review (or stopped) needs the guard; a failed
+                // or in-progress one is not sent anywhere by ✕.
+                if (!actionable || takeCardClick(u.id, actionableSince.current)) void actions.discard(u.id);
+              }}>✕</button>
           )}
           {u.status === 'failed' && u.error && <span className={`${tag} text-red-600`}>{u.error}</span>}
           {u.status !== 'failed' && !stage && STATUS_LABEL[u.status] && (

@@ -500,7 +500,7 @@ impl Events for RealEvents {
         let guard = state.read().await;
         if let Some(manager) = guard.as_ref() {
             // Goes through the manager, so notification preferences and DND apply.
-            let n = Notification::new("Meetily", AUTO_START_NOTIFICATION, NotificationType::RecordingStarted)
+            let n = Notification::new(crate::notifications::types::APP_NAME, AUTO_START_NOTIFICATION, NotificationType::RecordingStarted)
                 .with_priority(NotificationPriority::High)
                 .with_timeout(NotificationTimeout::Seconds(5));
             if let Err(e) = manager.show_notification(n).await {

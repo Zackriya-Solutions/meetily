@@ -9,8 +9,10 @@ import {
   SPEAK_EDIT_EVENT,
   SPEAK_FOCUS_EVENT,
   speakWidgetStatus,
+  useLevels,
   useSpeak,
   useSpeakNotice,
+  type LevelStore,
   type SpeakApi,
   type SpeakController,
 } from '@/lib/speak';
@@ -39,6 +41,19 @@ export function SpeakWidgetToggle({ speak }: { speak: SpeakController }) {
   );
 }
 
+/** Mic level, or "To Meet" while the translation plays (only this re-renders on level events). */
+function WidgetMeter({ store }: { store: LevelStore }) {
+  const levels = useLevels(store);
+  const speaking = levels.out > 0;
+  const level = speaking ? levels.out : levels.mic;
+  return (
+    <div className="relative h-1 min-w-[2rem] flex-1 rounded-full bg-gray-200" title={speaking ? 'To Meet' : 'Mic'}>
+      <div className={`absolute h-full rounded-full ${speaking ? 'bg-blue-500' : 'bg-green-500'}`}
+        style={{ width: `${Math.round(level * 100)}%` }} />
+    </div>
+  );
+}
+
 interface BodyProps {
   speak: SpeakController;
   showMain: () => Promise<void>;
@@ -55,8 +70,6 @@ export function SpeakWidgetBody({ speak, showMain, emit }: BodyProps) {
   const pending = oldestPending(speak.utterances);
   const card = pending ?? latestInterrupted(speak.utterances);
   const status = speakWidgetStatus(speak.state, speak.utterances);
-  const speaking = speak.levels.out > 0;
-  const level = speaking ? speak.levels.out : speak.levels.mic;
 
   const openTypeBox = () => {
     void showMain().catch(() => {});
@@ -72,10 +85,7 @@ export function SpeakWidgetBody({ speak, showMain, emit }: BodyProps) {
       <div className="flex items-center gap-2 text-xs text-gray-500">
         <span aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${DOT[speak.state]}`} />
         <span role="status" aria-label="Speak state" className={`shrink-0 truncate ${TONE[status.tone]}`}>{status.text}</span>
-        <div className="relative h-1 min-w-[2rem] flex-1 rounded-full bg-gray-200" title={speaking ? 'To Meet' : 'Mic'}>
-          <div className={`absolute h-full rounded-full ${speaking ? 'bg-blue-500' : 'bg-green-500'}`}
-            style={{ width: `${Math.round(level * 100)}%` }} />
-        </div>
+        <WidgetMeter store={speak.levelStore} />
         <button type="button" aria-label="Type to speak" title="Type to speak (opens nidal meet)"
           onMouseDown={keepFocus} onClick={openTypeBox} className={`${iconBtn} h-5 w-5 text-[12px]`}>⌨</button>
       </div>
@@ -84,7 +94,8 @@ export function SpeakWidgetBody({ speak, showMain, emit }: BodyProps) {
       )}
       {card && (
         <div className="mt-2" data-speak-pending="">
-          <UtteranceCard utterance={card} actions={speak} compact onEdit={editInMain} />
+          {/* Keyed by id: a press that began on one sentence never completes on the next (C-1). */}
+          <UtteranceCard key={card.id} utterance={card} actions={speak} compact onEdit={editInMain} />
         </div>
       )}
     </div>

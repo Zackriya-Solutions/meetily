@@ -1,24 +1,30 @@
 import React from 'react';
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { SpeakPanel } from '../../src/components/Speak/SpeakPanel';
 import { SpeakSettings } from '../../src/components/Speak/SpeakSettings';
 import { SpeakWidgetControls } from '../../src/components/Speak/SpeakWidgetControls';
 import { Switch } from '../../src/components/ui/switch';
 import type { SpeakApi, SpeakSettingsData, Utterance } from '../../src/lib/speak';
-import { formatSpeakCost, MEET_SILENT_HINT, speakWidgetStatus, stageLine, SPEAK_EDIT_EVENT, requestCardEdit } from '../../src/lib/speak';
+import { speakClock, formatSpeakCost, MEET_SILENT_HINT, speakWidgetStatus, stageLine, SPEAK_EDIT_EVENT, requestCardEdit } from '../../src/lib/speak';
 import { SpeakTypeBox } from '../../src/components/Speak/SpeakTypeBox';
 import { RecordingWidget } from '../../src/components/RecordingWidget/RecordingWidget';
 
 let renderer: ReactTestRenderer | undefined;
 afterEach(async () => { if (renderer) await act(async () => renderer!.unmount()); renderer = undefined; });
+// Card clicks need the sentence to have been visible for a moment (C-1, covered in
+// speak-fix-wave.test.tsx): here every read of the clock is far later than the last.
+const realClock = speakClock.now;
+let fakeNow = 0;
+beforeEach(() => { speakClock.now = () => (fakeNow += 10_000); });
+afterEach(() => { speakClock.now = realClock; });
 const flush = () => act(async () => { for (let i = 0; i < 4; i++) await new Promise(r => setTimeout(r, 0)); });
 
 const SETTINGS: SpeakSettingsData = {
   enabled: true, mode: 'review', level: 'correct', inputDevice: null, outputDevice: 'BlackHole 2ch',
   sttProvider: 'elevenlabs', sttModel: 'scribe_v3', translationModel: 'claude-opus-5-5',
   ttsProvider: 'elevenlabs', ttsModel: 'eleven_flash_v2_5', voiceId: 'voice1',
-  passThroughWhenPaused: true, monitor: false,
+  passThroughWhenPaused: true, monitor: false, listenMode: 'always', alsoSpeakEnglish: false,
 };
 const DEVICES = { inputs: ['MacBook Mic', 'BlackHole 2ch', 'Speakers'], outputs: ['BlackHole 2ch', 'Speakers'], blackhole: 'BlackHole 2ch' };
 

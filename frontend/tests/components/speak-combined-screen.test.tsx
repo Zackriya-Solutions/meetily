@@ -15,7 +15,7 @@ const SETTINGS: SpeakSettingsData = {
   enabled: true, mode: 'review', level: 'correct', inputDevice: null, outputDevice: 'BlackHole 2ch',
   sttProvider: 'elevenlabs', sttModel: 'scribe_v3', translationModel: 'claude-opus-5-5',
   ttsProvider: 'elevenlabs', ttsModel: 'eleven_flash_v2_5', voiceId: 'voice1',
-  passThroughWhenPaused: true, monitor: false,
+  passThroughWhenPaused: true, monitor: false, listenMode: 'always', alsoSpeakEnglish: false,
 };
 
 function fakeApi(over: Record<string, unknown> = {}) {
@@ -67,32 +67,33 @@ describe('speak switch in the live controls', () => {
     await mount(<SpeakSwitch api={f.api} />);
     expect(speakSwitch().props.checked).toBe(false);
     await act(async () => { await speakSwitch().props.onCheckedChange(true); });
-    expect(f.called('save_speak_settings')[0][1]).toEqual({ settings: { ...SETTINGS, enabled: true } });
-    expect(f.called('speak_start').length).toBe(1);
-    const order = f.calls.map(c => c[0]).filter(c => c === 'save_speak_settings' || c === 'speak_start');
-    expect(order).toEqual(['save_speak_settings', 'speak_start']);
+    // The start itself turns the feature on, saved only once it started (M-6).
+    expect(f.called('speak_start').map(c => c[1])).toEqual([{ enable: true }]);
+    expect(f.called('save_speak_settings').length).toBe(0);
+    saved.enabled = true;
     f.fire('speak-state', { state: 'listening' });
     expect(speakSwitch().props.checked).toBe(true);
     // Off pauses (the session and the shortcuts stay); it never disables the feature.
     await act(async () => { await speakSwitch().props.onCheckedChange(false); });
     expect(f.called('speak_pause').length).toBe(1);
-    expect(f.called('save_speak_settings').length).toBe(1);
+    expect(f.called('save_speak_settings').length).toBe(0);
     f.fire('speak-state', { state: 'paused' });
     await act(async () => { await speakSwitch().props.onCheckedChange(true); });
     expect(f.called('speak_start').length).toBe(2);
-    expect(f.called('save_speak_settings').length).toBe(1);
+    expect(f.called('speak_start')[1][1]).toBeUndefined();
+    expect(f.called('save_speak_settings').length).toBe(0);
   });
 
   test('a refused enable shows why and does not start', async () => {
     const errors: string[] = [];
     const f = fakeApi({
       get_speak_settings: { ...SETTINGS, enabled: false, voiceId: '' },
-      save_speak_settings: new Error('Enter a voice ID before turning on speaking.'),
+      speak_start: new Error('Enter a voice ID before turning on speaking.'),
     });
     await mount(<SpeakSwitch api={f.api} onError={m => errors.push(m)} />);
     await act(async () => { await speakSwitch().props.onCheckedChange(true); });
     expect(errors).toEqual(['Enter a voice ID before turning on speaking.']);
-    expect(f.called('speak_start').length).toBe(0);
+    expect(f.called('save_speak_settings').length).toBe(0);
     expect(speakSwitch().props.checked).toBe(false);
   });
 });

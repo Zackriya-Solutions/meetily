@@ -69,7 +69,7 @@ pub trait NativeWindow {
     /// AppKit only; a no-op elsewhere.
     fn float_over_fullscreen(&self);
     /// Bring the window to the front without making it key or activating
-    /// Meetily (Tauri's `show()` makes the window key).
+    /// nidal meet (Tauri's `show()` makes the window key).
     fn order_front_without_focus(&self);
 }
 
@@ -218,7 +218,7 @@ pub fn open<R: Runtime>(app: &AppHandle<R>, settings: &WidgetSettings, reload: b
     let (x, y) = placement(app, settings, width);
 
     let window = WebviewWindowBuilder::new(app, WIDGET_LABEL, WebviewUrl::App(WIDGET_ROUTE.into()))
-        .title("Meetily recording")
+        .title("nidal meet recording")
         .inner_size(width, height)
         .min_inner_size(MIN_WIDTH, COLLAPSED_HEIGHT)
         .max_inner_size(MAX_WIDTH, MAX_HEIGHT)

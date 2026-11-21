@@ -9,6 +9,7 @@ import { EnhancementLevelPicker } from '@/components/EnhancementLevelPicker';
 import { MeetingGlossaryField } from '@/components/MeetingGlossaryField';
 import { MaxSentenceSelect } from '@/components/MaxSentenceSelect';
 import { SpeakSwitch } from '@/components/Speak/SpeakSwitch';
+import { useSpeakColumnOpen } from '@/lib/speak';
 import { useTranscriptionModels } from '@/hooks/useTranscriptionModels';
 import {
   CLAUDE_TRANSLATION_CONSENT_TEXT,
@@ -85,6 +86,7 @@ interface LiveTranscriptionControlProps {
  * `set_live_transcription` (the native side may reject the change, which reverts the switch).
  */
 export function LiveTranscriptionControl({ isRecording, disabled = false }: LiveTranscriptionControlProps) {
+  const compact = useSpeakColumnOpen();
   const [loaded, setLoaded] = useState(false);
   const [enabled, setEnabled] = useState(false);
   const [selection, setSelection] = useState<EngineSelection | null>(null);
@@ -328,7 +330,13 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
   if (!loaded || !selection) return null;
 
   return (
-    <div className="mt-3 flex w-full max-w-xl flex-wrap items-center justify-center gap-x-4 gap-y-2 rounded-2xl border border-gray-200 bg-gray-50 px-4 py-2 text-sm text-gray-700">
+    <div
+      data-compact={compact ? '' : undefined}
+      className={compact
+        // Beside the speak column the transcript column is narrow: tighter, smaller, full width.
+        ? 'mt-3 flex w-full flex-wrap items-center justify-center gap-x-2 gap-y-1.5 rounded-2xl border border-gray-200 bg-gray-50 px-2 py-1.5 text-xs text-gray-700'
+        : 'mt-3 flex w-full max-w-xl flex-wrap items-center justify-center gap-x-4 gap-y-2 rounded-2xl border border-gray-200 bg-gray-50 px-4 py-2 text-sm text-gray-700'}
+    >
       <label className="flex cursor-pointer items-center gap-2 font-medium">
         <Switch
           aria-label="Live transcript"
