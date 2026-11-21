@@ -124,6 +124,9 @@ struct State {
     provider: String,
     /// Every worker spawned this session (one per enable), awaited at stop.
     workers: Vec<JoinHandle<()>>,
+    /// Generation of the current worker (bumped per spawn, never reset): a fatal error
+    /// from an older, draining worker does not stop the current one.
+    generation: u64,
     /// Forwarded lines without a final (ok/failed) update yet.
     unresolved: BTreeSet<u64>,
     /// Final result per forwarded line: Some(arabic) or None (failed).
@@ -258,6 +261,7 @@ impl LiveTranslation {
                     sink: None,
                     provider: String::new(),
                     workers: Vec::new(),
+                    generation: 0,
                     unresolved: BTreeSet::new(),
                     outcomes: BTreeMap::new(),
                     lines: BTreeMap::new(),
@@ -286,7 +290,9 @@ impl LiveTranslation {
     fn spawn_worker(&self, state: &mut State, translator: Arc<dyn Translator>, sink: impl TranslationSink) {
         let sink: Arc<dyn TranslationSink> = Arc::new(sink);
         let (tx, rx) = unbounded_channel::<WorkItem>();
-        let tracking = TrackingSink { session: Arc::downgrade(&self.inner), sink: sink.clone() };
+        state.generation += 1;
+        let tracking =
+            TrackingSink { session: Arc::downgrade(&self.inner), sink: sink.clone(), generation: state.generation };
         state.provider = translator.provider_name();
         state.workers.push(spawn_worker_with_context(rx, translator, tracking, self.inner.context.clone()));
         state.sender = Some(tx);
@@ -730,6 +736,46 @@ fn word_as_enhancement(payload: &mut serde_json::Value) {
 struct TrackingSink {
     session: Weak<Inner>,
     sink: Arc<dyn TranslationSink>,
+    /// The worker's generation (see `State::generation`).
+    generation: u64,
+}
+
+/// What a fatal `translation-error` of a worker does to the session.
+enum FatalOutcome {
+    /// From an older worker the session already replaced: not shown, nothing stopped.
+    Stale,
+    /// Shown; `switched_off` when translation was on and is now off.
+    Shown { switched_off: bool },
+}
+
+impl Inner {
+    /// A worker of `generation` reported a fatal error. Checked and applied under one
+    /// lock, so an `enable` cannot slip in between.
+    fn on_fatal(&self, generation: u64, payload: &mut serde_json::Value) -> FatalOutcome {
+        let mut state = self.lock();
+        if state.generation != generation {
+            return FatalOutcome::Stale;
+        }
+        state.provider_failed = true;
+        let enhancement_only = payload.get("scope").and_then(|v| v.as_str()) == Some("enhancement");
+        if enhancement_only {
+            // Only the improvement stopped. The worker keeps translating while translation
+            // is on; otherwise it has nothing left to do.
+            if !state.translate_on {
+                drop(state.sender.take());
+            }
+            return FatalOutcome::Shown { switched_off: false };
+        }
+        drop(state.sender.take());
+        if !state.translate_on {
+            // Translation was off: only the transcript improvement stopped.
+            word_as_enhancement(payload);
+            return FatalOutcome::Shown { switched_off: false };
+        }
+        state.translate_on = false;
+        state.changes.push(TranslationChange { audio_time: (self.clock)(), enabled: false });
+        FatalOutcome::Shown { switched_off: true }
+    }
 }
 
 impl TranslationSink for TrackingSink {
@@ -739,14 +785,12 @@ impl TranslationSink for TrackingSink {
             match event {
                 "translation-update" => session.track_update(&payload),
                 TRANSCRIPT_ENHANCED_EVENT => session.track_enhanced(&payload),
-                // Fatal provider error: the worker stopped all requests, translation
-                // and enhancement alike.
+                // Fatal provider error: unscoped, the worker stopped all requests; scoped
+                // "enhancement", only the improvement requests.
                 "translation-error" if payload.get("kind").and_then(|v| v.as_str()) == Some("auth") => {
-                    session.lock().provider_failed = true;
-                    switched_off = session.stop_all();
-                    if !switched_off {
-                        // Translation was off: only the transcript improvement stopped.
-                        word_as_enhancement(&mut payload);
+                    match session.on_fatal(self.generation, &mut payload) {
+                        FatalOutcome::Stale => return false,
+                        FatalOutcome::Shown { switched_off: off } => switched_off = off,
                     }
                 }
                 _ => {}
@@ -1118,6 +1162,75 @@ mod tests {
         assert!(errors[0].get("scope").is_none());
         assert!(errors[0]["message"].as_str().unwrap().starts_with("Translation stopped:"));
         s.finish(STOP_DRAIN_TIMEOUT).await;
+    }
+
+    /// Translates; every improvement request is rejected (a key or model the
+    /// improvement request shape alone provokes).
+    struct EnhanceRejected;
+
+    #[async_trait]
+    impl Translator for EnhanceRejected {
+        async fn translate(
+            &self,
+            lines: &[LineToTranslate],
+            _context: &[(String, String)],
+        ) -> Result<Vec<String>, TranslateError> {
+            Ok(lines.iter().map(|l| format!("ar:{}", l.text)).collect())
+        }
+        async fn enhance(
+            &self,
+            _level: EnhanceLevel,
+            _items: &[WorkItem],
+            _recent: &[String],
+            _context: &EnhanceContext,
+        ) -> Result<Vec<Enhanced>, TranslateError> {
+            Err(TranslateError::Rejected)
+        }
+        fn provider_name(&self) -> String {
+            "fake".to_string()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn enhancement_fatal_error_keeps_translation_on() {
+        let s = session();
+        let rec = Recorder::default();
+        s.set_level(Some(EnhanceLevel::Correct));
+        s.enable(true, Arc::new(EnhanceRejected), rec.clone()).unwrap();
+        assert!(s.forward(1, EN, 0.0));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(s.is_enabled(), "translation stays on");
+        assert!(rec.events(LIVE_TRANSLATION_CHANGED_EVENT).is_empty());
+        let errors = rec.events("translation-error");
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["scope"], "enhancement");
+        assert!(s.forward(2, EN, 1.0));
+        s.finish(STOP_DRAIN_TIMEOUT).await;
+        assert_eq!(rec.finals(), vec![(1, "ok".into()), (2, "ok".into())]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_fatal_error_of_an_old_worker_does_not_stop_the_new_one() {
+        // Translation on with a key that turns out bad (slowly); the user switches off and
+        // on again with good settings. The old worker's late error must not stop the new.
+        let s = session();
+        let rec = Recorder::default();
+        let slow_bad: Arc<dyn Translator> =
+            Arc::new(Fake { delay: Duration::from_secs(10), error: Some(TranslateError::Auth) });
+        s.enable(true, slow_bad, rec.clone()).unwrap();
+        assert!(s.forward(1, EN, 0.0));
+        tokio::task::yield_now().await; // old worker has line 1 in flight
+        assert!(s.disable());
+        assert_eq!(s.enable(true, fast(), rec.clone()), Ok(true));
+        tokio::time::sleep(Duration::from_secs(11)).await; // the old worker fails now
+        assert!(s.is_enabled(), "the new session keeps translating");
+        assert!(rec.events(LIVE_TRANSLATION_CHANGED_EVENT).is_empty());
+        assert!(rec.events("translation-error").is_empty(), "a stale error is not shown");
+        assert!(s.forward(2, EN, 1.0));
+        s.finish(STOP_DRAIN_TIMEOUT).await;
+        let mut finals = rec.finals();
+        finals.sort();
+        assert_eq!(finals, vec![(1, "failed".into()), (2, "ok".into())]);
     }
 
     /// Fails the first `fail_calls` requests (transient), then echoes.
