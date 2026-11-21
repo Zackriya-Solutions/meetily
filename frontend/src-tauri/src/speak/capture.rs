@@ -5,10 +5,16 @@
 // copies into a bounded channel (`try_send`, dropped when full): no locks, no logging.
 // A processing thread runs the VAD and hands speech frames and finished segments to the
 // session; while paused it feeds nothing to the VAD and passes the raw mic to the output
-// instead (when allowed). The meeting pipeline's VAD and Scribe session are untouched.
+// instead (when allowed). Each pause discards the speech in progress (the VAD is
+// recreated), so words said before a pause never come out after resume. A stream error
+// or a microphone that stops delivering audio is reported as a device fault. The
+// meeting pipeline's VAD and Scribe session are untouched.
 
-use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
+use std::time::Duration;
+
+use super::output::FaultSender;
 
 use super::session::{SpeakOutput, SpeakSession};
 use crate::audio::vad::{ContinuousVadProcessor, LiveSpeechFrame};
@@ -18,6 +24,10 @@ use crate::audio::vad::{ContinuousVadProcessor, LiveSpeechFrame};
 pub const SPEAK_VAD_REDEMPTION_MS: u32 = 500;
 /// Callback buffers waiting for the processing thread (each ~10 ms): a few seconds.
 const CAPTURE_CHANNEL_CAPACITY: usize = 512;
+/// No audio at all from the microphone for this long: it stopped (unplugged, AirPods
+/// gone). Callbacks keep coming while paused, so this holds in every state.
+const INPUT_SILENT_TIMEOUT: Duration = Duration::from_secs(3);
+pub const ERR_INPUT_STOPPED: &str = "The microphone stopped. Speak translated was turned off — check the microphone and start again.";
 
 /// What the capture hands to the session.
 #[derive(Debug, Clone)]
@@ -33,19 +43,26 @@ pub trait SpeechDetector: Send {
     /// Feed device-rate mono samples; returns speech frames teed so far and finished
     /// segments (both 16 kHz).
     fn process(&mut self, samples: &[f32]) -> (Vec<LiveSpeechFrame>, Vec<Vec<f32>>);
+    /// Forget the speech in progress (nothing of it is ever returned).
+    fn reset(&mut self);
 }
 
 /// `ContinuousVadProcessor` with its live tap on.
 pub struct VadDetector {
     vad: ContinuousVadProcessor,
+    rate: u32,
+}
+
+fn new_vad(input_rate: u32) -> Result<ContinuousVadProcessor, String> {
+    let mut vad = ContinuousVadProcessor::new(input_rate, SPEAK_VAD_REDEMPTION_MS)
+        .map_err(|_| "Could not start voice detection.".to_string())?;
+    vad.set_live_tap(true);
+    Ok(vad)
 }
 
 impl VadDetector {
     pub fn new(input_rate: u32) -> Result<Self, String> {
-        let mut vad = ContinuousVadProcessor::new(input_rate, SPEAK_VAD_REDEMPTION_MS)
-            .map_err(|_| "Could not start voice detection.".to_string())?;
-        vad.set_live_tap(true);
-        Ok(Self { vad })
+        Ok(Self { vad: new_vad(input_rate)?, rate: input_rate })
     }
 }
 
@@ -57,6 +74,15 @@ impl SpeechDetector for VadDetector {
         };
         (self.vad.take_live_frames(), segments)
     }
+
+    /// A fresh VAD (the open speech is dropped; speech ids are global, so the next
+    /// speech never continues the old one at the STT either).
+    fn reset(&mut self) {
+        match new_vad(self.rate) {
+            Ok(vad) => self.vad = vad,
+            Err(_) => log::warn!("Speak voice detection could not be reset"),
+        }
+    }
 }
 
 /// Routes captured audio: to the detector (and on to STT) while active, to the output
@@ -64,21 +90,30 @@ impl SpeechDetector for VadDetector {
 pub struct CaptureProcessor<D: SpeechDetector> {
     detector: D,
     rate: u32,
+    /// Pause generation last seen (see `SpeakSession::pause_generation`).
+    seen_gen: u64,
 }
 
 impl<D: SpeechDetector> CaptureProcessor<D> {
     pub fn new(detector: D, rate: u32) -> Self {
-        Self { detector, rate }
+        Self { detector, rate, seen_gen: 0 }
     }
 
+    /// `pause_gen` moves at every pause: the detector is reset once per pause, even one
+    /// too short to be seen as `paused` here.
     pub fn process(
         &mut self,
         samples: &[f32],
         paused: bool,
+        pause_gen: u64,
         pass_through: bool,
         output: &dyn SpeakOutput,
         emit: &mut dyn FnMut(CaptureEvent),
     ) {
+        if pause_gen != self.seen_gen {
+            self.seen_gen = pause_gen;
+            self.detector.reset();
+        }
         if samples.is_empty() {
             return;
         }
@@ -113,7 +148,10 @@ pub fn default_input_name() -> Option<String> {
     cpal::default_host().default_input_device().and_then(|d| d.name().ok())
 }
 
-pub struct CpalCapture;
+/// cpal input. Stream errors are reported to `faults` (the error callback only sends).
+pub struct CpalCapture {
+    pub faults: Option<FaultSender>,
+}
 
 fn send_mono<T: Copy>(data: &[T], channels: usize, tx: &SyncSender<Vec<f32>>, to_f32: impl Fn(T) -> f32) {
     let channels = channels.max(1);
@@ -124,7 +162,11 @@ fn send_mono<T: Copy>(data: &[T], channels: usize, tx: &SyncSender<Vec<f32>>, to
     let _ = tx.try_send(mono);
 }
 
-fn build_input(device: Option<&str>, tx: SyncSender<Vec<f32>>) -> Result<(cpal::Stream, u32), String> {
+fn build_input(
+    device: Option<&str>,
+    tx: SyncSender<Vec<f32>>,
+    faults: Option<FaultSender>,
+) -> Result<(cpal::Stream, u32), String> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::Sample;
     let host = cpal::default_host();
@@ -141,7 +183,12 @@ fn build_input(device: Option<&str>, tx: SyncSender<Vec<f32>>) -> Result<(cpal::
     let channels = cfg.channels() as usize;
     let format = cfg.sample_format();
     let stream_cfg: cpal::StreamConfig = cfg.into();
-    let err_cb = |_e: cpal::StreamError| log::warn!("speak input stream error");
+    let err_cb = move |_e: cpal::StreamError| {
+        log::warn!("speak input stream error");
+        if let Some(f) = &faults {
+            let _ = f.send(ERR_INPUT_STOPPED.to_string());
+        }
+    };
     let stream = match format {
         cpal::SampleFormat::F32 => {
             dev.build_input_stream(&stream_cfg, move |d: &[f32], _| send_mono(d, channels, &tx, |s| s), err_cb, None)
@@ -171,9 +218,10 @@ impl CaptureBackend for CpalCapture {
         let (tx, rx) = std::sync::mpsc::channel::<Result<u32, String>>();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let device = device.map(str::to_string);
+        let faults = self.faults.clone();
         std::thread::Builder::new()
             .name("speak-input".into())
-            .spawn(move || match build_input(device.as_deref(), frames) {
+            .spawn(move || match build_input(device.as_deref(), frames, faults) {
                 Ok((stream, rate)) => {
                     let _ = tx.send(Ok(rate));
                     let _ = stop_rx.recv(); // returns when the guard (stop_tx) is dropped
@@ -202,25 +250,152 @@ pub fn start_capture(
     device: Option<&str>,
     session: SpeakSession,
     output: Arc<dyn SpeakOutput>,
+    faults: Option<FaultSender>,
 ) -> Result<CaptureHandle, String> {
     let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(CAPTURE_CHANNEL_CAPACITY);
     let (rate, guard) = backend.open(device, tx)?;
     let detector = VadDetector::new(rate)?;
     std::thread::Builder::new()
         .name("speak-vad".into())
-        .spawn(move || run_processing(rx, CaptureProcessor::new(detector, rate), session, output))
+        .spawn(move || {
+            let mut emit = |e: CaptureEvent| session.capture_event(e);
+            let processor = CaptureProcessor::new(detector, rate);
+            watch_input(rx, processor, INPUT_SILENT_TIMEOUT, faults, |p, samples| {
+                p.process(
+                    samples,
+                    session.is_paused(),
+                    session.pause_generation(),
+                    session.pass_through(),
+                    output.as_ref(),
+                    &mut emit,
+                )
+            });
+        })
         .map_err(|_| "Could not start the voice detection thread.".to_string())?;
     Ok(CaptureHandle { _stream: guard })
 }
 
-fn run_processing<D: SpeechDetector>(
+/// Feeds every callback buffer to `f` until the stream closes. Nothing at all for
+/// `timeout` means the microphone stopped: reported once, then the loop ends.
+fn watch_input<D: SpeechDetector>(
     rx: Receiver<Vec<f32>>,
     mut processor: CaptureProcessor<D>,
-    session: SpeakSession,
-    output: Arc<dyn SpeakOutput>,
+    timeout: Duration,
+    faults: Option<FaultSender>,
+    mut f: impl FnMut(&mut CaptureProcessor<D>, &[f32]),
 ) {
-    let mut emit = |e: CaptureEvent| session.capture_event(e);
-    while let Ok(samples) = rx.recv() {
-        processor.process(&samples, session.is_paused(), session.pass_through(), output.as_ref(), &mut emit);
+    loop {
+        match rx.recv_timeout(timeout) {
+            Ok(samples) => f(&mut processor, &samples),
+            Err(RecvTimeoutError::Timeout) => {
+                log::warn!("speak microphone delivered no audio");
+                if let Some(faults) = &faults {
+                    let _ = faults.send(ERR_INPUT_STOPPED.to_string());
+                }
+                return;
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::speak::output::OutputSource;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// Speech while a sample is >= 0.5; a segment ends at the first quiet sample.
+    #[derive(Default)]
+    struct Detector {
+        current: Vec<f32>,
+        resets: usize,
+    }
+
+    impl SpeechDetector for Detector {
+        fn process(&mut self, samples: &[f32]) -> (Vec<LiveSpeechFrame>, Vec<Vec<f32>>) {
+            let mut segments = Vec::new();
+            for &s in samples {
+                if s >= 0.5 {
+                    self.current.push(s);
+                } else if !self.current.is_empty() {
+                    segments.push(std::mem::take(&mut self.current));
+                }
+            }
+            (Vec::new(), segments)
+        }
+        fn reset(&mut self) {
+            self.current.clear();
+            self.resets += 1;
+        }
+    }
+
+    #[derive(Default)]
+    struct Out {
+        passthrough: Mutex<usize>,
+    }
+
+    impl SpeakOutput for Out {
+        fn set_source(&self, _s: OutputSource) {}
+        fn push_speech(&self, _s: &[f32], _r: u32) {}
+        fn push_passthrough(&self, s: &[f32], _r: u32) {
+            *self.passthrough.lock().unwrap() += s.len();
+        }
+        fn cut_speech(&self) {}
+        fn pending_samples(&self) -> usize {
+            0
+        }
+    }
+
+    fn segments_of(p: &mut CaptureProcessor<Detector>, samples: &[f32], paused: bool, gen: u64) -> Vec<Vec<f32>> {
+        let out = Out::default();
+        let mut got = Vec::new();
+        p.process(samples, paused, gen, true, &out, &mut |e| {
+            if let CaptureEvent::Segment(s) = e {
+                got.push(s)
+            }
+        });
+        got
+    }
+
+    #[test]
+    fn pause_discards_the_speech_in_progress() {
+        let mut p = CaptureProcessor::new(Detector::default(), 16_000);
+        // Half a sentence, then pause.
+        assert!(segments_of(&mut p, &[0.9; 300], false, 0).is_empty());
+        assert!(segments_of(&mut p, &[0.9; 300], true, 1).is_empty());
+        // After resume the first silence must not close the pre-pause fragment.
+        assert!(segments_of(&mut p, &[0.1; 10], false, 1).is_empty(), "pre-pause speech never comes out");
+        assert_eq!(p.detector.resets, 1);
+        // New speech after resume works as usual.
+        let mut s = vec![0.9f32; 200];
+        s.push(0.1);
+        assert_eq!(segments_of(&mut p, &s, false, 1), vec![vec![0.9f32; 200]]);
+    }
+
+    #[test]
+    fn a_pause_too_short_to_be_seen_still_discards() {
+        let mut p = CaptureProcessor::new(Detector::default(), 16_000);
+        assert!(segments_of(&mut p, &[0.9; 300], false, 0).is_empty());
+        // Paused and resumed between two callbacks: only the generation moved.
+        assert!(segments_of(&mut p, &[0.1; 10], false, 1).is_empty());
+        assert_eq!(p.detector.resets, 1);
+    }
+
+    #[test]
+    fn dead_microphone_is_reported() {
+        let (_tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(4);
+        let (faults, mut fault_rx) = tokio::sync::mpsc::unbounded_channel();
+        let out: Arc<dyn SpeakOutput> = Arc::new(Out::default());
+        let seen = Mutex::new(0usize);
+        let processor = CaptureProcessor::new(Detector::default(), 16_000);
+        watch_input(rx, processor, Duration::from_millis(30), Some(faults), |p, samples| {
+            let _ = (p, samples, &out);
+            *seen.lock().unwrap() += 1;
+        });
+        let msg = fault_rx.try_recv().expect("a fault is reported");
+        assert!(msg.contains("microphone"), "{msg}");
+        assert_eq!(*seen.lock().unwrap(), 0);
     }
 }

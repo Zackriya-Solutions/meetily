@@ -19,6 +19,8 @@ pub enum QueueEvent {
     Speaking(u64),
     Spoken(u64),
     Failed(u64, String),
+    /// The output device stopped playing (a device fault, not a voice failure).
+    Stalled(u64),
 }
 
 /// What the queue needs from the output device (implemented by `OutputSink`).
@@ -44,10 +46,13 @@ impl SpeechSink for OutputSink {
 /// Audio held before playback starts, so the first network chunks do not underrun the
 /// device (playback otherwise starts at the first, often tiny, chunk).
 pub const PREBUFFER_MS: u32 = 200;
+/// Queued audio that does not move for this long means the device stopped playing.
+pub const STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Synthesizes `text` and plays it, returning once everything has been played. Playback
 /// starts once `PREBUFFER_MS` of audio arrived (or the stream ended). On a mid-stream
-/// error what was queued is cut, so nothing partial is left speaking.
+/// error what was queued is cut at once (the sentence fails; no full pre-buffering).
+/// Returns `OutputStalled` when the queued audio stops draining for `STALL_TIMEOUT`.
 /// Dropping the future abandons the utterance (the caller cuts the sink).
 pub async fn speak_text(
     tts: &dyn TtsProvider,
@@ -83,8 +88,18 @@ pub async fn speak_text(
     if !held.is_empty() {
         sink.push_speech(&held, rate);
     }
-    while sink.pending_samples() > 0 {
+    let mut last = sink.pending_samples();
+    let mut since = tokio::time::Instant::now();
+    while last > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let now = sink.pending_samples();
+        if now != last {
+            last = now;
+            since = tokio::time::Instant::now();
+        } else if since.elapsed() >= STALL_TIMEOUT {
+            sink.cut_speech();
+            return Err(TtsError::OutputStalled);
+        }
     }
     Ok(())
 }
@@ -136,6 +151,7 @@ impl SpeakQueue {
                         r = run => {
                             let _ = events.send(match r {
                                 Ok(()) => QueueEvent::Spoken(id),
+                                Err(TtsError::OutputStalled) => QueueEvent::Stalled(id),
                                 Err(e) => QueueEvent::Failed(id, e.to_string()),
                             });
                         }
@@ -327,6 +343,54 @@ mod tests {
         }
         assert_eq!(next(&mut rx).await, QueueEvent::Speaking(2));
         assert_eq!(next(&mut rx).await, QueueEvent::Spoken(2));
+    }
+
+    /// A device that stopped playing: what is queued never drains.
+    struct StuckSink;
+    impl SpeechSink for StuckSink {
+        fn push_speech(&self, _s: &[f32], _r: u32) {}
+        fn cut_speech(&self) {}
+        fn pending_samples(&self) -> usize {
+            480
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_output_is_reported_instead_of_waiting_forever() {
+        let tts = MockTts { calls: Mutex::new(vec![]) };
+        let r = tokio::time::timeout(Duration::from_secs(30), speak_text(&tts, &StuckSink, None, "one")).await;
+        assert!(matches!(r, Ok(Err(TtsError::OutputStalled))), "{r:?}");
+
+        // The queue reports it as a stall (a device fault), not a voice failure.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let q = SpeakQueue::new(
+            Arc::new(MockTts { calls: Mutex::new(vec![]) }),
+            Arc::new(StuckSink),
+            Arc::new(CostCounter::new()),
+            tx,
+        );
+        q.enqueue(7, "one".into());
+        assert_eq!(next(&mut rx).await, QueueEvent::Speaking(7));
+        assert_eq!(next(&mut rx).await, QueueEvent::Stalled(7));
+    }
+
+    #[tokio::test]
+    async fn mid_stream_failure_cuts_what_was_queued() {
+        struct Broken;
+        #[async_trait]
+        impl TtsProvider for Broken {
+            async fn synthesize(&self, _t: &str) -> Result<BoxStream<'static, Result<Vec<f32>, TtsError>>, TtsError> {
+                Ok(futures_util::stream::iter(vec![Ok(vec![1.0; 30]), Err(TtsError::Network)]).boxed())
+            }
+            fn sample_rate(&self) -> u32 {
+                100
+            }
+        }
+        let sink = MockSink::default();
+        let r = speak_text(&Broken, &sink, None, "x").await;
+        assert!(matches!(r, Err(TtsError::Network)));
+        assert_eq!(sink.pushed.lock().unwrap().len(), 30, "playback had started");
+        assert_eq!(sink.cuts.load(Ordering::SeqCst), 1, "and is cut at once");
     }
 
     #[tokio::test]

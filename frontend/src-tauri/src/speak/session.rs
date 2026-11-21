@@ -9,7 +9,7 @@
 // hardware. Never logs text, voice ids or keys.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::capture::CaptureEvent;
 use super::cost::{CostCounter, SpeakCost};
-use super::output::{OutputSink, OutputSource};
+use super::output::{FaultSender, OutputSink, OutputSource, ERR_OUTPUT_STOPPED};
 use super::queue::{QueueEvent, SpeakQueue, SpeechSink};
 use super::settings::MODE_AUTO;
 use super::translate::{SpeakContext, SpeakDelta, TranslationStream};
@@ -233,6 +233,8 @@ pub struct SessionDeps {
     pub events: Arc<dyn TranslationSink>,
     pub meeting: Arc<dyn MeetingHook>,
     pub cost: Arc<CostCounter>,
+    /// Device faults (a stalled output) go here; the owner stops the session.
+    pub faults: Option<FaultSender>,
 }
 
 /// Level used for the translation request. "off" still needs a request (the sentence is
@@ -300,6 +302,7 @@ pub struct SpeakSession {
     paused: Arc<AtomicBool>,
     pass_through: Arc<AtomicBool>,
     review: watch::Receiver<bool>,
+    pause_gen: Arc<AtomicU64>,
 }
 
 impl SpeakSession {
@@ -312,6 +315,7 @@ impl SpeakSession {
         let paused = Arc::new(AtomicBool::new(false));
         let pass_through = Arc::new(AtomicBool::new(config.pass_through_when_paused));
         let (review_tx, review) = watch::channel(false);
+        let pause_gen = Arc::new(AtomicU64::new(0));
         let queue = SpeakQueue::new(
             deps.tts.clone(),
             Arc::new(QueueSink(deps.output.clone())),
@@ -362,11 +366,13 @@ impl SpeakSession {
             started_at: HashMap::new(),
             review_tx,
             last_review_action: None,
+            pause_gen: pause_gen.clone(),
+            faults: deps.faults,
         };
         actor.output.set_source(OutputSource::Silence);
         actor.emit_state(None);
         tokio::spawn(actor.run(rx));
-        SpeakSession { tx, stt_tx, paused, pass_through, review }
+        SpeakSession { tx, stt_tx, paused, pass_through, review, pause_gen }
     }
 
     /// From the capture thread: never blocks.
@@ -380,6 +386,16 @@ impl SpeakSession {
 
     pub fn pass_through(&self) -> bool {
         self.pass_through.load(Ordering::SeqCst)
+    }
+
+    /// Moves at every pause: the capture drops the speech in progress when it changes.
+    pub fn pause_generation(&self) -> u64 {
+        self.pause_gen.load(Ordering::SeqCst)
+    }
+
+    /// Same running session (handles are clones).
+    pub fn same(&self, other: &SpeakSession) -> bool {
+        self.tx.same_channel(&other.tx)
     }
 
     async fn call(&self, cmd: Command) -> Result<Reply, String> {
@@ -551,6 +567,8 @@ struct Actor {
     review_tx: watch::Sender<bool>,
     /// Last send or discard, from any path (debounce of the review shortcuts).
     last_review_action: Option<Instant>,
+    pause_gen: Arc<AtomicU64>,
+    faults: Option<FaultSender>,
 }
 
 impl Actor {
@@ -988,6 +1006,18 @@ impl Actor {
                 self.emit_cost();
                 self.update_source();
             }
+            QueueEvent::Stalled(qid) => {
+                // The device stopped playing: this sentence failed, and the session must
+                // not sit on "Listening" with a dead output. The owner stops it.
+                if let Some((id, None)) = self.in_queue.remove(&qid) {
+                    self.fail(id, "The output device stopped playing. Retry after restarting.".to_string());
+                }
+                self.notice(ERR_OUTPUT_STOPPED);
+                if let Some(faults) = &self.faults {
+                    let _ = faults.send(ERR_OUTPUT_STOPPED.to_string());
+                }
+                self.update_source();
+            }
         }
     }
 
@@ -1092,6 +1122,7 @@ impl Actor {
                         }
                     }
                     self.state = RunState::Paused;
+                    self.pause_gen.fetch_add(1, Ordering::SeqCst);
                     self.paused.store(true, Ordering::SeqCst);
                     self.update_source();
                     self.emit_state(None);
@@ -1344,6 +1375,8 @@ mod tests {
         sources: Mutex<Vec<OutputSource>>,
         speech: Mutex<usize>,
         passthrough: Mutex<Vec<f32>>,
+        /// Samples that never drain (a device that stopped playing).
+        stuck: Mutex<usize>,
     }
 
     impl MockOutput {
@@ -1364,7 +1397,7 @@ mod tests {
         }
         fn cut_speech(&self) {}
         fn pending_samples(&self) -> usize {
-            0
+            *self.stuck.lock().unwrap()
         }
     }
 
@@ -1411,6 +1444,15 @@ mod tests {
     }
 
     fn harness_with(cfg: SessionConfig, translator: MockTranslator, meeting: Arc<dyn MeetingHook>) -> Harness {
+        harness_with_faults(cfg, translator, meeting, None)
+    }
+
+    fn harness_with_faults(
+        cfg: SessionConfig,
+        translator: MockTranslator,
+        meeting: Arc<dyn MeetingHook>,
+        faults: Option<FaultSender>,
+    ) -> Harness {
         let stt = Arc::new(MockStt::default());
         let translator = Arc::new(translator);
         let tts = Arc::new(MockTts::default());
@@ -1425,6 +1467,7 @@ mod tests {
                 events: Arc::new(events.clone()),
                 meeting,
                 cost: Arc::new(CostCounter::new()),
+                faults,
             },
             cfg,
         );
@@ -1742,6 +1785,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_output_fails_the_sentence_and_reports_a_fault() {
+        let (faults, mut fault_rx) = mpsc::unbounded_channel();
+        let h = harness_with_faults(
+            config("auto", "correct"),
+            MockTranslator::default(),
+            Arc::new(MockMeeting::default()),
+            Some(faults),
+        );
+        *h.output.stuck.lock().unwrap() = 480;
+        let id = h.session.type_text("a".into()).await.unwrap();
+        let u = wait_status(&h, id, UtteranceStatus::Failed).await;
+        assert!(u.error.as_deref().unwrap_or("").contains("output device"), "{u:?}");
+        let fault = tokio::time::timeout(Duration::from_secs(2), fault_rx.recv()).await.unwrap().unwrap();
+        assert!(fault.contains("output device"), "{fault}");
+        let events = h.events.0.lock().unwrap().clone();
+        assert!(events.iter().any(|(e, _)| e == NOTICE_EVENT));
+    }
+
+    #[tokio::test]
+    async fn every_pause_moves_the_pause_generation() {
+        let h = harness("review", "correct");
+        let g0 = h.session.pause_generation();
+        h.session.pause().await.unwrap();
+        h.session.resume().await.unwrap();
+        assert_eq!(h.session.pause_generation(), g0 + 1);
+        h.session.resume().await.unwrap();
+        assert_eq!(h.session.pause_generation(), g0 + 1, "no pause, no move");
+    }
+
+    #[tokio::test]
     async fn shutdown_with_error_reports_the_reason() {
         let h = harness("review", "correct");
         h.session.shutdown_with_error("The microphone stopped.".into()).await;
@@ -1887,6 +1960,9 @@ mod tests {
             }
             (frames, segments)
         }
+        fn reset(&mut self) {
+            self.current.clear();
+        }
     }
 
     #[tokio::test]
@@ -1899,7 +1975,7 @@ mod tests {
         let mut quiet_speech_quiet = vec![0.1f32; 1000];
         quiet_speech_quiet.extend(vec![0.9f32; 1200]);
         quiet_speech_quiet.extend(vec![0.1f32; 1000]);
-        processor.process(&quiet_speech_quiet, false, true, out.as_ref(), &mut emit);
+        processor.process(&quiet_speech_quiet, false, 0, true, out.as_ref(), &mut emit);
         wait_status(&h, 1, UtteranceStatus::PendingReview).await;
         let sent = h.stt.segments.lock().unwrap().clone();
         assert_eq!(sent.len(), 1);
@@ -1911,7 +1987,7 @@ mod tests {
         assert!(h.session.is_paused());
         let mut speech = vec![0.9f32; 1200];
         speech.extend(vec![0.1f32; 10]);
-        processor.process(&speech, h.session.is_paused(), h.session.pass_through(), out.as_ref(), &mut emit);
+        processor.process(&speech, h.session.is_paused(), h.session.pause_generation(), h.session.pass_through(), out.as_ref(), &mut emit);
         settle().await;
         assert_eq!(h.stt.segments.lock().unwrap().len(), 1);
         assert_eq!(h.output.passthrough.lock().unwrap().len(), 1210);
@@ -1922,7 +1998,7 @@ mod tests {
         assert_eq!(h.output.current(), OutputSource::Silence);
         let mut blip = vec![0.9f32; 100];
         blip.push(0.1);
-        processor.process(&blip, false, true, out.as_ref(), &mut emit);
+        processor.process(&blip, false, h.session.pause_generation(), true, out.as_ref(), &mut emit);
         settle().await;
         assert_eq!(h.stt.segments.lock().unwrap().len(), 1);
         // Seconds sent are counted from the segments only.

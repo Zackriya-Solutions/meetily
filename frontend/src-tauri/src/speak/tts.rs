@@ -19,6 +19,8 @@ pub enum TtsError {
     /// 429: rate limit or quota.
     Quota,
     Network,
+    /// The output device stopped playing what was queued (see `queue::STALL_TIMEOUT`).
+    OutputStalled,
     Other(String),
 }
 
@@ -29,6 +31,7 @@ impl std::fmt::Display for TtsError {
             TtsError::BadVoice => write!(f, "ElevenLabs could not find this voice. Check the voice ID in the speak settings."),
             TtsError::Quota => write!(f, "ElevenLabs rate limit or quota reached. Try again shortly."),
             TtsError::Network => write!(f, "Could not reach ElevenLabs. Check the internet connection."),
+            TtsError::OutputStalled => write!(f, "The output device stopped playing."),
             TtsError::Other(m) => write!(f, "{m}"),
         }
     }

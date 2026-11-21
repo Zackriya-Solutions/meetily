@@ -74,12 +74,18 @@ const DEFAULT_TEST_SENTENCE: &str = "Hello, this is a test of my translated voic
 /// Speak a short sentence with the saved voice on the selected output device (and on the
 /// default device when monitor is on), so the user can check voice and routing.
 #[tauri::command]
-pub async fn test_speak_voice(
+pub async fn test_speak_voice<R: Runtime>(
+    app: AppHandle<R>,
     state: tauri::State<'_, crate::state::AppState>,
     text: Option<String>,
 ) -> Result<(), String> {
     use super::output::{OutputSink, OutputSource};
     use super::{queue, tts};
+
+    // The test sentence plays on the meeting's microphone (BlackHole): not mid-call.
+    if current_session(&app).await.is_some() {
+        return Err("Turn Speak translated off first: the test plays into your meeting.".to_string());
+    }
 
     let pool = state.db_manager.pool();
     let s = settings::load_speak_settings(pool).await?;
@@ -91,7 +97,7 @@ pub async fn test_speak_voice(
     let text = text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| DEFAULT_TEST_SENTENCE.to_string());
 
     let monitor = s.monitor;
-    let sink = tokio::task::spawn_blocking(move || OutputSink::open(&device, monitor))
+    let sink = tokio::task::spawn_blocking(move || OutputSink::open(&device, monitor, None))
         .await
         .map_err(|e| e.to_string())??;
     sink.set_source(OutputSource::Speech);
@@ -203,7 +209,10 @@ where
     f(session).await
 }
 
-async fn build_running<R: Runtime>(app: &AppHandle<R>) -> Result<Running, String> {
+async fn build_running<R: Runtime>(
+    app: &AppHandle<R>,
+    faults: super::output::FaultSender,
+) -> Result<Running, String> {
     let state = app.try_state::<crate::state::AppState>().ok_or("The app is still starting.")?;
     let pool = state.db_manager.pool().clone();
     let s = settings::load_speak_settings(&pool).await?;
@@ -235,8 +244,9 @@ async fn build_running<R: Runtime>(app: &AppHandle<R>) -> Result<Running, String
 
     let device = s.output_device.clone().unwrap_or_default();
     let monitor = s.monitor;
+    let output_faults = faults.clone();
     let output = Arc::new(
-        tokio::task::spawn_blocking(move || OutputSink::open(&device, monitor))
+        tokio::task::spawn_blocking(move || OutputSink::open(&device, monitor, Some(output_faults)))
             .await
             .map_err(|e| e.to_string())??,
     );
@@ -261,13 +271,14 @@ async fn build_running<R: Runtime>(app: &AppHandle<R>) -> Result<Running, String
             events: Arc::new(app.clone()),
             meeting: Arc::new(RecordingMeetingHook),
             cost: Arc::new(CostCounter::new()),
+            faults: Some(faults.clone()),
         },
         session_config(&s),
     );
     let input = s.input_device.clone().filter(|d| !d.trim().is_empty());
     let (for_capture, out): (SpeakSession, Arc<dyn SpeakOutput>) = (session.clone(), output.clone());
     let captured = tokio::task::spawn_blocking(move || {
-        capture::start_capture(&CpalCapture, input.as_deref(), for_capture, out)
+        capture::start_capture(&CpalCapture { faults: Some(faults.clone()) }, input.as_deref(), for_capture, out, Some(faults))
     })
     .await
     .map_err(|e| e.to_string())
@@ -303,13 +314,16 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     if let Some(running) = guard.as_ref() {
         return running.session.resume().await;
     }
-    match build_running(app).await {
+    let (faults, fault_rx) = tokio::sync::mpsc::unbounded_channel();
+    match build_running(app, faults).await {
         Ok(running) => {
             let review = running.session.review_watch();
+            let session = running.session.clone();
             *guard = Some(running);
             drop(guard);
             shortcuts::register_toggle(app);
             follow_review_shortcuts(app, review);
+            follow_device_faults(app, session, fault_rx);
             Ok(())
         }
         Err(message) => {
@@ -317,6 +331,32 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
             Err(message)
         }
     }
+}
+
+/// A device fault (a stream died, the microphone went silent, the output stopped
+/// playing) stops this session cleanly, with the reason as a notice and in the state.
+fn follow_device_faults<R: Runtime>(
+    app: &AppHandle<R>,
+    session: SpeakSession,
+    mut faults: tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(message) = faults.recv().await else { return };
+        let Some(manager) = app.try_state::<SpeakManager>() else { return };
+        let running = {
+            let mut guard = manager.running.lock().await;
+            match guard.as_ref() {
+                Some(r) if r.session.same(&session) => guard.take(),
+                _ => None, // already stopped (or another session started)
+            }
+        };
+        let Some(running) = running else { return };
+        let _ = app.emit(super::session::NOTICE_EVENT, serde_json::json!({ "message": message }));
+        running.session.shutdown_with_error(message).await;
+        drop(running);
+        shortcuts::set_review(&app, false);
+    });
 }
 
 /// Stop the session (microphone and output released). Emits `off`.

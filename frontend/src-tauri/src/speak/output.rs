@@ -4,7 +4,8 @@
 // source other than the current one are dropped, never mixed. Real device I/O sits
 // behind `OutputBackend` so the logic is testable without hardware. The audio callback
 // only pops from a short-lock buffer (try_lock; silence on contention): no allocation,
-// no logging.
+// no logging. The monitor (default output) mirrors speech only, never the raw mic.
+// Passthrough has a small jitter buffer (pre-fill) and a latency cap (oldest dropped).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -29,24 +30,49 @@ impl OutputSource {
 
 /// At most 60 s at 48 kHz is held per device; more is dropped rather than grown.
 const MAX_BUFFERED_SAMPLES: usize = 48_000 * 60;
+/// Passthrough (the user's real voice) starts playing once this much is buffered, and
+/// again after an underrun, so scheduling jitter does not click.
+pub const PASSTHROUGH_PREFILL_MS: u32 = 60;
+/// Passthrough backlog beyond this is dropped, oldest first (clock drift, a missed
+/// callback): the real voice never lags more than this.
+pub const PASSTHROUGH_MAX_MS: u32 = 150;
+
+/// Where device errors (a stream that died) are reported; the error callbacks only send.
+pub type FaultSender = tokio::sync::mpsc::UnboundedSender<String>;
+pub const ERR_OUTPUT_STOPPED: &str =
+    "The output device stopped. Speak translated was turned off — check the output device and start again.";
+
+#[derive(Default)]
+struct Samples {
+    queue: VecDeque<f32>,
+    /// Playback waits until this many samples are queued (0: play at once).
+    hold: usize,
+}
 
 /// Mono, device-rate samples waiting to be played by one device stream.
 pub struct DeviceBuffer {
-    samples: Mutex<VecDeque<f32>>,
+    samples: Mutex<Samples>,
 }
 
 impl DeviceBuffer {
     pub fn new() -> Self {
-        Self { samples: Mutex::new(VecDeque::new()) }
+        Self { samples: Mutex::new(Samples::default()) }
     }
 
     /// Audio callback side: next mono sample, or None on underrun / contention.
     /// Never blocks.
     pub fn fill_frames(&self, frames: usize, mut write: impl FnMut(usize, f32)) {
         match self.samples.try_lock() {
-            Ok(mut g) => {
+            Ok(mut g) if g.queue.len() >= g.hold => {
+                g.hold = 0;
                 for i in 0..frames {
-                    write(i, g.pop_front().unwrap_or(0.0));
+                    write(i, g.queue.pop_front().unwrap_or(0.0));
+                }
+            }
+            Ok(_) => {
+                // Still pre-filling: silence, nothing consumed.
+                for i in 0..frames {
+                    write(i, 0.0);
                 }
             }
             Err(_) => {
@@ -58,16 +84,18 @@ impl DeviceBuffer {
     }
 
     pub fn len(&self) -> usize {
-        self.samples.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.samples.lock().unwrap_or_else(|e| e.into_inner()).queue.len()
     }
 
     pub fn clear(&self) {
-        self.samples.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let mut g = self.samples.lock().unwrap_or_else(|e| e.into_inner());
+        g.queue.clear();
+        g.hold = 0;
     }
 
     /// Everything queued so far (used by tests as the "device").
     pub fn take_all(&self) -> Vec<f32> {
-        self.samples.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect()
+        self.samples.lock().unwrap_or_else(|e| e.into_inner()).queue.drain(..).collect()
     }
 
     /// Append only if `source` still equals `want`; the check and the append happen under
@@ -77,8 +105,25 @@ impl DeviceBuffer {
         if source.load(Ordering::SeqCst) != want {
             return;
         }
-        let room = MAX_BUFFERED_SAMPLES.saturating_sub(g.len());
-        g.extend(data.iter().take(room).copied());
+        let room = MAX_BUFFERED_SAMPLES.saturating_sub(g.queue.len());
+        g.queue.extend(data.iter().take(room).copied());
+    }
+
+    /// Like `append_if`, as a jitter buffer: after an underrun playback waits for
+    /// `prefill` samples, and anything beyond `max` is dropped from the front.
+    fn append_jitter_if(&self, source: &AtomicU8, want: u8, data: &[f32], prefill: usize, max: usize) {
+        let mut g = self.samples.lock().unwrap_or_else(|e| e.into_inner());
+        if source.load(Ordering::SeqCst) != want {
+            return;
+        }
+        if g.queue.is_empty() {
+            g.hold = prefill;
+        }
+        g.queue.extend(data.iter().copied());
+        let excess = g.queue.len().saturating_sub(max);
+        if excess > 0 {
+            g.queue.drain(..excess);
+        }
     }
 }
 
@@ -148,9 +193,10 @@ pub struct OutputSink {
 }
 
 impl OutputSink {
-    /// Real device I/O (cpal). `monitor` also plays on the default output device.
-    pub fn open(device: &str, monitor: bool) -> Result<OutputSink, String> {
-        Self::open_with(&CpalBackend, device, monitor)
+    /// Real device I/O (cpal). `monitor` also plays speech on the default output device.
+    /// A stream that dies is reported to `faults`.
+    pub fn open(device: &str, monitor: bool, faults: Option<FaultSender>) -> Result<OutputSink, String> {
+        Self::open_with(&CpalBackend { faults }, device, monitor)
     }
 
     pub fn open_with(backend: &dyn OutputBackend, device: &str, monitor: bool) -> Result<OutputSink, String> {
@@ -198,7 +244,9 @@ impl OutputSink {
         if samples.is_empty() || self.source.load(Ordering::SeqCst) != src.code() {
             return;
         }
-        for t in &self.targets {
+        // The raw mic goes to the meeting device only (never to the monitor).
+        let targets = if src == OutputSource::Passthrough { &self.targets[..self.targets.len().min(1)] } else { &self.targets[..] };
+        for t in targets {
             let converted = {
                 let mut rs = t.resamplers.lock().unwrap_or_else(|e| e.into_inner());
                 let slot = if src == OutputSource::Speech { &mut rs.speech } else { &mut rs.passthrough };
@@ -207,7 +255,18 @@ impl OutputSink {
                 }
                 slot.as_mut().map(|r| r.process(samples)).unwrap_or_default()
             };
-            t.buffer.append_if(&self.source, src.code(), &converted);
+            if src == OutputSource::Passthrough {
+                let ms = |n: u32| (t.rate as usize * n as usize / 1000).max(1);
+                t.buffer.append_jitter_if(
+                    &self.source,
+                    src.code(),
+                    &converted,
+                    ms(PASSTHROUGH_PREFILL_MS),
+                    ms(PASSTHROUGH_MAX_MS),
+                );
+            } else {
+                t.buffer.append_if(&self.source, src.code(), &converted);
+            }
         }
     }
 
@@ -236,7 +295,9 @@ impl OutputSink {
 // cpal backend
 // ---------------------------------------------------------------------------------------
 
-pub struct CpalBackend;
+pub struct CpalBackend {
+    pub faults: Option<FaultSender>,
+}
 
 fn write_frames<T: cpal::SizedSample + cpal::FromSample<f32>>(buffer: &DeviceBuffer, out: &mut [T], channels: usize) {
     let frames = out.len() / channels;
@@ -248,7 +309,11 @@ fn write_frames<T: cpal::SizedSample + cpal::FromSample<f32>>(buffer: &DeviceBuf
     });
 }
 
-fn build_stream(device: Option<&str>, buffer: Arc<DeviceBuffer>) -> Result<(cpal::Stream, u32), String> {
+fn build_stream(
+    device: Option<&str>,
+    buffer: Arc<DeviceBuffer>,
+    faults: Option<FaultSender>,
+) -> Result<(cpal::Stream, u32), String> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let host = cpal::default_host();
     let dev = match device {
@@ -264,7 +329,12 @@ fn build_stream(device: Option<&str>, buffer: Arc<DeviceBuffer>) -> Result<(cpal
     let channels = cfg.channels() as usize;
     let format = cfg.sample_format();
     let stream_cfg: cpal::StreamConfig = cfg.into();
-    let err_cb = |_e: cpal::StreamError| log::warn!("speak output stream error");
+    let err_cb = move |_e: cpal::StreamError| {
+        log::warn!("speak output stream error");
+        if let Some(f) = &faults {
+            let _ = f.send(ERR_OUTPUT_STOPPED.to_string());
+        }
+    };
     let stream = match format {
         cpal::SampleFormat::F32 => dev.build_output_stream(&stream_cfg, move |o: &mut [f32], _| write_frames(&buffer, o, channels), err_cb, None),
         cpal::SampleFormat::I16 => dev.build_output_stream(&stream_cfg, move |o: &mut [i16], _| write_frames(&buffer, o, channels), err_cb, None),
@@ -282,9 +352,10 @@ impl OutputBackend for CpalBackend {
         let (tx, rx) = std::sync::mpsc::channel::<Result<u32, String>>();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let device = device.map(str::to_string);
+        let faults = self.faults.clone();
         std::thread::Builder::new()
             .name("speak-output".into())
-            .spawn(move || match build_stream(device.as_deref(), buffer) {
+            .spawn(move || match build_stream(device.as_deref(), buffer, faults) {
                 Ok((stream, rate)) => {
                     let _ = tx.send(Ok(rate));
                     let _ = stop_rx.recv(); // returns when the guard (stop_tx) is dropped
@@ -406,8 +477,9 @@ mod tests {
         // Downsampling direction too.
         let be2 = MockBackend::new(16_000);
         let sink2 = OutputSink::open_with(&be2, "Speakers", false).unwrap();
-        sink2.set_source(OutputSource::Passthrough);
-        sink2.push_passthrough(&vec![0.1; 48_000], 48_000);
+        // (Speech: passthrough is capped to a short backlog, see the jitter test.)
+        sink2.set_source(OutputSource::Speech);
+        sink2.push_speech(&vec![0.1; 48_000], 48_000);
         let out2 = be2.buffer(0).take_all();
         assert!((out2.len() as i64 - 16_000).abs() <= 2, "len {}", out2.len());
     }
@@ -423,10 +495,47 @@ mod tests {
         assert_eq!(be.buffer(1).take_all(), vec![0.3; 20]);
         assert_eq!(be.buffers.lock().unwrap()[1].0, None);
 
+        // The raw mic (paused passthrough) goes to the meeting only, never to the monitor:
+        // no sidetone in headphones, no mic -> speaker -> mic howl on speakers.
+        sink.set_source(OutputSource::Passthrough);
+        sink.push_passthrough(&[0.9; 20], 24_000);
+        assert_eq!(be.buffer(0).take_all(), vec![0.9; 20]);
+        assert!(be.buffer(1).take_all().is_empty());
+
         // Same device as the default: no doubled monitor stream.
         let be2 = MockBackend::new(24_000);
         let _ = OutputSink::open_with(&be2, "Default Out", true).unwrap();
         assert_eq!(be2.buffers.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn passthrough_prefills_and_caps_its_latency() {
+        let rate = 1_000; // 1 sample per ms
+        let be = MockBackend::new(rate);
+        let sink = OutputSink::open_with(&be, "BlackHole", false).unwrap();
+        let dev = be.buffer(0);
+        sink.set_source(OutputSource::Passthrough);
+        let mut out = vec![9.0f32; 10];
+        // Below the pre-fill: the device plays silence and keeps what arrived.
+        sink.push_passthrough(&vec![0.5; PASSTHROUGH_PREFILL_MS as usize - 10], rate);
+        write_frames(&dev, &mut out, 1);
+        assert_eq!(out, vec![0.0; 10]);
+        assert_eq!(dev.len(), PASSTHROUGH_PREFILL_MS as usize - 10);
+        // Pre-filled: playback starts and continues.
+        sink.push_passthrough(&[0.5; 10], rate);
+        write_frames(&dev, &mut out, 1);
+        assert_eq!(out, vec![0.5; 10]);
+        // A backlog beyond the cap drops the oldest audio (latency never creeps up).
+        sink.push_passthrough(&vec![0.25; 1_000], rate);
+        assert_eq!(dev.len(), PASSTHROUGH_MAX_MS as usize);
+        write_frames(&dev, &mut out, 1);
+        assert_eq!(out, vec![0.25; 10]);
+        // Speech has no such cap or pre-fill (the queue pre-buffers it).
+        sink.set_source(OutputSource::Speech);
+        sink.push_speech(&vec![0.1; 1_000], rate);
+        assert_eq!(dev.len(), 1_000);
+        write_frames(&dev, &mut out, 1);
+        assert_eq!(out, vec![0.1; 10]);
     }
 
     #[test]
