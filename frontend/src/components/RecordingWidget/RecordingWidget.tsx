@@ -21,6 +21,7 @@ import {
   type WidgetLinesState,
   type WidgetTranscriptUpdate,
 } from '@/lib/widget';
+import { SpeakWidgetControls } from '@/components/Speak/SpeakWidgetControls';
 
 const CLOCK_POLL_MS = 1000;
 const NOTICE_MS = 3000;
@@ -187,6 +188,13 @@ export function RecordingWidget({ deps: depsOverride }: { deps?: Partial<WidgetD
           <button type="button" aria-label="Hide widget" title="Hide widget"
             onClick={() => void deps.hide().catch(() => {})} className={`${iconBtn} text-white/70`}>✕</button>
         </div>
+
+        <SpeakWidgetControls
+          api={deps.speak}
+          showMain={deps.showMain}
+          emit={deps.emit}
+          onNotice={text => setNotice({ text, error: true })}
+        />
 
         {showTranslation && (
           <div className="space-y-1 border-t border-white/10 px-3 py-2 text-[15px] leading-snug" data-tauri-drag-region="deep">

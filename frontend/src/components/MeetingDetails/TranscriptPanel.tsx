@@ -6,6 +6,7 @@ import { VirtualizedTranscriptView } from '@/components/VirtualizedTranscriptVie
 import { TranscriptButtonGroup } from './TranscriptButtonGroup';
 import { useCallback, useMemo, useState } from 'react';
 import { toast } from 'sonner';
+import { isSpokenLine } from '@/lib/speak';
 import { decideEnrichment, savedLineDisplay, type Enrichment } from '@/lib/enhancement';
 
 interface TranscriptPanelProps {
@@ -77,7 +78,8 @@ export function TranscriptPanel({
     const withDecisions = (list: TranscriptSegmentData[]) =>
       Object.keys(decided).length === 0 ? list : list.map(s => (decided[s.id] ? { ...s, enrichments: decided[s.id] } : s));
     if (usePagination && segments) {
-      return withDecisions(showTranslation ? segments : segments.map(s => (s.translation ? { ...s, translation: undefined } : s)));
+      // Your spoken lines keep their English: it is what the meeting heard, not a reading aid.
+      return withDecisions(showTranslation ? segments : segments.map(s => (s.translation && !s.spoken ? { ...s, translation: undefined } : s)));
     }
     // Convert transcripts to segments for virtualization
     return withDecisions(transcripts.map(t => ({
@@ -85,7 +87,8 @@ export function TranscriptPanel({
       timestamp: t.audio_start_time ?? 0,
       endTime: t.audio_end_time,
       confidence: t.confidence,
-      translation: showTranslation && t.translation?.trim()
+      ...(isSpokenLine(t) ? { spoken: true } : {}),
+      translation: (showTranslation || isSpokenLine(t)) && t.translation?.trim()
         ? { text: t.translation, status: 'ok' as const }
         : undefined,
       ...savedLineDisplay(t),

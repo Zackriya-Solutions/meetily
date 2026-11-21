@@ -1,0 +1,370 @@
+import React from 'react';
+import { afterEach, describe, expect, test } from 'bun:test';
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+import { SpeakPanel } from '../../src/components/Speak/SpeakPanel';
+import { SpeakSettings } from '../../src/components/Speak/SpeakSettings';
+import { SpeakWidgetControls } from '../../src/components/Speak/SpeakWidgetControls';
+import { Switch } from '../../src/components/ui/switch';
+import type { SpeakApi, SpeakSettingsData, Utterance } from '../../src/lib/speak';
+import { formatSpeakCost } from '../../src/lib/speak';
+
+let renderer: ReactTestRenderer | undefined;
+afterEach(async () => { if (renderer) await act(async () => renderer!.unmount()); renderer = undefined; });
+const flush = () => act(async () => { for (let i = 0; i < 4; i++) await new Promise(r => setTimeout(r, 0)); });
+
+const SETTINGS: SpeakSettingsData = {
+  enabled: true, mode: 'review', level: 'correct', inputDevice: null, outputDevice: 'BlackHole 2ch',
+  sttProvider: 'elevenlabs', sttModel: 'scribe_v3', translationModel: 'claude-opus-5-5',
+  ttsProvider: 'elevenlabs', ttsModel: 'eleven_flash_v2_5', voiceId: 'voice1',
+  passThroughWhenPaused: true, monitor: false,
+};
+const DEVICES = { inputs: ['MacBook Mic', 'BlackHole 2ch', 'Speakers'], outputs: ['BlackHole 2ch', 'Speakers'], blackhole: 'BlackHole 2ch' };
+
+function fakeApi(over: Record<string, unknown> = {}) {
+  const calls: Array<[string, any]> = [];
+  const handlers = new Map<string, Array<(p: any) => void>>();
+  const results: Record<string, unknown> = {
+    get_speak_settings: SETTINGS,
+    list_speak_devices: DEVICES,
+    get_speak_state: { state: 'off', utterances: [], cost: { sttSeconds: 0, ttsChars: 0 } },
+    ...over,
+  };
+  const api: SpeakApi = {
+    invoke: (async (cmd: string, args?: any) => {
+      calls.push([cmd, args]);
+      const r = results[cmd];
+      if (typeof r === 'function') return (r as any)(args);
+      if (r instanceof Error) throw r;
+      return r;
+    }) as SpeakApi['invoke'],
+    listen: (async (event: string, handler: (p: any) => void) => {
+      handlers.set(event, [...(handlers.get(event) ?? []), handler]);
+      return () => handlers.set(event, (handlers.get(event) ?? []).filter(h => h !== handler));
+    }) as SpeakApi['listen'],
+  };
+  const fire = (event: string, payload: any) => act(() => { (handlers.get(event) ?? []).forEach(h => h(payload)); });
+  const called = (cmd: string) => calls.filter(([c]) => c === cmd);
+  return { api, calls, fire, called, results };
+}
+
+const utt = (id: number, over: Partial<Utterance> = {}): Utterance => ({
+  id, said: `عربي ${id}`, heard: `english ${id}`, back: null, improved: null,
+  status: 'pending_review', enrichments: [], source: 'voice', ...over,
+});
+
+const textOf = (n: any): string => (typeof n === 'string' ? n : (n.children ?? []).map(textOf).join(''));
+const root = () => renderer!.root;
+const button = (label: string) => root().findAll(n => n.type === 'button' && textOf(n).includes(label))[0];
+const byAria = (label: string) => root().findAll(n => n.props?.['aria-label'] === label && typeof n.type === 'string')[0];
+const all = () => textOf(root());
+
+async function mount(el: React.ReactElement) {
+  await act(async () => { renderer = create(el); });
+  await flush();
+}
+
+describe('speak panel', () => {
+  test('panel renders utterances from events in order', async () => {
+    const f = fakeApi();
+    await mount(<SpeakPanel api={f.api} />);
+    f.fire('speak-utterance', utt(2, { said: 'ثاني', heard: 'second', status: 'translating' }));
+    f.fire('speak-utterance', utt(1, { said: 'اول', heard: 'first', back: 'الأول', status: 'speaking' }));
+    const cards = root().findAll(n => n.props?.['data-utterance'] !== undefined);
+    expect(cards.map(c => c.props['data-utterance'])).toEqual([1, 2]);
+    const text = all();
+    expect(text).toContain('قلتَ');
+    expect(text).toContain('سمعوا');
+    expect(text).toContain('عكسية');
+    expect(text).toContain('Speaking');
+    expect(text).toContain('Translating…');
+    // a replaced utterance is shown once, discarded ones disappear
+    f.fire('speak-utterance', utt(1, { said: 'اول', heard: 'first', status: 'spoken' }));
+    expect(root().findAll(n => n.props?.['data-utterance'] === 1).length).toBe(1);
+    expect(all()).toContain('Spoken');
+    f.fire('speak-utterance', utt(2, { status: 'discarded' }));
+    expect(root().findAll(n => n.props?.['data-utterance'] === 2).length).toBe(0);
+  });
+
+  test('statuses use the exact copy', async () => {
+    const f = fakeApi();
+    await mount(<SpeakPanel api={f.api} />);
+    f.fire('speak-utterance', utt(1, { status: 'transcribing', said: '', heard: null }));
+    expect(all()).toContain('Listening…');
+    f.fire('speak-utterance', utt(1, { status: 'pending_review' }));
+    expect(all()).toContain('Waiting for review');
+    f.fire('speak-utterance', utt(1, { status: 'failed', error: 'boom' }));
+    expect(all()).toContain('Failed — Retry');
+  });
+
+  test('review card send/edit/discard call commands', async () => {
+    const f = fakeApi();
+    await mount(<SpeakPanel api={f.api} />);
+    f.fire('speak-utterance', utt(4));
+    await act(async () => { button('✓ Send').props.onClick(); });
+    expect(f.called('speak_send')[0][1]).toEqual({ id: 4 });
+    await act(async () => { byAria('Discard').props.onClick(); });
+    expect(f.called('speak_discard')[0][1]).toEqual({ id: 4 });
+    await act(async () => { button('✎ Edit').props.onClick(); });
+    const english = root().findAll(n => n.type === 'textarea' && n.props['aria-label'] === 'English')[0];
+    await act(async () => { english.props.onChange({ target: { value: 'fixed english' } }); });
+    await act(async () => { button('Save edit').props.onClick(); });
+    expect(f.called('speak_edit')[0][1]).toEqual({ id: 4, english: 'fixed english' });
+    // an edited Arabic text is sent as arabic
+    f.fire('speak-utterance', utt(4, { status: 'spoken' }));
+    f.fire('speak-utterance', utt(5));
+    await act(async () => { root().findAll(n => n.type === 'button' && textOf(n).includes('✎ Edit'))[0].props.onClick(); });
+    const arabic = root().findAll(n => n.type === 'textarea' && n.props['aria-label'] === 'Arabic')[0];
+    await act(async () => { arabic.props.onChange({ target: { value: 'عربي معدل' } }); });
+    await act(async () => { button('Save edit').props.onClick(); });
+    expect(f.called('speak_edit')[1][1]).toEqual({ id: 5, arabic: 'عربي معدل' });
+  });
+
+  test('failed card retries', async () => {
+    const f = fakeApi();
+    await mount(<SpeakPanel api={f.api} />);
+    f.fire('speak-utterance', utt(7, { status: 'failed', error: 'x' }));
+    await act(async () => { button('Failed — Retry').props.onClick(); });
+    expect(f.called('speak_retry')[0][1]).toEqual({ id: 7 });
+  });
+
+  test('enrichment chips accept/reject', async () => {
+    const f = fakeApi();
+    await mount(<SpeakPanel api={f.api} />);
+    const e = (id: string, text: string, status = 'pending') => ({ id, text, anchor: 'x', confidence: 'high', source: { kind: 'general' }, status });
+    f.fire('speak-utterance', utt(3, { status: 'spoken', enrichments: [e('e3-1', 'for the Q3 budget'), e('e3-2', 'done', 'accepted')] as any }));
+    expect(all()).toContain('for the Q3 budget');
+    await act(async () => { byAria('Accept addition: for the Q3 budget').props.onClick(); });
+    expect(f.called('speak_accept_enrichment')[0][1]).toEqual({ id: 3, enrichmentId: 'e3-1' });
+    await act(async () => { byAria('Reject addition: for the Q3 budget').props.onClick(); });
+    expect(f.called('speak_reject_enrichment')[0][1]).toEqual({ id: 3, enrichmentId: 'e3-1' });
+    // decided additions have no buttons
+    expect(byAria('Accept addition: done')).toBeUndefined();
+  });
+
+  test('type box sends speak_type on Enter', async () => {
+    const f = fakeApi({ get_speak_state: { state: 'listening', utterances: [], cost: { sttSeconds: 0, ttsChars: 0 } } });
+    await mount(<SpeakPanel api={f.api} />);
+    const box = () => root().findAll(n => n.type === 'textarea' && n.props['aria-label'] === 'Type to speak')[0];
+    await act(async () => { box().props.onChange({ target: { value: 'مرحبا' } }); });
+    let prevented = 0;
+    await act(async () => { box().props.onKeyDown({ key: 'Enter', shiftKey: false, preventDefault: () => { prevented += 1; }, nativeEvent: {} }); });
+    expect(f.called('speak_type')[0][1]).toEqual({ text: 'مرحبا' });
+    expect(prevented).toBe(1);
+    expect(box().props.value).toBe('');
+    // Shift+Enter is a newline, empty text sends nothing
+    await act(async () => { box().props.onChange({ target: { value: 'x' } }); });
+    await act(async () => { box().props.onKeyDown({ key: 'Enter', shiftKey: true, preventDefault: () => {}, nativeEvent: {} }); });
+    expect(f.called('speak_type').length).toBe(1);
+  });
+
+  test('start disabled with reason when no voice or output', async () => {
+    const f = fakeApi({ get_speak_settings: { ...SETTINGS, voiceId: '' } });
+    await mount(<SpeakPanel api={f.api} />);
+    expect(button('Start').props.disabled).toBe(true);
+    expect(all()).toContain('Choose a voice in the Speak translated settings first.');
+    renderer!.unmount(); renderer = undefined;
+
+    const g = fakeApi({ get_speak_settings: { ...SETTINGS, outputDevice: null } });
+    await mount(<SpeakPanel api={g.api} />);
+    expect(button('Start').props.disabled).toBe(true);
+    expect(all()).toContain('Choose an output device in the Speak translated settings first.');
+    renderer!.unmount(); renderer = undefined;
+
+    const h = fakeApi({ get_speak_settings: { ...SETTINGS, enabled: false } });
+    await mount(<SpeakPanel api={h.api} />);
+    expect(button('Start').props.disabled).toBe(true);
+    expect(all()).toContain('Turn on Speak translated in the settings first.');
+  });
+
+  test('start, pause, resume, stop audio and off', async () => {
+    const f = fakeApi();
+    await mount(<SpeakPanel api={f.api} />);
+    expect(button('Start').props.disabled).toBeFalsy();
+    await act(async () => { button('Start').props.onClick(); });
+    expect(f.called('speak_start').length).toBe(1);
+    f.fire('speak-state', { state: 'listening' });
+    await act(async () => { button('Pause').props.onClick(); });
+    expect(f.called('speak_pause').length).toBe(1);
+    await act(async () => { button('Stop audio').props.onClick(); });
+    expect(f.called('speak_stop_audio').length).toBe(1);
+    f.fire('speak-state', { state: 'paused' });
+    await act(async () => { button('Resume').props.onClick(); });
+    expect(f.called('speak_start').length).toBe(2);
+    await act(async () => { button('Off').props.onClick(); });
+    expect(f.called('speak_stop').length).toBe(1);
+  });
+
+  test('start error is shown and shortcuts, cost and headphones hint appear', async () => {
+    const f = fakeApi({
+      get_speak_settings: { ...SETTINGS, monitor: true },
+      speak_start: new Error('Add your ElevenLabs key first.'),
+    });
+    await mount(<SpeakPanel api={f.api} />);
+    await act(async () => { button('Start').props.onClick(); });
+    await flush();
+    expect(all()).toContain('Add your ElevenLabs key first.');
+    expect(all()).toContain('Use headphones — speakers can feed the spoken English back into your microphone.');
+    expect(all()).toContain('⌥⇧S');
+    expect(all()).toContain('⌥⏎');
+    expect(all()).toContain('⌥⌫');
+    f.fire('speak-cost', { sttSeconds: 125.4, ttsChars: 340 });
+    expect(all()).toContain('This session: 2:05 sent · 340 characters spoken');
+    expect(formatSpeakCost({ sttSeconds: 59.9, ttsChars: 0 })).toBe('This session: 0:59 sent · 0 characters spoken');
+  });
+
+  test('initial state is read from get_speak_state', async () => {
+    const f = fakeApi({ get_speak_state: { state: 'paused', utterances: [utt(1)], cost: { sttSeconds: 3, ttsChars: 9 } } });
+    await mount(<SpeakPanel api={f.api} />);
+    expect(button('Resume')).toBeDefined();
+    expect(all()).toContain('english 1');
+    expect(all()).toContain('0:03 sent · 9 characters');
+  });
+});
+
+describe('speak settings', () => {
+  const select = (label: string) => root().findAll(n => n.type === 'select' && n.props['aria-label'] === label)[0];
+  const input = (label: string) => root().findAll(n => n.type === 'input' && n.props['aria-label'] === label)[0];
+  const sw = (label: string) => root().findAllByType(Switch).find(s => s.props['aria-label'] === label)!;
+
+  test('settings round trip and loopback input not offered', async () => {
+    const f = fakeApi({ save_speak_settings: undefined });
+    await mount(<SpeakSettings api={f.api} />);
+    const inputOptions = select('Microphone').findAllByType('option').map(o => o.props.value);
+    expect(inputOptions).toContain('MacBook Mic');
+    expect(inputOptions).toContain('Speakers');
+    expect(inputOptions).not.toContain('BlackHole 2ch');
+    // the selected output device is not offered as the microphone either
+    expect(select('Output device').props.value).toBe('BlackHole 2ch');
+    await act(async () => { select('Output device').props.onChange({ target: { value: 'Speakers' } }); });
+    const withoutOutput = select('Microphone').findAllByType('option').map(o => o.props.value);
+    expect(withoutOutput).not.toContain('Speakers');
+    expect(withoutOutput).toContain('MacBook Mic');
+
+    await act(async () => { select('Mode').props.onChange({ target: { value: 'auto' } }); });
+    await act(async () => { select('Improvement level').props.onChange({ target: { value: 'rephrase' } }); });
+    await act(async () => { input('Voice ID').props.onChange({ target: { value: 'newVoice' } }); });
+    await act(async () => { button('Save').props.onClick(); });
+    await flush();
+    const saved = f.called('save_speak_settings')[0][1].settings;
+    expect(saved).toEqual({ ...SETTINGS, mode: 'auto', level: 'rephrase', voiceId: 'newVoice', outputDevice: 'Speakers' });
+  });
+
+  test('blackhole hint with brew command only when not installed; monitor shows headphones hint', async () => {
+    const f = fakeApi({ list_speak_devices: { ...DEVICES, blackhole: null } });
+    await mount(<SpeakSettings api={f.api} />);
+    expect(all()).toContain('brew install blackhole-2ch');
+    expect(all()).toContain('⌥⇧S');
+    expect(all()).not.toContain('Use headphones');
+    await act(async () => { sw('Hear the spoken English on this Mac').props.onCheckedChange(true); });
+    expect(all()).toContain('Use headphones — speakers can feed the spoken English back into your microphone.');
+    renderer!.unmount(); renderer = undefined;
+
+    const g = fakeApi();
+    await mount(<SpeakSettings api={g.api} />);
+    expect(all()).not.toContain('brew install blackhole-2ch');
+  });
+
+  test('try voice calls test_speak_voice and shows the result', async () => {
+    const f = fakeApi({ test_speak_voice: new Error('Voice not found.') });
+    await mount(<SpeakSettings api={f.api} />);
+    await act(async () => { button('Try voice').props.onClick(); });
+    await flush();
+    expect(f.called('test_speak_voice').length).toBe(1);
+    expect(all()).toContain('Voice not found.');
+  });
+
+  test('direct mode switch disabled and test access shows result', async () => {
+    const f = fakeApi({ test_realtime_translation_access: 'denied' });
+    await mount(<SpeakSettings api={f.api} />);
+    const direct = sw('Direct (Eleven Realtime Translation) — coming later');
+    expect(direct.props.disabled).toBe(true);
+    expect(all()).toContain('Direct (Eleven Realtime Translation) — coming later');
+    await act(async () => { button('Test access').props.onClick(); });
+    await flush();
+    expect(f.called('test_realtime_translation_access').length).toBe(1);
+    expect(all()).toContain('denied');
+  });
+});
+
+describe('speak widget controls', () => {
+  const props = (f: ReturnType<typeof fakeApi>) => {
+    const log: string[] = [];
+    return { log, p: {
+      api: f.api,
+      showMain: async () => { log.push('show_main'); },
+      emit: async (event: string) => { log.push(`emit:${event}`); },
+      onNotice: (t: string) => { log.push(`notice:${t}`); },
+    } };
+  };
+
+  test('widget toggle and pending card', async () => {
+    const f = fakeApi();
+    const { log, p } = props(f);
+    await mount(<SpeakWidgetControls {...p} />);
+    const toggle = () => byAria('Speak translated');
+    expect(toggle().props['data-state']).toBe('off');
+    await act(async () => { toggle().props.onClick(); });
+    expect(f.called('speak_start').length).toBe(1);
+    f.fire('speak-state', { state: 'listening' });
+    expect(toggle().props['data-state']).toBe('listening');
+    await act(async () => { toggle().props.onClick(); });
+    expect(f.called('speak_pause').length).toBe(1);
+    f.fire('speak-state', { state: 'paused' });
+    await act(async () => { toggle().props.onClick(); });
+    expect(f.called('speak_start').length).toBe(2);
+
+    f.fire('speak-state', { state: 'listening' });
+    f.fire('speak-utterance', utt(2, { heard: 'second one' }));
+    f.fire('speak-utterance', utt(1, { heard: 'first one' }));
+    expect(all()).toContain('first one');
+    expect(all()).not.toContain('second one');
+    await act(async () => { byAria('Send sentence').props.onClick(); });
+    expect(f.called('speak_send')[0][1]).toEqual({ id: 1 });
+    await act(async () => { byAria('Discard sentence').props.onClick(); });
+    expect(f.called('speak_discard')[0][1]).toEqual({ id: 1 });
+    f.fire('speak-utterance', utt(1, { status: 'spoken' }));
+    expect(all()).toContain('second one');
+
+    await act(async () => { byAria('Type to speak').props.onClick(); });
+    expect(log).toEqual(['show_main', 'emit:speak-focus-type']);
+  });
+
+  test('widget buttons do not take focus and controls hidden when disabled', async () => {
+    const f = fakeApi();
+    const { p } = props(f);
+    await mount(<SpeakWidgetControls {...p} />);
+    let prevented = 0;
+    byAria('Speak translated').props.onMouseDown({ preventDefault: () => { prevented += 1; } });
+    expect(prevented).toBe(1);
+    renderer!.unmount(); renderer = undefined;
+
+    const g = fakeApi({ get_speak_settings: { ...SETTINGS, enabled: false } });
+    await mount(<SpeakWidgetControls {...props(g).p} />);
+    expect(byAria('Speak translated')).toBeUndefined();
+  });
+
+  test('widget start error becomes a notice', async () => {
+    const f = fakeApi({ speak_start: new Error('No voice.') });
+    const { log, p } = props(f);
+    await mount(<SpeakWidgetControls {...p} />);
+    await act(async () => { byAria('Speak translated').props.onClick(); });
+    await flush();
+    expect(log).toContain('notice:No voice.');
+  });
+});
+
+describe('saved spoken lines', () => {
+  test('spoken lines are marked and keep the English translation', async () => {
+    const { convertTranscriptsToSegments } = await import('../../src/hooks/usePaginatedTranscripts');
+    const { SpokenLineBadge } = await import('../../src/components/Speak/SpokenLineBadge');
+    const [a, b] = convertTranscriptsToSegments([
+      { id: 'a', text: 'مرحبا بالجميع', timestamp: '', translation: 'Hello everyone', translation_provider: 'speak' } as any,
+      { id: 'b', text: 'plain', timestamp: '', translation: 'عادي', translation_provider: 'claude' } as any,
+    ]);
+    expect(a.spoken).toBe(true);
+    expect(a.translation).toEqual({ text: 'Hello everyone', status: 'ok' });
+    expect(b.spoken).toBeUndefined();
+    await mount(<SpokenLineBadge />);
+    expect(all()).toBe('Me (translated)');
+  });
+});

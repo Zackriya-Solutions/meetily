@@ -23,6 +23,7 @@ import { RecordingPostProcessingProvider } from '@/contexts/RecordingPostProcess
 import { ImportAudioDialog, ImportDropOverlay } from '@/components/ImportAudio'
 import { MeetingDetectionListener } from '@/components/MeetingDetectionListener'
 import { WidgetSummaryRequestListener } from '@/components/WidgetSummaryRequestListener'
+import { SpeakGlobalListener } from '@/components/SpeakGlobalListener'
 import { ImportDialogProvider } from '@/contexts/ImportDialogContext'
 import { isAudioExtension, getAudioFormatsDisplayList } from '@/constants/audioFormats'
 
@@ -244,6 +245,7 @@ export default function MainLayout({
 
                               {/* ✨ in the floating widget: show this window and run "Summary so far" from any page */}
                               <WidgetSummaryRequestListener />
+                              <SpeakGlobalListener />
 
                               {/* Show onboarding or main app */}
                               {showOnboarding ? (

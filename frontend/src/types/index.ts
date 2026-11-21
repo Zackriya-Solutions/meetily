@@ -155,6 +155,8 @@ export interface TranscriptSegmentData {
   sequenceId?: number;
   /** Arabic translation shown under the English line. */
   translation?: { text: string; status: 'ok' | 'pending' | 'failed' };
+  /** A line you spoke with "Speak translated": `text` is your Arabic, `translation` the English that was spoken. */
+  spoken?: boolean;
   /** Set when `text` is the improved line: the line as transcribed, shown in a tooltip. */
   originalText?: string;
   /** Enrichment proposals of the line (all statuses; the view hides rejected and low ones). */

@@ -1,3 +1,4 @@
+import { isSpokenLine } from '@/lib/speak';
 import { useState, useCallback, useRef, useEffect, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Transcript, MeetingMetadata, PaginatedTranscriptsResponse, TranscriptSegmentData } from "@/types";
@@ -37,6 +38,7 @@ export function convertTranscriptsToSegments(transcripts: Transcript[]): Transcr
         timestamp: t.audio_start_time ?? 0,
         endTime: t.audio_end_time,
         confidence: t.confidence,
+        ...(isSpokenLine(t) ? { spoken: true } : {}),
         translation: t.translation?.trim() ? { text: t.translation, status: 'ok' as const } : undefined,
         ...savedLineDisplay(t),
     }));

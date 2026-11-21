@@ -1,5 +1,6 @@
 'use client';
 
+import { SpokenLineBadge } from '@/components/Speak/SpokenLineBadge';
 import { useCallback, useRef, useReducer, startTransition, useEffect, useState, memo } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useAutoScroll } from "@/hooks/useAutoScroll";
@@ -171,6 +172,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
     enrichments,
     onEnrichmentDecision,
     enrichmentDecisionHint,
+    spoken,
 }: {
     id: string;
     timestamp: number;
@@ -190,6 +192,8 @@ const TranscriptSegment = memo(function TranscriptSegment({
     enrichments?: Enrichment[];
     onEnrichmentDecision?: (segmentId: string, sequenceId: number | undefined, id: string, accept: boolean) => void;
     enrichmentDecisionHint?: string;
+    /** A line spoken with "Speak translated": Arabic text, English translation. */
+    spoken?: boolean;
 }) {
     if (kind === 'gap') {
         return (
@@ -239,6 +243,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
                     </TooltipContent>
                 </Tooltip>
                 <div className="flex-1">
+                    {spoken && <SpokenLineBadge />}
                     {isStreaming ? (
                         <div className="bg-gray-100 border border-gray-200 rounded-lg px-3 py-2">
                             <p dir="auto" className="text-base text-gray-800 leading-relaxed">{body}{marker}</p>
@@ -247,7 +252,9 @@ const TranscriptSegment = memo(function TranscriptSegment({
                         <p dir="auto" className="text-base text-gray-800 leading-relaxed">{body}{marker}</p>
                     )}
                     {translation?.status === 'ok' && translation.text.trim() !== '' && (
-                        <p dir="rtl" lang="ar" className="mt-1 text-sm text-gray-500 leading-relaxed">{translation.text}</p>
+                        spoken
+                            ? <p dir="ltr" lang="en" className="mt-1 text-sm text-gray-700 leading-relaxed">{translation.text}</p>
+                            : <p dir="rtl" lang="ar" className="mt-1 text-sm text-gray-500 leading-relaxed">{translation.text}</p>
                     )}
                     {translation?.status === 'pending' && (
                         <p className="mt-1 text-xs text-gray-400">Translating…</p>
@@ -514,6 +521,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         enrichments={segment.enrichments}
                                         onEnrichmentDecision={onEnrichmentDecision}
                                         enrichmentDecisionHint={enrichmentDecisionHint}
+                                        spoken={segment.spoken}
                                     />
                                 </div>
                             );
@@ -582,6 +590,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         enrichments={segment.enrichments}
                                         onEnrichmentDecision={onEnrichmentDecision}
                                         enrichmentDecisionHint={enrichmentDecisionHint}
+                                        spoken={segment.spoken}
                                     />
                                 </motion.div>
                             );

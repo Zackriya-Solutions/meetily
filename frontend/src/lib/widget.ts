@@ -3,6 +3,7 @@ import { emit, listen } from '@tauri-apps/api/event';
 import { getCurrentWindow, LogicalSize } from '@tauri-apps/api/window';
 import { captureScreenshot, type AttachmentItem } from '@/lib/attachments';
 import type { TranslationUpdate } from '@/lib/translation';
+import type { SpeakApi } from '@/lib/speak';
 
 /** Emitted by the widget's ✨; the main window shows itself and runs "Summary so far". */
 export const WIDGET_SUMMARY_REQUEST_EVENT = 'widget-summary-request';
@@ -223,6 +224,8 @@ export interface WidgetDeps {
   windowHeight(): number;
   /** Called when the window is resized (also by hand, from its edges). */
   onWindowResize(fn: () => void): Unlisten;
+  /** Native side of "Speak translated" (default: the real commands and events). */
+  speak?: SpeakApi;
 }
 
 export const defaultWidgetDeps: WidgetDeps = {
