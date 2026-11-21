@@ -22,6 +22,7 @@ import {
 import { UtteranceCard } from './UtteranceCard';
 import { SpeakTypeBox } from './SpeakTypeBox';
 import { SpeakShortcuts } from './Shortcuts';
+import { TalkButton } from './TalkButton';
 
 const btn = 'rounded-md border border-gray-300 bg-white px-3 py-1 text-sm hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50';
 const STATE_LABEL = { off: 'Off', listening: 'Listening', paused: 'Paused' } as const;
@@ -105,7 +106,9 @@ export function SpeakPanel({ api = defaultSpeakApi, variant = 'page', onCollapse
           </div>
         </div>
         <div className="mt-3 space-y-2">
-          <Meter label="Mic" store={levelStore} pick="mic" color="bg-green-500" />
+          {/* Push to talk: outside a hold the microphone reaches nobody (grey). */}
+          <Meter label="Mic" store={levelStore} pick="mic" color="bg-green-500"
+            dim={settings?.listenMode === 'ptt' && !speak.holding} />
           <Meter label="To Meet" store={levelStore} pick="out" color="bg-blue-500" />
         </div>
         {partial && <p dir="rtl" className="mt-3 text-sm text-gray-500">يسمع: {partial}…</p>}
@@ -133,6 +136,7 @@ export function SpeakPanel({ api = defaultSpeakApi, variant = 'page', onCollapse
       </div>
 
       <div className="space-y-2 border-t border-gray-100 px-5 pb-4 pt-2">
+        <TalkButton speak={speak} />
         <SpeakTypeBox ref={typeRef} disabled={state === 'off'} onSend={text => speak.type(text)} />
         <div className="flex flex-wrap items-center gap-2">
           {state === 'off' && <button type="button" className={btn} disabled={blocked !== null} onClick={() => void speak.start()}>Start</button>}

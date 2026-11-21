@@ -3,6 +3,7 @@
 // "Speak translated": the user speaks (or types) Arabic; it is translated and spoken
 // in English in their voice on the chosen output device.
 
+pub mod activity;
 pub mod capture;
 pub mod commands;
 pub mod cost;

@@ -5,6 +5,9 @@
 //   ⌥⇧S  start / pause / resume — while the feature is enabled
 //   ⌥⏎   send the oldest sentence waiting for review   — only while one waits
 //   ⌥⌫   discard the oldest sentence waiting for review — only while one waits
+//   ⌥Space  push to talk: held = the microphone is heard, released = send — while the
+//           feature is enabled in push to talk mode
+//   Esc     cancel the hold — only while a hold is in progress
 // The session ignores a review press within its debounce or on a sentence just shown.
 // Handlers act on key press only (the plugin also reports the release) and only post
 // to the session. A shortcut another app holds yields a `speak-notice`, not an error.
@@ -18,6 +21,9 @@ pub enum Action {
     Toggle,
     SendOldest,
     DiscardOldest,
+    TalkStart,
+    TalkEnd,
+    TalkCancel,
 }
 
 /// Shortcuts already reported as taken by another app in this session: the review
@@ -55,6 +61,16 @@ async fn run<R: Runtime>(app: AppHandle<R>, action: Action) {
         Action::DiscardOldest => {
             super::commands::with_session(&app, |s| async move { s.discard_oldest().await.map(|_| ()) }).await
         }
+        Action::TalkStart => super::commands::with_session(&app, |s| async move { s.talk_start().await }).await,
+        // A release or Esc with no session or no hold is nothing to report.
+        Action::TalkEnd => {
+            let _ = super::commands::with_session(&app, |s| async move { s.talk_end().await }).await;
+            Ok(())
+        }
+        Action::TalkCancel => {
+            let _ = super::commands::with_session(&app, |s| async move { s.talk_cancel().await }).await;
+            Ok(())
+        }
     };
     if let Err(message) = result {
         notice(&app, &message);
@@ -77,6 +93,45 @@ mod imp {
             (Shortcut::new(Some(Modifiers::ALT), Code::Enter), Action::SendOldest, "⌥⏎"),
             (Shortcut::new(Some(Modifiers::ALT), Code::Backspace), Action::DiscardOldest, "⌥⌫"),
         ]
+    }
+
+    fn talk_key() -> Shortcut {
+        Shortcut::new(Some(Modifiers::ALT), Code::Space)
+    }
+
+    fn escape() -> [Entry; 1] {
+        [(Shortcut::new(None, Code::Escape), Action::TalkCancel, "Esc")]
+    }
+
+    /// ⌥Space acts on both edges: pressed starts the hold, released ends it.
+    pub fn set_talk_key<R: Runtime>(app: &AppHandle<R>, on: bool) {
+        let gs = app.global_shortcut();
+        let key = talk_key();
+        if !on {
+            if gs.is_registered(key) {
+                let _ = gs.unregister(key);
+            }
+            return;
+        }
+        if gs.is_registered(key) {
+            return;
+        }
+        let registered = gs.on_shortcut(key, |app, _shortcut, event| {
+            let action = if event.state == ShortcutState::Pressed { Action::TalkStart } else { Action::TalkEnd };
+            tauri::async_runtime::spawn(run(app.clone(), action));
+        });
+        if registered.is_err() && first_taken_report("⌥Space") {
+            log::warn!("A speak shortcut could not be registered (taken by another app)");
+            notice(app, "The shortcut ⌥Space is used by another app. Hold the microphone button in the panel or the widget instead.");
+        }
+    }
+
+    pub fn set_escape<R: Runtime>(app: &AppHandle<R>, on: bool) {
+        if on {
+            register_entries(app, &escape());
+        } else {
+            unregister_entries(app, &escape());
+        }
     }
 
     fn register_entries<R: Runtime>(app: &AppHandle<R>, entries: &[Entry]) {
@@ -121,6 +176,8 @@ mod imp {
     pub fn unregister<R: Runtime>(app: &AppHandle<R>) {
         unregister_entries(app, &toggle());
         unregister_entries(app, &review());
+        unregister_entries(app, &escape());
+        set_talk_key(app, false);
     }
 }
 
@@ -130,6 +187,8 @@ mod imp {
     pub fn register_toggle<R: Runtime>(_app: &AppHandle<R>) {}
     pub fn set_review<R: Runtime>(_app: &AppHandle<R>, _on: bool) {}
     pub fn unregister<R: Runtime>(_app: &AppHandle<R>) {}
+    pub fn set_talk_key<R: Runtime>(_app: &AppHandle<R>, _on: bool) {}
+    pub fn set_escape<R: Runtime>(_app: &AppHandle<R>, _on: bool) {}
 }
 
 /// ⌥⇧S, registered while the feature is enabled (left alone when already registered).
@@ -141,6 +200,17 @@ pub fn register_toggle<R: Runtime>(app: &AppHandle<R>) {
 /// take Option+Enter / Option+Backspace from every app.
 pub fn set_review<R: Runtime>(app: &AppHandle<R>, on: bool) {
     imp::set_review(app, on)
+}
+
+/// ⌥Space (push to talk), registered while the feature is enabled in push to talk mode.
+pub fn set_talk_key<R: Runtime>(app: &AppHandle<R>, on: bool) {
+    imp::set_talk_key(app, on)
+}
+
+/// Esc cancels a hold: registered only while one is in progress (it would otherwise
+/// take Esc from every app).
+pub fn set_escape<R: Runtime>(app: &AppHandle<R>, on: bool) {
+    imp::set_escape(app, on)
 }
 
 /// All speak shortcuts (feature disabled).
@@ -158,6 +228,7 @@ pub fn register_at_startup<R: Runtime>(app: &AppHandle<R>) {
                 if let Ok(s) = super::settings::load_speak_settings(state.db_manager.pool()).await {
                     if s.enabled {
                         register_toggle(&app);
+                        set_talk_key(&app, s.push_to_talk());
                     }
                 }
                 return;

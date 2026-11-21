@@ -18,7 +18,8 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::capture::CaptureEvent;
+use super::activity::OthersGate;
+use super::capture::{CaptureEvent, TalkState};
 use super::cost::{CostCounter, SpeakCost};
 use super::levels::{LevelGate, MicMeter, LEVELS_EVENT, LEVEL_INTERVAL};
 use super::output::{FaultSender, OutputSink, OutputSource, ERR_OUTPUT_STOPPED};
@@ -47,6 +48,9 @@ pub const OTHER_VOICE_TIMEOUT: Duration = Duration::from_secs(60);
 /// (display only): `{ session, id, arabic, english, audio_start_time }`. A re-save (an
 /// accepted addition) carries the same `(session, id)`.
 pub const SPOKEN_LINE_EVENT: &str = "speak-spoken-line";
+/// Push to talk: `{ holding, gen }` whenever a hold starts or ends (button or ⌥Space).
+pub const TALK_EVENT: &str = "speak-talk";
+const ERR_NOT_PTT: &str = "Push to talk is off: Speak translated is always listening.";
 /// Speaker of the spoken lines saved with a meeting.
 pub const SPEAKER_LABEL: &str = "Me (translated)";
 /// Shorter VAD segments are noise, not speech (same floor as the meeting pipeline: 50 ms).
@@ -139,6 +143,57 @@ impl PauseFlags {
         let generation = self.generation.load(Ordering::SeqCst);
         between();
         (generation, self.paused.load(Ordering::SeqCst))
+    }
+}
+
+/// Push to talk as the capture thread reads it. A hold stores its number before
+/// `holding`, a cancel stores `cancelled_gen` before clearing `holding`; a reader loads
+/// `holding` first, so it always sees the number (or the cancel) that goes with it.
+#[derive(Default)]
+pub struct TalkFlags {
+    ptt: AtomicBool,
+    holding: AtomicBool,
+    gen: AtomicU64,
+    cancelled_gen: AtomicU64,
+    /// Recently cancelled holds (their late segments never reach STT).
+    cancelled: std::sync::Mutex<Vec<u64>>,
+}
+
+impl TalkFlags {
+    fn start(&self) -> u64 {
+        let gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.holding.store(true, Ordering::SeqCst);
+        gen
+    }
+
+    fn end(&self) {
+        self.holding.store(false, Ordering::SeqCst);
+    }
+
+    fn cancel(&self, gen: u64) {
+        {
+            let mut c = self.cancelled.lock().unwrap_or_else(|e| e.into_inner());
+            c.push(gen);
+            if c.len() > 16 {
+                c.remove(0);
+            }
+        }
+        self.cancelled_gen.store(gen, Ordering::SeqCst);
+        self.holding.store(false, Ordering::SeqCst);
+    }
+
+    fn is_cancelled(&self, gen: u64) -> bool {
+        gen != 0 && self.cancelled.lock().unwrap_or_else(|e| e.into_inner()).contains(&gen)
+    }
+
+    pub fn read(&self) -> TalkState {
+        let holding = self.holding.load(Ordering::SeqCst);
+        TalkState {
+            ptt: self.ptt.load(Ordering::SeqCst),
+            holding,
+            gen: self.gen.load(Ordering::SeqCst),
+            cancelled_gen: self.cancelled_gen.load(Ordering::SeqCst),
+        }
     }
 }
 
@@ -310,6 +365,11 @@ pub struct SessionConfig {
     pub pass_through_when_paused: bool,
     /// See `OTHER_VOICE_TIMEOUT` (shorter in tests).
     pub other_voice_timeout: Duration,
+    /// The microphone is heard only during a hold (button or ⌥Space).
+    pub push_to_talk: bool,
+    /// Always listening: keep English voice sentences (flagged "maybe another
+    /// participant"); off, they are dropped.
+    pub also_speak_english: bool,
 }
 
 pub struct SessionDeps {
@@ -322,6 +382,8 @@ pub struct SessionDeps {
     pub cost: Arc<CostCounter>,
     /// Device faults (a stalled output) go here; the owner stops the session.
     pub faults: Option<FaultSender>,
+    /// Always listening: ignores sentences said over the others on the speakers.
+    pub others: Option<Arc<dyn OthersGate>>,
 }
 
 /// Level used for the translation request. "off" still needs a request (the sentence is
@@ -359,6 +421,9 @@ enum Command {
     Reject(u64, String),
     Snapshot,
     Configure(SessionConfig),
+    TalkStart,
+    TalkEnd,
+    TalkCancel,
     Shutdown(Option<String>),
 }
 
@@ -371,8 +436,9 @@ enum Reply {
 
 enum Msg {
     Cmd(Command, oneshot::Sender<Result<Reply, String>>),
-    /// A new voice sentence; the pause generation it was captured in.
-    VoiceSegment(oneshot::Sender<u64>, u64),
+    /// A new voice sentence; the pause generation it was captured in, and its hold (0:
+    /// always listening).
+    VoiceSegment(oneshot::Sender<u64>, u64, u64),
     Transcribed { id: u64, result: Result<String, String>, pcm: Vec<f32> },
     Delta { id: u64, epoch: u64, delta: SpeakDelta },
     Enriched { id: u64, epoch: u64, items: Vec<Enrichment> },
@@ -388,12 +454,15 @@ const ERR_UNKNOWN: &str = "That sentence was not found.";
 #[derive(Clone)]
 pub struct SpeakSession {
     tx: mpsc::UnboundedSender<Msg>,
-    /// Capture events with the pause generation they were captured in.
-    stt_tx: mpsc::UnboundedSender<(CaptureEvent, u64)>,
+    /// Capture events with the pause generation they were captured in and their hold.
+    stt_tx: mpsc::UnboundedSender<(CaptureEvent, u64, u64)>,
+    talk: Arc<TalkFlags>,
+    others: Option<Arc<dyn OthersGate>>,
     pause: Arc<PauseFlags>,
     pass_through: Arc<AtomicBool>,
     review: watch::Receiver<bool>,
     mic: Arc<MicMeter>,
+    holding: watch::Receiver<bool>,
 }
 
 impl SpeakSession {
@@ -405,7 +474,10 @@ impl SpeakSession {
         let (queue_tx, mut queue_rx) = mpsc::unbounded_channel::<QueueEvent>();
         let pause = Arc::new(PauseFlags::default());
         let pass_through = Arc::new(AtomicBool::new(config.pass_through_when_paused));
+        let talk = Arc::new(TalkFlags::default());
+        talk.ptt.store(config.push_to_talk, Ordering::SeqCst);
         let (review_tx, review) = watch::channel(false);
+        let (holding_tx, holding) = watch::channel(false);
         let mic = Arc::new(MicMeter::default());
         let queue = SpeakQueue::new(
             deps.tts.clone(),
@@ -429,6 +501,7 @@ impl SpeakSession {
             deps.cost.clone(),
             deps.events.clone(),
             tx.clone(),
+            talk.clone(),
         ));
         let side_tasks = vec![
             tokio::spawn(run_levels(mic.clone(), deps.output.clone(), deps.events.clone())),
@@ -463,16 +536,59 @@ impl SpeakSession {
             last_review_action: None,
             faults: deps.faults,
             side_tasks,
+            talk: talk.clone(),
+            hold: None,
+            holding_tx,
         };
         actor.output.set_source(OutputSource::Silence);
         actor.emit_state(None);
         tokio::spawn(actor.run(rx));
-        SpeakSession { tx, stt_tx, pause, pass_through, review, mic }
+        SpeakSession { tx, stt_tx, talk, others: deps.others, pause, pass_through, review, mic, holding }
     }
 
-    /// From the capture thread: never blocks.
+    /// From the capture thread (always listening): never blocks.
     pub fn capture_event(&self, event: CaptureEvent) {
-        let _ = self.stt_tx.send((event, self.pause_generation()));
+        self.capture_event_in_hold(event, 0)
+    }
+
+    /// From the capture thread, with the hold the audio belongs to (0: none). Always
+    /// listening: a sentence said while the others were loud on the speakers is ignored
+    /// here, before STT (no cost, no card).
+    pub fn capture_event_in_hold(&self, event: CaptureEvent, hold: u64) {
+        if let (CaptureEvent::Segment(pcm), Some(gate)) = (&event, &self.others) {
+            if !self.talk.read().ptt {
+                let to = Instant::now();
+                let from = to.checked_sub(Duration::from_secs_f64(pcm.len() as f64 / STT_RATE)).unwrap_or(to);
+                if gate.others_were_talking(from, to) {
+                    perf_debug!("speak: a sentence over the others' audio was ignored");
+                    return;
+                }
+            }
+        }
+        let _ = self.stt_tx.send((event, self.pause_generation(), hold));
+    }
+
+    /// True while a hold is in progress (Esc is registered only then).
+    pub fn holding_watch(&self) -> watch::Receiver<bool> {
+        self.holding.clone()
+    }
+
+    /// Push to talk state for the capture thread.
+    pub fn talk_state(&self) -> TalkState {
+        self.talk.read()
+    }
+
+    /// Push to talk: start a hold (a second start during a hold is the same hold).
+    pub async fn talk_start(&self) -> Result<(), String> {
+        self.unit(Command::TalkStart).await
+    }
+    /// Release: what was said goes to translation at once.
+    pub async fn talk_end(&self) -> Result<(), String> {
+        self.unit(Command::TalkEnd).await
+    }
+    /// Slide to cancel: nothing of this hold becomes a sentence.
+    pub async fn talk_cancel(&self) -> Result<(), String> {
+        self.unit(Command::TalkCancel).await
     }
 
     pub fn is_paused(&self) -> bool {
@@ -617,13 +733,18 @@ async fn run_partials(rx: Option<tokio::sync::broadcast::Receiver<String>>, even
 /// Streams speech frames ahead and transcribes each segment, one at a time (Scribe has
 /// one socket). Seconds are counted from the segments sent.
 async fn stt_worker(
-    mut rx: mpsc::UnboundedReceiver<(CaptureEvent, u64)>,
+    mut rx: mpsc::UnboundedReceiver<(CaptureEvent, u64, u64)>,
     stt: Arc<dyn SpeakStt>,
     cost: Arc<CostCounter>,
     events: Arc<dyn TranslationSink>,
     tx: mpsc::UnboundedSender<Msg>,
+    talk: Arc<TalkFlags>,
 ) {
-    while let Some((event, gen)) = rx.recv().await {
+    while let Some((event, gen, hold)) = rx.recv().await {
+        // Slide to cancel: nothing more of that hold is streamed or transcribed.
+        if talk.is_cancelled(hold) {
+            continue;
+        }
         match event {
             CaptureEvent::Frame(f) => stt.push_frames(&f).await,
             CaptureEvent::Segment(pcm) => {
@@ -633,7 +754,7 @@ async fn stt_worker(
                 cost.add_stt_seconds(pcm.len() as f64 / STT_RATE);
                 events.emit_json(COST_EVENT, serde_json::to_value(cost.snapshot()).unwrap_or_default());
                 let (reply, id_rx) = oneshot::channel();
-                if tx.send(Msg::VoiceSegment(reply, gen)).is_err() {
+                if tx.send(Msg::VoiceSegment(reply, gen, hold)).is_err() {
                     break;
                 }
                 let Ok(id) = id_rx.await else { break };
@@ -662,6 +783,8 @@ struct Utt {
     manual: bool,
     /// When it last became `pending_review` (for the review shortcuts).
     pending_since: Option<Instant>,
+    /// The push to talk hold it was said in (0: none).
+    hold: u64,
 }
 
 fn non_empty(s: String) -> Option<String> {
@@ -702,6 +825,10 @@ struct Actor {
     faults: Option<FaultSender>,
     /// Levels and partials emitters (stopped at shutdown).
     side_tasks: Vec<tokio::task::JoinHandle<()>>,
+    talk: Arc<TalkFlags>,
+    /// The hold in progress (push to talk).
+    hold: Option<u64>,
+    holding_tx: watch::Sender<bool>,
 }
 
 impl Actor {
@@ -717,8 +844,11 @@ impl Actor {
                     let r = self.command(cmd);
                     let _ = reply.send(r);
                 }
-                Msg::VoiceSegment(reply, gen) => {
+                Msg::VoiceSegment(reply, gen, hold) => {
                     let id = self.new_utt(UtteranceSource::Voice, String::new(), UtteranceStatus::Transcribing);
+                    if let Some(u) = self.utts.get_mut(&id) {
+                        u.hold = hold;
+                    }
                     // Reaching the session while paused, or captured before a pause since,
                     // it was said before the pause.
                     if self.state == RunState::Paused || gen != self.pause.read().0 {
@@ -788,7 +918,7 @@ impl Actor {
         };
         self.utts.insert(
             id,
-            Utt { u, epoch: 0, english_input: false, ready: false, pcm: None, manual: false, pending_since: None },
+            Utt { u, epoch: 0, english_input: false, ready: false, pcm: None, manual: false, pending_since: None, hold: 0 },
         );
         id
     }
@@ -965,9 +1095,19 @@ impl Actor {
         match result {
             Ok(text) => match non_empty(text) {
                 Some(text) => {
+                    let english = crate::translation::detect::needs_translation(&text);
+                    let (ptt, keep_english) = (self.config.push_to_talk, self.config.also_speak_english);
+                    if english && !ptt && !keep_english {
+                        // Always listening, and the user speaks Arabic: English heard by
+                        // the microphone is another participant. Dropped, never shown.
+                        self.set_status(id, UtteranceStatus::Discarded);
+                        self.release_auto();
+                        return;
+                    }
                     if let Some(u) = self.utts.get_mut(&id) {
-                        // English heard by the microphone: maybe another participant.
-                        u.u.maybe_other = crate::translation::detect::needs_translation(&text);
+                        // English heard by an always-on microphone: maybe another
+                        // participant. In a hold it is the user's own.
+                        u.u.maybe_other = english && !ptt;
                         u.u.said = text;
                     }
                     self.start_translation(id);
@@ -1074,6 +1214,9 @@ impl Actor {
             let Some(u) = self.utts.get(&id) else { continue };
             if u.manual {
                 continue; // waits for review; never holds back newer sentences
+            }
+            if u.hold != 0 && self.hold == Some(u.hold) {
+                break; // said in the hold still going on: spoken after the release
             }
             match (u.u.status, u.ready) {
                 (UtteranceStatus::Transcribing, _) | (UtteranceStatus::Translating, false) => break,
@@ -1273,9 +1416,42 @@ impl Actor {
         self.clear_partial();
         self.events.emit_json(LEVELS_EVENT, serde_json::json!({ "mic": 0.0, "out": 0.0 }));
         self.state = RunState::Off;
+        self.hold = None;
+        self.talk.end();
+        self.holding_tx.send_if_modified(|v| std::mem::replace(v, false));
         self.pause.resume();
         self.review_tx.send_if_modified(|v| std::mem::replace(v, false));
         self.emit_state(error);
+    }
+
+    fn emit_talk(&self) {
+        let st = self.talk.read();
+        self.holding_tx.send_if_modified(|v| std::mem::replace(v, st.holding) != st.holding);
+        self.events.emit_json(TALK_EVENT, serde_json::json!({ "holding": st.holding, "gen": st.gen }));
+    }
+
+    /// Slide to cancel (or a pause during a hold): the hold's sentences are discarded
+    /// and its audio still on the way never reaches STT.
+    fn cancel_hold(&mut self) {
+        let Some(gen) = self.hold.take() else { return };
+        self.talk.cancel(gen);
+        let ids: Vec<u64> = self.utts.values().filter(|u| u.hold == gen).map(|u| u.u.id).collect();
+        for id in ids {
+            if matches!(
+                self.status(id),
+                Some(UtteranceStatus::Transcribing | UtteranceStatus::Translating | UtteranceStatus::PendingReview)
+            ) {
+                if let Some(u) = self.utts.get_mut(&id) {
+                    u.epoch += 1;
+                    u.ready = false;
+                    u.pcm = None;
+                }
+                self.set_status(id, UtteranceStatus::Discarded);
+            }
+        }
+        self.clear_partial();
+        self.emit_talk();
+        self.release_auto();
     }
 
     fn shortcut_target(&self) -> Option<u64> {
@@ -1338,6 +1514,7 @@ impl Actor {
         match cmd {
             Command::Pause => {
                 if self.state == RunState::Listening {
+                    self.cancel_hold();
                     self.stop_items();
                     self.hold_ready_for_review();
                     // Said before the pause: never spoken by itself after resume.
@@ -1472,7 +1649,34 @@ impl Actor {
                     cost: self.cost.snapshot(),
                 }));
             }
+            Command::TalkStart => {
+                if !self.config.push_to_talk {
+                    return Err(ERR_NOT_PTT.to_string());
+                }
+                if self.state != RunState::Listening {
+                    return Err("Resume speaking first.".to_string());
+                }
+                if self.hold.is_none() {
+                    let gen = self.talk.start();
+                    self.hold = Some(gen);
+                    self.emit_talk();
+                }
+            }
+            Command::TalkEnd => {
+                if self.hold.take().is_some() {
+                    self.talk.end();
+                    self.emit_talk();
+                    self.release_auto();
+                }
+            }
+            Command::TalkCancel => self.cancel_hold(),
             Command::Configure(config) => {
+                self.talk.ptt.store(config.push_to_talk, Ordering::SeqCst);
+                if !config.push_to_talk && self.hold.take().is_some() {
+                    // Always listening from now on: the hold simply ends.
+                    self.talk.end();
+                    self.emit_talk();
+                }
                 self.pass_through.store(config.pass_through_when_paused, Ordering::SeqCst);
                 let leaving_auto = self.is_auto() && config.mode != MODE_AUTO;
                 self.config = config;
@@ -1685,7 +1889,22 @@ mod tests {
             level: level.into(),
             pass_through_when_paused: true,
             other_voice_timeout: OTHER_VOICE_TIMEOUT,
+            // Always listening, keeping English voice (the "maybe another participant"
+            // fallback); the push to talk and English-drop tests set their own.
+            push_to_talk: false,
+            also_speak_english: true,
         }
+    }
+
+    struct Gate(bool);
+    impl crate::speak::activity::OthersGate for Gate {
+        fn others_were_talking(&self, _from: Instant, _to: Instant) -> bool {
+            self.0
+        }
+    }
+
+    fn harness_gated(cfg: SessionConfig, others_talking: bool) -> Harness {
+        harness_full(cfg, MockTranslator::default(), Arc::new(MockMeeting::default()), None, Some(Arc::new(Gate(others_talking))))
     }
 
     fn harness_with(cfg: SessionConfig, translator: MockTranslator, meeting: Arc<dyn MeetingHook>) -> Harness {
@@ -1697,6 +1916,16 @@ mod tests {
         translator: MockTranslator,
         meeting: Arc<dyn MeetingHook>,
         faults: Option<FaultSender>,
+    ) -> Harness {
+        harness_full(cfg, translator, meeting, faults, None)
+    }
+
+    fn harness_full(
+        cfg: SessionConfig,
+        translator: MockTranslator,
+        meeting: Arc<dyn MeetingHook>,
+        faults: Option<FaultSender>,
+        others: Option<Arc<dyn crate::speak::activity::OthersGate>>,
     ) -> Harness {
         let stt = Arc::new(MockStt::default());
         let translator = Arc::new(translator);
@@ -1713,6 +1942,7 @@ mod tests {
                 meeting,
                 cost: Arc::new(CostCounter::new()),
                 faults,
+                others,
             },
             cfg,
         );
@@ -2252,7 +2482,7 @@ mod tests {
         let mut processor = CaptureProcessor::new(MockDetector::default(), 16_000);
         let out: Arc<dyn SpeakOutput> = h.output.clone();
         let session = h.session.clone();
-        let mut emit = |e: CaptureEvent| session.capture_event(e);
+        let mut emit = |e: CaptureEvent, _hold: u64| session.capture_event(e);
         let mut quiet_speech_quiet = vec![0.1f32; 1000];
         quiet_speech_quiet.extend(vec![0.9f32; 1200]);
         quiet_speech_quiet.extend(vec![0.1f32; 1000]);
@@ -2446,7 +2676,7 @@ mod tests {
         // The level changes faster than the events may go out.
         while start.elapsed() < Duration::from_millis(1000) {
             let amp = [0.5, 0.02, 0.2, 0.05][(start.elapsed().as_millis() / 30 % 4) as usize];
-            p.process(&[amp; 160], false, 0, true, &out, &mut |_| {});
+            p.process(&[amp; 160], false, 0, true, &out, &mut |_, _| {});
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         settle().await;
@@ -2521,6 +2751,122 @@ mod tests {
         wait_status(&h, 4, UtteranceStatus::PendingReview).await;
         h.session.send(4).await.unwrap();
         wait_status(&h, 4, UtteranceStatus::Spoken).await;
+    }
+
+    fn ptt(mode: &str) -> SessionConfig {
+        SessionConfig { push_to_talk: true, ..config(mode, "correct") }
+    }
+
+    fn talk_events(h: &Harness) -> Vec<bool> {
+        h.events.0.lock().unwrap().iter().filter(|(e, _)| e == TALK_EVENT).map(|(_, p)| p["holding"] == true).collect()
+    }
+
+    /// C: hold → sentences of the hold wait (even in Auto) → release sends them; cancel
+    /// discards the hold's sentences and nothing more of it reaches STT.
+    #[tokio::test]
+    async fn push_to_talk_hold_release_and_cancel() {
+        let meeting = Arc::new(MockMeeting::default());
+        let h = harness_with(ptt("auto"), MockTranslator::default(), meeting);
+        assert_eq!(h.session.talk_state(), TalkState { ptt: true, holding: false, gen: 0, cancelled_gen: 0 });
+        h.session.talk_start().await.unwrap();
+        let g = h.session.talk_state().gen;
+        assert!(h.session.talk_state().holding);
+        h.session.talk_start().await.unwrap();
+        assert_eq!(h.session.talk_state().gen, g, "a second press (key repeat) is the same hold");
+        // The VAD closed a sentence mid-hold: translated, but not spoken before the release.
+        h.session.capture_event_in_hold(CaptureEvent::Segment(vec![0.2; 1600]), g);
+        wait_for(&h, 1, "translated", |u| u.heard.is_some()).await;
+        settle().await;
+        assert!(tts_calls(&h).is_empty(), "nothing of a hold is spoken before its release");
+        h.session.talk_end().await.unwrap();
+        assert!(!h.session.talk_state().holding);
+        wait_status(&h, 1, UtteranceStatus::Spoken).await;
+        assert_eq!(talk_events(&h), vec![true, false]);
+
+        // Cancel.
+        h.session.talk_start().await.unwrap();
+        let g2 = h.session.talk_state().gen;
+        assert!(g2 > g);
+        h.session.capture_event_in_hold(CaptureEvent::Segment(vec![0.2; 1600]), g2);
+        wait_for(&h, 2, "transcribed", |u| u.status != UtteranceStatus::Transcribing).await;
+        h.session.talk_cancel().await.unwrap();
+        wait_status(&h, 2, UtteranceStatus::Discarded).await;
+        assert_eq!(h.session.talk_state().cancelled_gen, g2);
+        let sent = h.stt.segments.lock().unwrap().len();
+        h.session.capture_event_in_hold(CaptureEvent::Segment(vec![0.2; 1600]), g2);
+        settle().await;
+        assert_eq!(h.stt.segments.lock().unwrap().len(), sent, "a late segment of a cancelled hold never reaches STT");
+        assert_eq!(h.session.snapshot().await.unwrap().utterances.len(), 2);
+        assert_eq!(tts_calls(&h).len(), 1);
+        assert_eq!(talk_events(&h), vec![true, false, true, false]);
+    }
+
+    #[tokio::test]
+    async fn talk_needs_push_to_talk_and_listening() {
+        let h = harness("review", "correct");
+        assert!(h.session.talk_start().await.is_err(), "always listening: no hold");
+        let meeting = Arc::new(MockMeeting::default());
+        let h = harness_with(ptt("review"), MockTranslator::default(), meeting);
+        h.session.pause().await.unwrap();
+        assert!(h.session.talk_start().await.is_err());
+        h.session.resume().await.unwrap();
+        h.session.talk_start().await.unwrap();
+        // A pause during a hold cancels it.
+        h.session.pause().await.unwrap();
+        assert!(!h.session.talk_state().holding);
+        assert_eq!(h.session.talk_state().cancelled_gen, h.session.talk_state().gen);
+        // End and cancel without a hold are harmless.
+        h.session.resume().await.unwrap();
+        h.session.talk_end().await.unwrap();
+        h.session.talk_cancel().await.unwrap();
+    }
+
+    /// D: always listening drops English voice sentences (the user speaks Arabic) unless
+    /// "I also speak English" is on; typed English and push to talk are unaffected.
+    #[tokio::test]
+    async fn always_listening_drops_english_voice_unless_also_english() {
+        let meeting = Arc::new(MockMeeting::default());
+        let cfg = SessionConfig { also_speak_english: false, ..config("review", "correct") };
+        let h = harness_with(cfg, MockTranslator::default(), meeting.clone());
+        *h.stt.reply.lock().unwrap() = Some("could you share the screen please".into());
+        h.session.capture_event(CaptureEvent::Segment(vec![0.2; 1600]));
+        wait_status(&h, 1, UtteranceStatus::Discarded).await;
+        settle().await;
+        assert!(h.translator.calls.lock().unwrap().is_empty(), "never translated");
+        let typed = h.session.type_text("thanks for joining everyone".into()).await.unwrap();
+        wait_status(&h, typed, UtteranceStatus::PendingReview).await;
+
+        let h = harness_with(ptt("review"), MockTranslator::default(), meeting);
+        *h.stt.reply.lock().unwrap() = Some("could you share the screen please".into());
+        h.session.talk_start().await.unwrap();
+        let g = h.session.talk_state().gen;
+        h.session.capture_event_in_hold(CaptureEvent::Segment(vec![0.2; 1600]), g);
+        h.session.talk_end().await.unwrap();
+        let u = wait_status(&h, 1, UtteranceStatus::PendingReview).await;
+        assert!(!u.maybe_other, "held by the user: their own English");
+    }
+
+    /// D: always listening ignores a sentence that overlaps the others playing on the
+    /// speakers (before STT: no cost, no card); push to talk is never gated.
+    #[tokio::test]
+    async fn half_duplex_gate_in_always_listening_only() {
+        let h = harness_gated(config("review", "correct"), true);
+        h.session.capture_event(CaptureEvent::Segment(vec![0.2; 1600]));
+        settle().await;
+        assert!(h.stt.segments.lock().unwrap().is_empty());
+        assert!(h.session.snapshot().await.unwrap().utterances.is_empty());
+        assert_eq!(h.session.snapshot().await.unwrap().cost.stt_seconds, 0.0);
+
+        let h = harness_gated(ptt("review"), true);
+        h.session.talk_start().await.unwrap();
+        let g = h.session.talk_state().gen;
+        h.session.capture_event_in_hold(CaptureEvent::Segment(vec![0.2; 1600]), g);
+        h.session.talk_end().await.unwrap();
+        wait_status(&h, 1, UtteranceStatus::PendingReview).await;
+
+        let h = harness_gated(config("review", "correct"), false);
+        h.session.capture_event(CaptureEvent::Segment(vec![0.2; 1600]));
+        wait_status(&h, 1, UtteranceStatus::PendingReview).await;
     }
 
     #[tokio::test]

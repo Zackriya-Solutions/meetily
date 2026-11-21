@@ -56,6 +56,7 @@ pub async fn save_speak_settings<R: Runtime>(
     let _ = app.emit("speak-settings-changed", &settings);
     if settings.enabled {
         shortcuts::register_toggle(&app);
+        shortcuts::set_talk_key(&app, settings.push_to_talk());
         if let Some(session) = current_session(&app).await {
             let _ = session.configure(session_config(&settings)).await;
         }
@@ -199,6 +200,8 @@ pub fn session_config(s: &SpeakSettings) -> SessionConfig {
         level: s.level.clone(),
         pass_through_when_paused: s.pass_through_when_paused,
         other_voice_timeout: super::session::OTHER_VOICE_TIMEOUT,
+        push_to_talk: s.push_to_talk(),
+        also_speak_english: s.also_speak_english,
     }
 }
 
@@ -234,10 +237,15 @@ async fn build_running<R: Runtime>(
         // Shortcuts are registered only while the feature is enabled; so is the session.
         return Err("Turn on speak translated in the settings first.".to_string());
     }
-    let (devs, default_input) = tokio::task::spawn_blocking(|| (devices::list(), capture::default_input_name()))
-        .await
-        .map_err(|e| e.to_string())?;
+    let (devs, default_input, default_output) = tokio::task::spawn_blocking(|| {
+        (devices::list(), capture::default_input_name(), super::activity::default_output_name())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    // Always listening: on headphones the microphone does not hear the others.
+    let headphones = default_output.as_deref().is_some_and(super::activity::looks_like_headphones);
     check_start(&s, &devs.outputs, default_input.as_deref())?;
+    super::activity::system().clear();
 
     // Same privacy gates as the meeting paths: audio to ElevenLabs, text to Anthropic.
     let consent = crate::audio::transcription::engine_selection::load_engine_settings(&pool).await?.cloud_consent;
@@ -286,6 +294,7 @@ async fn build_running<R: Runtime>(
             meeting: Arc::new(RecordingMeetingHook),
             cost: Arc::new(CostCounter::new()),
             faults: Some(faults.clone()),
+            others: Some(Arc::new(super::activity::SystemAudioGate { headphones })),
         },
         session_config(&s),
     );
@@ -355,6 +364,7 @@ pub async fn start_enabling<R: Runtime>(app: &AppHandle<R>, enable: bool) -> Res
     match build_running(app, faults, enable).await {
         Ok(running) => {
             let review = running.session.review_watch();
+            let holding = running.session.holding_watch();
             let session = running.session.clone();
             *guard = Some(running);
             drop(guard);
@@ -363,7 +373,9 @@ pub async fn start_enabling<R: Runtime>(app: &AppHandle<R>, enable: bool) -> Res
             }
             shortcuts::reset_taken_reports();
             shortcuts::register_toggle(app);
+            refresh_talk_key(app).await;
             follow_review_shortcuts(app, review);
+            follow_hold_escape(app, holding);
             follow_device_faults(app, session, fault_rx);
             crate::widget::on_speak_started(app);
             Ok(())
@@ -372,6 +384,29 @@ pub async fn start_enabling<R: Runtime>(app: &AppHandle<R>, enable: bool) -> Res
             let _ = app.emit(STATE_EVENT, StatePayload { state: RunState::Off, error: Some(message.clone()) });
             Err(message)
         }
+    }
+}
+
+/// Esc follows "a hold is in progress" for as long as the session runs.
+fn follow_hold_escape<R: Runtime>(app: &AppHandle<R>, mut holding: tokio::sync::watch::Receiver<bool>) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let on = *holding.borrow_and_update();
+            shortcuts::set_escape(&app, on);
+            if holding.changed().await.is_err() {
+                shortcuts::set_escape(&app, false);
+                break;
+            }
+        }
+    });
+}
+
+/// ⌥Space follows the saved listening mode (enabled + push to talk).
+async fn refresh_talk_key<R: Runtime>(app: &AppHandle<R>) {
+    let Some(state) = app.try_state::<crate::state::AppState>() else { return };
+    if let Ok(s) = settings::load_speak_settings(state.db_manager.pool()).await {
+        shortcuts::set_talk_key(app, s.enabled && s.push_to_talk());
     }
 }
 
@@ -403,6 +438,7 @@ fn follow_device_faults<R: Runtime>(
         running.session.shutdown_with_error(message).await;
         drop(running);
         shortcuts::set_review(&app, false);
+        shortcuts::set_escape(&app, false);
         crate::widget::on_speak_ended(&app);
     });
 }
@@ -417,6 +453,7 @@ pub async fn stop<R: Runtime>(app: &AppHandle<R>) {
         crate::widget::on_speak_ended(app);
     }
     shortcuts::set_review(app, false);
+    shortcuts::set_escape(app, false);
 }
 
 /// ⌥⇧S: off -> start, listening -> pause, paused -> resume.
@@ -446,6 +483,24 @@ pub async fn speak_pause<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
 pub async fn speak_stop<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     stop(&app).await;
     Ok(())
+}
+
+/// Push to talk: the button (or ⌥Space) is pressed.
+#[tauri::command]
+pub async fn speak_talk_start<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    with_session(&app, |s| async move { s.talk_start().await }).await
+}
+
+/// Released (or Send while locked): what was said goes to translation at once.
+#[tauri::command]
+pub async fn speak_talk_end<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    with_session(&app, |s| async move { s.talk_end().await }).await
+}
+
+/// Slide to cancel (or Cancel while locked): nothing of this hold is sent.
+#[tauri::command]
+pub async fn speak_talk_cancel<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    with_session(&app, |s| async move { s.talk_cancel().await }).await
 }
 
 #[tauri::command]

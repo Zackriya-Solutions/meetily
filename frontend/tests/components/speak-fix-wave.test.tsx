@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { SpeakPanel } from '../../src/components/Speak/SpeakPanel';
 import { SpeakSwitch } from '../../src/components/Speak/SpeakSwitch';
+import { SpeakSettings } from '../../src/components/Speak/SpeakSettings';
 import { UtteranceCard } from '../../src/components/Speak/UtteranceCard';
 import { RecordingWidget } from '../../src/components/RecordingWidget/RecordingWidget';
 import { RecordingColumns } from '../../src/app/(main)/_components/RecordingColumns';
@@ -287,5 +288,125 @@ describe('B: live "Me (translated)" lines in the meeting transcript', () => {
     await act(async () => { renderer!.update(<Probe rec={true} />); });
     await flush();
     expect(lines).toEqual([]);
+  });
+});
+
+describe('C: push to talk like voice messages', () => {
+  const ev = (x: number, y: number, prevented: { n: number } = { n: 0 }) => ({
+    preventDefault: () => { prevented.n += 1; }, clientX: x, clientY: y, pointerId: 1,
+    currentTarget: { setPointerCapture: () => {}, releasePointerCapture: () => {} },
+  });
+  const mic = () => byAria('Hold to talk');
+
+  test('press and hold talks, release sends; the press never takes focus', async () => {
+    const f = fakeApi({ get_speak_state: LISTENING });
+    await mount(<SpeakPanel api={f.api} variant="column" />);
+    expect(mic()).toBeDefined();
+    const prevented = { n: 0 };
+    await act(async () => { mic().props.onPointerDown(ev(100, 100, prevented)); });
+    expect(prevented.n).toBe(1);
+    expect(f.called('speak_talk_start').length).toBe(1);
+    expect(all()).toContain('Slide to cancel');
+    expect(root().findAll(n => n.props?.['data-hold-timer'] !== undefined && typeof n.type === 'string').length).toBe(1);
+    expect(root().findAll(n => n.props?.['data-waveform'] !== undefined && typeof n.type === 'string').length).toBe(1);
+    await act(async () => { mic().props.onPointerUp(ev(100, 100)); });
+    expect(f.called('speak_talk_end').length).toBe(1);
+    expect(f.called('speak_talk_cancel').length).toBe(0);
+    expect(all()).not.toContain('Slide to cancel');
+  });
+
+  test('slide left cancels: nothing is sent', async () => {
+    const f = fakeApi({ get_speak_state: LISTENING });
+    await mount(<SpeakPanel api={f.api} variant="column" />);
+    await act(async () => { mic().props.onPointerDown(ev(200, 100)); });
+    await act(async () => { mic().props.onPointerMove(ev(150, 100)); });
+    expect(f.called('speak_talk_cancel').length).toBe(0);
+    await act(async () => { mic().props.onPointerMove(ev(100, 100)); });
+    expect(f.called('speak_talk_cancel').length).toBe(1);
+    await act(async () => { mic().props.onPointerUp(ev(100, 100)); });
+    expect(f.called('speak_talk_end').length).toBe(0);
+  });
+
+  test('slide up locks: hands-free until Send (or Cancel)', async () => {
+    const f = fakeApi({ get_speak_state: LISTENING });
+    await mount(<SpeakPanel api={f.api} variant="column" />);
+    await act(async () => { mic().props.onPointerDown(ev(100, 200)); });
+    await act(async () => { mic().props.onPointerMove(ev(100, 120)); });
+    await act(async () => { mic().props.onPointerUp(ev(100, 120)); });
+    expect(f.called('speak_talk_end').length).toBe(0);
+    expect(byAria('Send voice message')).toBeDefined();
+    await act(async () => { byAria('Send voice message').props.onClick(); });
+    expect(f.called('speak_talk_end').length).toBe(1);
+    // Lock again, then Cancel.
+    await act(async () => { mic().props.onPointerDown(ev(100, 200)); });
+    await act(async () => { mic().props.onPointerMove(ev(100, 120)); });
+    await act(async () => { mic().props.onPointerUp(ev(100, 120)); });
+    await act(async () => { byAria('Cancel voice message').props.onClick(); });
+    expect(f.called('speak_talk_cancel').length).toBe(1);
+    expect(f.called('speak_talk_end').length).toBe(1);
+  });
+
+  test('an interrupted press (pointer cancel) never leaves the microphone open', async () => {
+    const f = fakeApi({ get_speak_state: LISTENING });
+    await mount(<SpeakPanel api={f.api} variant="column" />);
+    await act(async () => { mic().props.onPointerDown(ev(100, 100)); });
+    await act(async () => { mic().props.onPointerCancel(ev(100, 100)); });
+    expect(f.called('speak_talk_cancel').length).toBe(1);
+  });
+
+  test('⌥Space holds show the same recording state; the Mic meter is grey outside a hold', async () => {
+    const f = fakeApi({ get_speak_state: LISTENING });
+    await mount(<SpeakPanel api={f.api} variant="column" />);
+    const meter = () => root().findAll(n => n.props?.['data-meter'] === 'Mic' && typeof n.type === 'string')[0];
+    expect(String(meter().props.className)).toContain('bg-gray-400');
+    f.fire('speak-talk', { holding: true, gen: 1 });
+    expect(all()).toContain('Release ⌥Space to send');
+    expect(String(meter().props.className)).not.toContain('bg-gray-400');
+    f.fire('speak-talk', { holding: false, gen: 1 });
+    expect(all()).not.toContain('Release ⌥Space to send');
+  });
+
+  test('the widget has the same button (no focus taken); always listening has none', async () => {
+    const f = fakeApi({ get_speak_state: LISTENING });
+    await mount(<RecordingWidget deps={widgetDeps(f)} />);
+    let prevented = 0;
+    mic().props.onMouseDown({ preventDefault: () => { prevented += 1; } });
+    expect(prevented).toBe(1);
+    await act(async () => { mic().props.onPointerDown(ev(50, 50)); });
+    await act(async () => { mic().props.onPointerUp(ev(50, 50)); });
+    expect(f.called('speak_talk_start').length).toBe(1);
+    expect(f.called('speak_talk_end').length).toBe(1);
+    renderer!.unmount(); renderer = undefined;
+
+    const g = fakeApi({ get_speak_state: LISTENING, get_speak_settings: { ...SETTINGS, listenMode: 'always' } });
+    await mount(<SpeakPanel api={g.api} variant="column" />);
+    expect(mic()).toBeUndefined();
+  });
+
+  test('the button is disabled unless listening', async () => {
+    const f = fakeApi();
+    await mount(<SpeakPanel api={f.api} variant="column" />);
+    expect(mic().props.disabled).toBe(true);
+    await act(async () => { mic().props.onPointerDown(ev(100, 100)); });
+    expect(f.called('speak_talk_start').length).toBe(0);
+  });
+});
+
+describe('listening settings', () => {
+  test('Listening: Push to talk | Always listening, and "I also speak English" (always listening only)', async () => {
+    const f = fakeApi({ list_speak_devices: { inputs: [], outputs: ['BlackHole 2ch'], blackhole: 'BlackHole 2ch' } });
+    await mount(<SpeakSettings api={f.api} />);
+    const listening = () => byAria('Listening');
+    expect(listening().props.value).toBe('ptt');
+    const options = listening().findAll((n: any) => n.type === 'option').map((o: any) => textOf(o));
+    expect(options).toEqual(['Push to talk', 'Always listening']);
+    expect(root().findAllByType(Switch).find(s => s.props['aria-label'] === 'I also speak English')).toBeUndefined();
+    await act(async () => { listening().props.onChange({ target: { value: 'always' } }); });
+    const english = root().findAllByType(Switch).find(s => s.props['aria-label'] === 'I also speak English')!;
+    expect(english.props.checked).toBe(false);
+    await act(async () => { english.props.onCheckedChange(true); });
+    await act(async () => { button('Save').props.onClick(); });
+    await flush();
+    expect(f.called('save_speak_settings')[0][1].settings).toMatchObject({ listenMode: 'always', alsoSpeakEnglish: true });
   });
 });

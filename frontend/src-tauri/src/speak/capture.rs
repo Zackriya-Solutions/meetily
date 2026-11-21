@@ -46,6 +46,25 @@ pub trait SpeechDetector: Send {
     fn process(&mut self, samples: &[f32]) -> (Vec<LiveSpeechFrame>, Vec<Vec<f32>>);
     /// Forget the speech in progress (nothing of it is ever returned).
     fn reset(&mut self);
+    /// End the speech in progress now (push to talk released): what was said so far
+    /// comes out as segments at once, then the detector starts afresh.
+    fn finish(&mut self) -> (Vec<LiveSpeechFrame>, Vec<Vec<f32>>) {
+        self.reset();
+        (Vec::new(), Vec::new())
+    }
+}
+
+/// Push to talk as the capture reads it (see `session::TalkFlags`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TalkState {
+    /// Push to talk mode: the microphone reaches voice detection only during a hold.
+    pub ptt: bool,
+    /// A hold is in progress.
+    pub holding: bool,
+    /// Number of the current (or last) hold.
+    pub gen: u64,
+    /// The last hold that was cancelled (nothing of it becomes a sentence).
+    pub cancelled_gen: u64,
 }
 
 /// `ContinuousVadProcessor` with its live tap on.
@@ -79,6 +98,19 @@ impl SpeechDetector for VadDetector {
         (self.vad.take_live_frames(), segments)
     }
 
+    /// Flush (the speech so far comes out, held split lines included), then a fresh VAD
+    /// right away: the next hold must not wait for a model load, and silero is left
+    /// mid-speech by a flush.
+    fn finish(&mut self) -> (Vec<LiveSpeechFrame>, Vec<Vec<f32>>) {
+        let segments = match self.vad.flush() {
+            Ok(s) => s.into_iter().map(|s| s.samples).collect(),
+            Err(_) => Vec::new(),
+        };
+        let frames = self.vad.take_live_frames();
+        self.reset();
+        (frames, segments)
+    }
+
     /// A fresh VAD (the open speech is dropped; speech ids are global, so the next
     /// speech never continues the old one at the STT either).
     fn reset(&mut self) {
@@ -98,11 +130,13 @@ pub struct CaptureProcessor<D: SpeechDetector> {
     seen_gen: u64,
     /// The "Mic" meter, fed here (processing thread), never in the audio callback.
     meter: Option<Arc<MicMeter>>,
+    /// Push to talk: the hold whose audio the detector is being fed.
+    fed_hold: Option<u64>,
 }
 
 impl<D: SpeechDetector> CaptureProcessor<D> {
     pub fn new(detector: D, rate: u32) -> Self {
-        Self { detector, rate, seen_gen: 0, meter: None }
+        Self { detector, rate, seen_gen: 0, meter: None, fed_hold: None }
     }
 
     pub fn with_meter(mut self, meter: Arc<MicMeter>) -> Self {
@@ -110,8 +144,8 @@ impl<D: SpeechDetector> CaptureProcessor<D> {
         self
     }
 
-    /// `pause_gen` moves at every pause: the detector is reset once per pause, even one
-    /// too short to be seen as `paused` here.
+    /// Always listening (no push to talk). `pause_gen` moves at every pause: the
+    /// detector is reset once per pause, even one too short to be seen as `paused` here.
     pub fn process(
         &mut self,
         samples: &[f32],
@@ -119,15 +153,37 @@ impl<D: SpeechDetector> CaptureProcessor<D> {
         pause_gen: u64,
         pass_through: bool,
         output: &dyn SpeakOutput,
-        emit: &mut dyn FnMut(CaptureEvent),
+        emit: &mut dyn FnMut(CaptureEvent, u64),
+    ) {
+        self.process_with_talk(samples, TalkState::default(), paused, pause_gen, pass_through, output, emit)
+    }
+
+    /// Like `process`, with push to talk: outside a hold nothing reaches the detector
+    /// (so nothing reaches STT); at the release what was said comes out at once; a
+    /// cancelled hold comes out as nothing. `emit` gets each event with the number of
+    /// the hold it belongs to (0 when always listening).
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_with_talk(
+        &mut self,
+        samples: &[f32],
+        talk: TalkState,
+        paused: bool,
+        pause_gen: u64,
+        pass_through: bool,
+        output: &dyn SpeakOutput,
+        emit: &mut dyn FnMut(CaptureEvent, u64),
     ) {
         if samples.is_empty() {
             return;
         }
+        // Before any gate: the meter shows the microphone in every state.
         if let Some(meter) = &self.meter {
             meter.record(samples);
         }
         if paused {
+            if self.fed_hold.take().is_some() {
+                self.detector.reset();
+            }
             // The VAD is not fed: nothing of this reaches STT. The sink drops it unless
             // its source is Passthrough.
             if pass_through {
@@ -140,13 +196,54 @@ impl<D: SpeechDetector> CaptureProcessor<D> {
         if pause_gen != self.seen_gen {
             self.seen_gen = pause_gen;
             self.detector.reset();
+            self.fed_hold = None;
         }
+        if !talk.ptt {
+            // Always listening (a switch from push to talk mid-hold just goes on).
+            self.fed_hold = None;
+            self.feed(samples, 0, emit);
+            return;
+        }
+        if let Some(hold) = self.fed_hold {
+            if !talk.holding || talk.gen != hold {
+                self.fed_hold = None;
+                if talk.cancelled_gen == hold {
+                    self.detector.reset();
+                } else {
+                    // Released: this buffer was said before the release reached us.
+                    if !talk.holding {
+                        self.feed(samples, hold, emit);
+                    }
+                    let (frames, segments) = self.detector.finish();
+                    Self::emit_all(frames, segments, hold, emit);
+                }
+                if !talk.holding {
+                    return;
+                }
+            }
+        }
+        if talk.holding {
+            self.fed_hold = Some(talk.gen);
+            self.feed(samples, talk.gen, emit);
+        }
+    }
+
+    fn feed(&mut self, samples: &[f32], hold: u64, emit: &mut dyn FnMut(CaptureEvent, u64)) {
         let (frames, segments) = self.detector.process(samples);
+        Self::emit_all(frames, segments, hold, emit);
+    }
+
+    fn emit_all(
+        frames: Vec<LiveSpeechFrame>,
+        segments: Vec<Vec<f32>>,
+        hold: u64,
+        emit: &mut dyn FnMut(CaptureEvent, u64),
+    ) {
         for frame in frames {
-            emit(CaptureEvent::Frame(frame));
+            emit(CaptureEvent::Frame(frame), hold);
         }
         for segment in segments {
-            emit(CaptureEvent::Segment(segment));
+            emit(CaptureEvent::Segment(segment), hold);
         }
     }
 }
@@ -274,13 +371,14 @@ pub fn start_capture(
     std::thread::Builder::new()
         .name("speak-vad".into())
         .spawn(move || {
-            let mut emit = |e: CaptureEvent| session.capture_event(e);
+            let mut emit = |e: CaptureEvent, hold: u64| session.capture_event_in_hold(e, hold);
             let processor = CaptureProcessor::new(detector, rate).with_meter(session.mic_meter());
             watch_input(rx, processor, INPUT_SILENT_TIMEOUT, faults, |p, samples| {
                 // Generation before paused (see `PauseFlags`).
                 let (pause_gen, paused) = session.pause_state();
-                p.process(
+                p.process_with_talk(
                     samples,
+                    session.talk_state(),
                     paused,
                     pause_gen,
                     session.pass_through(),
@@ -347,6 +445,11 @@ mod tests {
             self.current.clear();
             self.resets += 1;
         }
+        fn finish(&mut self) -> (Vec<LiveSpeechFrame>, Vec<Vec<f32>>) {
+            let rest = std::mem::take(&mut self.current);
+            self.resets += 1;
+            (Vec::new(), if rest.is_empty() { Vec::new() } else { vec![rest] })
+        }
     }
 
     #[derive(Default)]
@@ -369,7 +472,7 @@ mod tests {
     fn segments_of(p: &mut CaptureProcessor<Detector>, samples: &[f32], paused: bool, gen: u64) -> Vec<Vec<f32>> {
         let out = Out::default();
         let mut got = Vec::new();
-        p.process(samples, paused, gen, true, &out, &mut |e| {
+        p.process(samples, paused, gen, true, &out, &mut |e, _| {
             if let CaptureEvent::Segment(s) = e {
                 got.push(s)
             }
@@ -399,6 +502,61 @@ mod tests {
         // Paused and resumed between two callbacks: only the generation moved.
         assert!(segments_of(&mut p, &[0.1; 10], false, 1).is_empty());
         assert_eq!(p.detector.resets, 1);
+    }
+
+    fn talk(holding: bool, gen: u64, cancelled_gen: u64) -> TalkState {
+        TalkState { ptt: true, holding, gen, cancelled_gen }
+    }
+
+    /// Push to talk: `(segments with their talk generation, frames)` of one buffer.
+    fn ptt_events(p: &mut CaptureProcessor<Detector>, samples: &[f32], t: TalkState) -> Vec<(usize, u64)> {
+        let out = Out::default();
+        let mut got = Vec::new();
+        p.process_with_talk(samples, t, false, 0, true, &out, &mut |e, gen| {
+            if let CaptureEvent::Segment(s) = e {
+                got.push((s.len(), gen))
+            }
+        });
+        got
+    }
+
+    #[test]
+    fn push_to_talk_feeds_only_while_held_and_release_sends_at_once() {
+        let meter = Arc::new(MicMeter::default());
+        let mut p = CaptureProcessor::new(Detector::default(), 16_000).with_meter(meter.clone());
+        // Not held: nothing reaches the detector, but the meter still moves.
+        assert!(ptt_events(&mut p, &[0.9; 300], talk(false, 0, 0)).is_empty());
+        assert!(p.detector.current.is_empty(), "no audio reaches voice detection outside a hold");
+        assert!(meter.take() > 0.0, "the Mic meter shows the level while not held");
+        // Held: fed; nothing comes out while the speech goes on.
+        assert!(ptt_events(&mut p, &[0.9; 300], talk(true, 1, 0)).is_empty());
+        assert_eq!(p.detector.current.len(), 300);
+        // Released: the speech so far (and this buffer) is a sentence at once, no silence wait.
+        assert_eq!(ptt_events(&mut p, &[0.9; 10], talk(false, 1, 0)), vec![(310, 1)]);
+        assert!(p.detector.current.is_empty());
+        // After the release nothing is fed again.
+        assert!(ptt_events(&mut p, &[0.9; 300], talk(false, 1, 0)).is_empty());
+        assert!(p.detector.current.is_empty());
+    }
+
+    #[test]
+    fn push_to_talk_cancel_sends_nothing() {
+        let mut p = CaptureProcessor::new(Detector::default(), 16_000);
+        assert!(ptt_events(&mut p, &[0.9; 300], talk(true, 2, 0)).is_empty());
+        let resets = p.detector.resets;
+        assert!(ptt_events(&mut p, &[0.9; 10], talk(false, 2, 2)).is_empty(), "a cancelled hold is no sentence");
+        assert!(p.detector.current.is_empty());
+        assert_eq!(p.detector.resets, resets + 1);
+    }
+
+    #[test]
+    fn a_new_hold_seen_before_the_release_still_sends_the_first() {
+        let mut p = CaptureProcessor::new(Detector::default(), 16_000);
+        assert!(ptt_events(&mut p, &[0.9; 300], talk(true, 3, 0)).is_empty());
+        // Released and pressed again between two buffers: hold 3 ends, hold 4 starts.
+        assert_eq!(ptt_events(&mut p, &[0.9; 100], talk(true, 4, 0)), vec![(300, 3)]);
+        assert_eq!(p.detector.current.len(), 100);
+        assert_eq!(ptt_events(&mut p, &[0.1; 1], talk(true, 4, 0)), vec![(100, 4)], "speech segments inside a hold carry its number");
     }
 
     #[test]

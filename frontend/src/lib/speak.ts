@@ -96,6 +96,8 @@ export const SPEAK_FOCUS_EVENT = 'speak-focus-type';
 export const SPEAK_EDIT_EVENT = 'speak-edit-card';
 export const SPEAK_LEVELS_EVENT = 'speak-levels';
 export const SPEAK_PARTIAL_EVENT = 'speak-partial';
+/** Push to talk: `{ holding, gen }` when a hold starts or ends (button or ⌥Space). */
+export const SPEAK_TALK_EVENT = 'speak-talk';
 /** `kind` of a `speak-notice` about one failed sentence (the card shows it). */
 export const NOTICE_SENTENCE_FAILED = 'sentence-failed';
 /** Rust broadcast `{ visible, recording, speak }` (same as `WIDGET_VISIBILITY_EVENT`). */
@@ -104,6 +106,7 @@ export const SPEAK_SHORTCUTS = [
   { keys: '⌥⇧S', action: 'start / pause' },
   { keys: '⌥⏎', action: 'send' },
   { keys: '⌥⌫', action: 'discard' },
+  { keys: '⌥Space', action: 'hold to talk (Esc cancels)' },
 ] as const;
 /** The review shortcuts are registered only while a sentence waits. */
 export const SHORTCUTS_WAIT_NOTE = '⌥⏎ / ⌥⌫ work only while a sentence waits for review.';
@@ -399,6 +402,12 @@ export interface SpeakController {
   levelStore: LevelStore;
   /** Scribe's partial text of the speech in progress ('' when none). */
   partial: string;
+  /** Push to talk: a hold is in progress (from the button or ⌥Space). */
+  holding: boolean;
+  /** Push to talk: press, release (send) and slide to cancel. */
+  talkStart(): Promise<void>;
+  talkEnd(): Promise<void>;
+  talkCancel(): Promise<void>;
   /** Start, or resume when paused. */
   start(): Promise<void>;
   pause(): Promise<void>;
@@ -431,6 +440,7 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
   if (!levelStoreRef.current) levelStoreRef.current = createLevelStore();
   const levelStore = levelStoreRef.current;
   const [partial, setPartial] = useState('');
+  const [holding, setHolding] = useState(false);
   const stateRef = useRef<SpeakStateName>('off');
   // A state event already received is newer than the snapshot read after subscribing.
   const stateEventSeen = useRef(false);
@@ -457,6 +467,7 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
       setState(next);
       if (next !== 'listening') {
         setPartial('');
+        setHolding(false);
         if (next === 'off') levelStore.set(ZERO_LEVELS);
       }
     };
@@ -481,6 +492,7 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
           out: Math.min(1, Math.max(0, Number(l?.out) || 0)),
         });
       }),
+      on<{ holding?: boolean }>(SPEAK_TALK_EVENT, p => setHolding(p?.holding === true)),
       on<{ text?: string }>(SPEAK_PARTIAL_EVENT, p => {
         if (stateRef.current === 'listening' || !p?.text) setPartial((p?.text ?? '').trim());
       }),
@@ -533,7 +545,10 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
   }, [api, settings]);
 
   return {
-    settings, state, utterances, cost, error, levelStore, partial,
+    settings, state, utterances, cost, error, levelStore, partial, holding,
+    talkStart: () => act('speak_talk_start'),
+    talkEnd: () => act('speak_talk_end'),
+    talkCancel: () => act('speak_talk_cancel'),
     start: () => act('speak_start'),
     pause: () => act('speak_pause'),
     stopAudio: () => act('speak_stop_audio'),

@@ -132,6 +132,14 @@ export function SpeakSettings({ api = defaultSpeakApi }: { api?: SpeakApi }) {
           </select>
         </label>
         <label className="space-y-1 text-sm font-medium text-gray-700">
+          <span>Listening</span>
+          <select aria-label="Listening" className={`${SELECT} block w-full`} value={draft.listenMode ?? 'ptt'}
+            onChange={e => patch({ listenMode: e.target.value as SpeakSettingsData['listenMode'] })}>
+            <option value="ptt">Push to talk</option>
+            <option value="always">Always listening</option>
+          </select>
+        </label>
+        <label className="space-y-1 text-sm font-medium text-gray-700">
           <span>Improvement level</span>
           <select aria-label="Improvement level" className={`${SELECT} block w-full`} value={draft.level}
             onChange={e => patch({ level: e.target.value as SpeakSettingsData['level'] })}>
@@ -176,6 +184,18 @@ export function SpeakSettings({ api = defaultSpeakApi }: { api?: SpeakApi }) {
         <p className="text-xs text-gray-500">Try voice uses the saved settings.</p>
       </div>
 
+      {draft.listenMode === 'always' && (
+        <Row title="I also speak English"
+          hint="Off: English heard by the microphone is taken for another participant and dropped. Typed English always works.">
+          <Switch aria-label="I also speak English" checked={draft.alsoSpeakEnglish === true}
+            onCheckedChange={v => patch({ alsoSpeakEnglish: v })} />
+        </Row>
+      )}
+      <p className="text-xs text-gray-500">
+        {draft.listenMode === 'always'
+          ? 'Always listening ignores what you say while the others are loud on your speakers (not on headphones).'
+          : 'Push to talk: hold the microphone button (or ⌥Space) while you speak; release to send, slide left to cancel, slide up to lock.'}
+      </p>
       <Row title="Pass my voice through while paused" hint="While paused, your microphone goes to the meeting as you speak it.">
         <Switch aria-label="Pass my voice through while paused" checked={draft.passThroughWhenPaused}
           onCheckedChange={v => patch({ passThroughWhenPaused: v })} />
