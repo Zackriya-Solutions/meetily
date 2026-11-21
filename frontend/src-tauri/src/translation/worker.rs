@@ -6,6 +6,10 @@
 // Lines forwarded with an enhancement level (correct / rephrase) go through one
 // combined request that also returns the improved line (`transcript-enhanced`);
 // level-off lines keep today's translation-only request.
+// Enhancement never delays or loses a translation: lines that want a translation
+// have their own lane (a backlog coalesces as with level off, whatever the levels),
+// improvement-only lines run on a second lane beside it, and a malformed combined
+// reply falls back to the translation-only request.
 // Translation never touches transcription or recording.
 
 use std::collections::VecDeque;
@@ -34,6 +38,9 @@ const MAX_BATCH: usize = 16;
 /// (8 lines x 1024 tokens = the 8192 cap).
 const MAX_ENHANCE_BATCH: usize = 8;
 const CONTEXT_PAIRS: usize = 2;
+/// Malformed combined replies in a row after which translation lines go out
+/// translation-only (the model cannot keep the JSON shape).
+const MALFORMED_LATCH: usize = 3;
 /// Recent lines (improved where available) sent as context with enhancement requests.
 const RECENT_LINES: usize = 5;
 pub const TRANSCRIPT_ENHANCED_EVENT: &str = "transcript-enhanced";
@@ -194,40 +201,22 @@ struct Queued {
     since: Instant,
 }
 
-struct Worker<S: TranslationSink> {
-    sink: S,
+/// State both lanes of one worker share.
+struct Shared {
+    sink: Arc<dyn TranslationSink>,
     provider: String,
-    queue: VecDeque<Queued>,
-    /// Last translated (english, arabic) pairs, oldest first.
-    context: VecDeque<(String, String)>,
     /// Last lines (improved where available), oldest first: enhancement context.
-    recent: VecDeque<String>,
-    /// After an auth failure: lines are failed immediately, no requests.
-    disabled: bool,
-    delay_shown: bool,
+    recent: std::sync::Mutex<VecDeque<String>>,
+    /// After a fatal error: lines are failed immediately, no requests.
+    disabled: std::sync::atomic::AtomicBool,
 }
 
-impl<S: TranslationSink> Worker<S> {
+impl Shared {
     fn emit_update(&self, sequence_id: u64, text: Option<String>, status: TranslationStatus) {
         let update = TranslationUpdate { sequence_id, text, status, provider: self.provider.clone() };
         if let Ok(v) = serde_json::to_value(&update) {
             self.sink.emit_json("translation-update", v);
         }
-    }
-
-    /// Only lines that want a translation get translation-update events; an
-    /// enhancement-only line is silent until (and unless) it is improved.
-    fn enqueue(&mut self, item: WorkItem) {
-        if self.disabled {
-            if item.translate {
-                self.emit_update(item.line.sequence_id, None, TranslationStatus::Failed);
-            }
-            return;
-        }
-        if item.translate {
-            self.emit_update(item.line.sequence_id, None, TranslationStatus::Pending);
-        }
-        self.queue.push_back(Queued { item, since: Instant::now() });
     }
 
     fn emit_enhanced(&self, sequence_id: u64, improved_text: &str, level: EnhanceLevel) {
@@ -241,33 +230,30 @@ impl<S: TranslationSink> Worker<S> {
         }
     }
 
-    fn remember_recent(&mut self, text: &str) {
-        if self.recent.len() == RECENT_LINES {
-            self.recent.pop_front();
+    fn recent(&self) -> Vec<String> {
+        self.recent.lock().map(|r| r.iter().cloned().collect()).unwrap_or_default()
+    }
+
+    fn remember_recent(&self, text: &str) {
+        if let Ok(mut recent) = self.recent.lock() {
+            if recent.len() == RECENT_LINES {
+                recent.pop_front();
+            }
+            recent.push_back(text.to_string());
         }
-        self.recent.push_back(text.to_string());
     }
 
-    fn emit_delay(&mut self, seconds: u64) {
-        self.delay_shown = seconds > 0;
-        self.sink.emit_json("translation-delay", serde_json::json!({ "seconds": seconds }));
+    fn is_disabled(&self) -> bool {
+        self.disabled.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn remember(&mut self, english: &str, arabic: &str) {
-        if self.context.len() == CONTEXT_PAIRS {
-            self.context.pop_front();
-        }
-        self.context.push_back((english.to_string(), arabic.to_string()));
-    }
-
-    /// A fatal error (key, model access, rejected model): tell the user once,
-    /// fail everything waiting, stop translating. Kind stays "auth" for every
-    /// fatal error: the session and the UI switch translation off on it.
-    fn switch_off(&mut self, error: &TranslateError) {
-        if self.disabled {
+    /// A fatal error (key, model access, rejected model): tell the user once and stop
+    /// every request. Kind stays "auth" for every fatal error: the session and the UI
+    /// switch translation off on it.
+    fn switch_off(&self, error: &TranslateError) {
+        if self.disabled.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        self.disabled = true;
         self.sink.emit_json(
             "translation-error",
             serde_json::json!({
@@ -275,11 +261,61 @@ impl<S: TranslationSink> Worker<S> {
                 "message": error.fatal_message(),
             }),
         );
+    }
+}
+
+/// One request queue of the worker. The translation lane holds every line that wants a
+/// translation; the enhancement lane holds lines that are only improved (Arabic lines,
+/// or translation off) and runs beside it, so a translation never waits for one.
+struct Lane {
+    shared: Arc<Shared>,
+    queue: VecDeque<Queued>,
+    /// Last translated (english, arabic) pairs, oldest first.
+    context: VecDeque<(String, String)>,
+    delay_shown: bool,
+    /// Malformed combined replies in a row (translation lane).
+    malformed: usize,
+}
+
+impl Lane {
+    fn new(shared: Arc<Shared>) -> Self {
+        Self { shared, queue: VecDeque::new(), context: VecDeque::new(), delay_shown: false, malformed: 0 }
+    }
+
+    /// Only lines that want a translation get translation-update events; an
+    /// enhancement-only line is silent until (and unless) it is improved.
+    fn enqueue(&mut self, item: WorkItem) {
+        if self.shared.is_disabled() {
+            if item.translate {
+                self.shared.emit_update(item.line.sequence_id, None, TranslationStatus::Failed);
+            }
+            return;
+        }
+        if item.translate {
+            self.shared.emit_update(item.line.sequence_id, None, TranslationStatus::Pending);
+        }
+        self.queue.push_back(Queued { item, since: Instant::now() });
+    }
+
+    /// Fail everything waiting (after a fatal error in either lane).
+    fn fail_queue(&mut self) {
         while let Some(q) = self.queue.pop_front() {
             if q.item.translate {
-                self.emit_update(q.item.line.sequence_id, None, TranslationStatus::Failed);
+                self.shared.emit_update(q.item.line.sequence_id, None, TranslationStatus::Failed);
             }
         }
+    }
+
+    fn emit_delay(&mut self, seconds: u64) {
+        self.delay_shown = seconds > 0;
+        self.shared.sink.emit_json("translation-delay", serde_json::json!({ "seconds": seconds }));
+    }
+
+    fn remember(&mut self, english: &str, arabic: &str) {
+        if self.context.len() == CONTEXT_PAIRS {
+            self.context.pop_front();
+        }
+        self.context.push_back((english.to_string(), arabic.to_string()));
     }
 }
 
@@ -289,88 +325,125 @@ async fn run_worker<T: Into<WorkItem>>(
     sink: impl TranslationSink + 'static,
     shared_context: SharedEnhanceContext,
 ) {
-    let mut w = Worker {
+    let shared = Arc::new(Shared {
         provider: translator.provider_name(),
-        sink,
-        queue: VecDeque::new(),
-        context: VecDeque::new(),
-        recent: VecDeque::new(),
-        disabled: false,
-        delay_shown: false,
+        sink: Arc::new(sink),
+        recent: std::sync::Mutex::new(VecDeque::new()),
+        disabled: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (translate_tx, translate_rx) = tokio::sync::mpsc::unbounded_channel::<WorkItem>();
+    let (enhance_tx, enhance_rx) = tokio::sync::mpsc::unbounded_channel::<WorkItem>();
+    let later = enhance_tx.clone();
+    // Both lanes run inside this one task: aborting it (stop deadline) stops both.
+    let route = async move {
+        while let Some(item) = rx.recv().await {
+            let item: WorkItem = item.into();
+            let _ = if item.translate { translate_tx.send(item) } else { enhance_tx.send(item) };
+        }
     };
+    tokio::join!(
+        route,
+        run_translation_lane(translate_rx, later, translator.clone(), shared.clone(), shared_context.clone()),
+        run_enhancement_lane(enhance_rx, translator, shared, shared_context),
+    );
+}
 
+/// Waits for `fut` while still accepting new lines (so they show as pending) and, when
+/// `since` is set, reporting delay once the oldest unresolved translation has waited 5 s.
+async fn await_accepting<F: std::future::Future>(
+    fut: F,
+    lane: &mut Lane,
+    rx: &mut UnboundedReceiver<WorkItem>,
+    since: Option<Instant>,
+) -> F::Output {
+    tokio::pin!(fut);
+    let mut ticker = tokio::time::interval_at(Instant::now() + Duration::from_secs(1), Duration::from_secs(1));
+    let mut rx_open = true;
+    loop {
+        tokio::select! {
+            res = &mut fut => break res,
+            msg = rx.recv(), if rx_open => match msg {
+                Some(item) => lane.enqueue(item),
+                None => rx_open = false,
+            },
+            _ = ticker.tick() => {
+                if let Some(since) = since {
+                    let age = since.elapsed();
+                    if age >= DELAY_NOTICE_AGE {
+                        lane.emit_delay(age.as_secs());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Lines that want a translation, in order. A backlog is coalesced exactly as with
+/// level off (any mix of levels and short lines, up to `MAX_BATCH`): the request is
+/// the combined one when it fits `MAX_ENHANCE_BATCH` and some line has a level,
+/// otherwise today's translation-only request, and the improvement of its lines is
+/// queued on the enhancement lane afterwards. A malformed or refused combined reply
+/// falls back to the translation-only request for its lines.
+async fn run_translation_lane(
+    mut rx: UnboundedReceiver<WorkItem>,
+    later: tokio::sync::mpsc::UnboundedSender<WorkItem>,
+    translator: Arc<dyn Translator>,
+    shared: Arc<Shared>,
+    shared_context: SharedEnhanceContext,
+) {
+    let mut w = Lane::new(shared);
     loop {
         if w.queue.is_empty() {
             if w.delay_shown {
                 w.emit_delay(0);
             }
             match rx.recv().await {
-                Some(item) => w.enqueue(item.into()),
+                Some(item) => w.enqueue(item),
                 None => break,
             }
         }
         while let Ok(item) = rx.try_recv() {
-            w.enqueue(item.into());
+            w.enqueue(item);
+        }
+        if w.shared.is_disabled() {
+            w.fail_queue();
+            continue;
         }
         if w.queue.is_empty() {
-            continue; // disabled: everything was failed on arrival
+            continue;
         }
 
         let oldest = w.queue.front().map(|q| q.since).unwrap_or_else(Instant::now);
         let coalesce = w.queue.len() >= COALESCE_QUEUE_LEN || oldest.elapsed() >= COALESCE_AGE;
-        // A batch never mixes levels: each line keeps the level it was forwarded with.
-        let level = w.queue.front().and_then(|q| q.item.level);
-        let same_level = w.queue.iter().take_while(|q| q.item.level == level).count();
-        let max = if level.is_some() { MAX_ENHANCE_BATCH } else { MAX_BATCH };
-        let take = if coalesce { same_level.min(max) } else { 1 };
+        let take = if coalesce { w.queue.len().min(MAX_BATCH) } else { 1 };
         let batch: Vec<Queued> = w.queue.drain(..take).collect();
         let items: Vec<WorkItem> = batch.iter().map(|q| q.item.clone()).collect();
-        // The delay badge is about translations: enhancement-only batches never raise it.
-        let since = batch.iter().find(|q| q.item.translate).map(|q| q.since);
+        let since = batch.first().map(|q| q.since);
+        // One level per request: the first line's that has one. Lines with another
+        // level (a level switch inside a backlog) are improved afterwards.
+        let level = if w.malformed >= MALFORMED_LATCH || items.len() > MAX_ENHANCE_BATCH {
+            None
+        } else {
+            items.iter().find_map(|i| i.level)
+        };
 
-        // Run the request while still accepting new lines (so they show as pending)
-        // and reporting delay once the oldest unresolved line has waited 5 s.
         let lines: Vec<LineToTranslate> = items.iter().map(|i| i.line.clone()).collect();
         let context: Vec<(String, String)> = w.context.iter().cloned().collect();
-        let recent: Vec<String> = w.recent.iter().cloned().collect();
+        let recent = w.shared.recent();
         let enhance_context = shared_context.lock().map(|c| c.clone()).unwrap_or_default();
-
-        // Run the request while still accepting new lines (so they show as pending)
-        // and reporting delay once the oldest unresolved line has waited 5 s.
-        let results: Vec<Result<Enhanced, TranslateError>> = {
-            let fut = async {
-                match level {
-                    None => translate_batch(translator.as_ref(), &lines, &context)
+        let fut = async {
+            match level {
+                None => (translation_only(translator.as_ref(), &lines, &context).await, false),
+                Some(level) => {
+                    combined_batch(translator.as_ref(), level, &items, &lines, &recent, &context, &enhance_context)
                         .await
-                        .into_iter()
-                        .map(|r| r.map(|t| Enhanced { improved: None, translation: Some(t) }))
-                        .collect(),
-                    Some(level) => {
-                        enhance_batch(translator.as_ref(), level, &items, &recent, &enhance_context).await
-                    }
-                }
-            };
-            tokio::pin!(fut);
-            let mut ticker = tokio::time::interval_at(Instant::now() + Duration::from_secs(1), Duration::from_secs(1));
-            let mut rx_open = true;
-            loop {
-                tokio::select! {
-                    res = &mut fut => break res,
-                    msg = rx.recv(), if rx_open => match msg {
-                        Some(item) => w.enqueue(item.into()),
-                        None => rx_open = false,
-                    },
-                    _ = ticker.tick() => {
-                        if let Some(since) = since {
-                            let age = since.elapsed();
-                            if age >= DELAY_NOTICE_AGE {
-                                w.emit_delay(age.as_secs());
-                            }
-                        }
-                    }
                 }
             }
         };
+        let (results, malformed) = await_accepting(fut, &mut w, &mut rx, since).await;
+        if level.is_some() {
+            w.malformed = if malformed { w.malformed + 1 } else { 0 };
+        }
 
         let mut fatal: Option<TranslateError> = None;
         for (item, result) in items.iter().zip(results) {
@@ -378,37 +451,146 @@ async fn run_worker<T: Into<WorkItem>>(
             match result {
                 Ok(out) => {
                     let improved = out.improved.as_deref().map(str::trim).filter(|t| !t.is_empty());
+                    // Kept only for lines forwarded with the request's level.
+                    let improved = improved.filter(|_| item.level.is_some() && item.level == level);
                     if let (Some(level), Some(improved)) = (item.level, improved) {
                         if improved != item.line.text.trim() {
-                            w.emit_enhanced(sequence_id, improved, level);
+                            w.shared.emit_enhanced(sequence_id, improved, level);
                         }
                     }
+                    // Not improved in this request (translation-only batch, other level):
+                    // improve it now on its own, never ahead of a translation. Skipped
+                    // after a malformed reply (the model could not do it).
+                    if item.level.is_some() && improved.is_none() && !malformed && w.malformed < MALFORMED_LATCH {
+                        let _ = later.send(WorkItem { line: item.line.clone(), translate: false, level: item.level });
+                    }
                     let shown = improved.unwrap_or(&item.line.text).to_string();
-                    w.remember_recent(&shown);
-                    if item.translate {
-                        match out.translation {
-                            Some(text) => {
-                                w.remember(&shown, &text);
-                                w.emit_update(sequence_id, Some(text), TranslationStatus::Ok);
-                            }
-                            None => w.emit_update(sequence_id, None, TranslationStatus::Failed),
+                    w.shared.remember_recent(&shown);
+                    match out.translation {
+                        Some(text) => {
+                            w.remember(&shown, &text);
+                            w.shared.emit_update(sequence_id, Some(text), TranslationStatus::Ok);
                         }
+                        None => w.shared.emit_update(sequence_id, None, TranslationStatus::Failed),
                     }
                 }
                 Err(e) => {
                     if e.is_fatal() && fatal.is_none() {
                         fatal = Some(e);
                     }
-                    w.remember_recent(&item.line.text);
-                    if item.translate {
-                        w.emit_update(sequence_id, None, TranslationStatus::Failed);
-                    }
+                    w.shared.remember_recent(&item.line.text);
+                    w.shared.emit_update(sequence_id, None, TranslationStatus::Failed);
                 }
             }
         }
         if let Some(error) = fatal {
-            w.switch_off(&error);
+            w.shared.switch_off(&error);
+            w.fail_queue();
         }
+    }
+}
+
+/// Lines that are only improved: one request at a time, a backlog merged per level.
+/// Runs beside the translation lane and never emits translation updates or delay.
+async fn run_enhancement_lane(
+    mut rx: UnboundedReceiver<WorkItem>,
+    translator: Arc<dyn Translator>,
+    shared: Arc<Shared>,
+    shared_context: SharedEnhanceContext,
+) {
+    let mut w = Lane::new(shared);
+    loop {
+        if w.queue.is_empty() {
+            match rx.recv().await {
+                Some(item) => w.enqueue(item),
+                None => break,
+            }
+        }
+        while let Ok(item) = rx.try_recv() {
+            w.enqueue(item);
+        }
+        if w.shared.is_disabled() {
+            w.fail_queue();
+            continue;
+        }
+        let Some(level) = w.queue.front().and_then(|q| q.item.level) else {
+            w.queue.pop_front(); // nothing to do for a line without a level
+            continue;
+        };
+        let oldest = w.queue.front().map(|q| q.since).unwrap_or_else(Instant::now);
+        let coalesce = w.queue.len() >= COALESCE_QUEUE_LEN || oldest.elapsed() >= COALESCE_AGE;
+        let same_level = w.queue.iter().take_while(|q| q.item.level == Some(level)).count();
+        let take = if coalesce { same_level.min(MAX_ENHANCE_BATCH) } else { 1 };
+        let items: Vec<WorkItem> = w.queue.drain(..take).map(|q| q.item).collect();
+        let recent = w.shared.recent();
+        let enhance_context = shared_context.lock().map(|c| c.clone()).unwrap_or_default();
+        let fut = enhance_batch(translator.as_ref(), level, &items, &recent, &enhance_context);
+        let results = await_accepting(fut, &mut w, &mut rx, None).await;
+
+        let mut fatal: Option<TranslateError> = None;
+        for (item, result) in items.iter().zip(results) {
+            let improved = match &result {
+                Ok(out) => out.improved.as_deref().map(str::trim).filter(|t| !t.is_empty()),
+                Err(_) => None,
+            };
+            if let Some(improved) = improved {
+                if improved != item.line.text.trim() {
+                    w.shared.emit_enhanced(item.line.sequence_id, improved, level);
+                }
+            }
+            w.shared.remember_recent(improved.unwrap_or(&item.line.text));
+            if let Err(e) = result {
+                if e.is_fatal() && fatal.is_none() {
+                    fatal = Some(e);
+                }
+            }
+        }
+        if let Some(error) = fatal {
+            w.shared.switch_off(&error);
+            w.fail_queue();
+        }
+    }
+}
+
+/// Today's translation-only request, as `Enhanced` results without improvement.
+async fn translation_only(
+    translator: &dyn Translator,
+    lines: &[LineToTranslate],
+    context: &[(String, String)],
+) -> Vec<Result<Enhanced, TranslateError>> {
+    translate_batch(translator, lines, context)
+        .await
+        .into_iter()
+        .map(|r| r.map(|t| Enhanced { improved: None, translation: Some(t) }))
+        .collect()
+}
+
+/// The combined request (improved + translation) for translation lines. A reply that
+/// is malformed (bad shape, a missing translation) or refused never costs a
+/// translation: the lines go out again translation-only, as with level off. Returns
+/// the results and whether the combined reply was malformed.
+async fn combined_batch(
+    translator: &dyn Translator,
+    level: EnhanceLevel,
+    items: &[WorkItem],
+    lines: &[LineToTranslate],
+    recent: &[String],
+    context: &[(String, String)],
+    enhance_context: &EnhanceContext,
+) -> (Vec<Result<Enhanced, TranslateError>>, bool) {
+    match enhance_with_retry(translator, level, items, recent, enhance_context).await {
+        Ok(out)
+            if out.len() == items.len()
+                && out.iter().zip(items).all(|(o, i)| !i.translate || o.translation.is_some()) =>
+        {
+            (out.into_iter().map(Ok).collect(), false)
+        }
+        // A transient failure already had its retry; a fatal one stops everything.
+        Err(TranslateError::Transient(m)) => {
+            (items.iter().map(|_| Err(TranslateError::Transient(m.clone()))).collect(), false)
+        }
+        Err(e) if e.is_fatal() => (items.iter().map(|_| Err(e.clone())).collect(), false),
+        Ok(_) | Err(_) => (translation_only(translator, lines, context).await, true),
     }
 }
 
@@ -601,6 +783,8 @@ mod tests {
         calls: Mutex<Vec<Call>>,
         enhance_script: Mutex<VecDeque<Result<Vec<Enhanced>, TranslateError>>>,
         enhance_calls: Mutex<Vec<EnhanceCall>>,
+        /// Per enhancement request: whether it carried a line that wants a translation.
+        enhance_translates: Mutex<Vec<bool>>,
         first_call_delay: Option<Duration>,
         call_times: Mutex<Vec<Instant>>,
     }
@@ -653,6 +837,7 @@ mod tests {
                 level,
                 recent.to_vec(),
             ));
+            self.enhance_translates.lock().unwrap().push(items.iter().any(|i| i.translate));
             let first = self.first_request();
             self.call_times.lock().unwrap().push(Instant::now());
             if first {
@@ -874,7 +1059,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn failure_keeps_original_and_translation_rules() {
         // Claude down for line 1 (request + its single retry): the original line stays
-        // (no transcript-enhanced), the translation fails as today, nothing else is sent.
+        // (no transcript-enhanced) and the translation fails as with level off (two
+        // transient failures; a translation-only request is not tried either).
         let fake = Arc::new(FakeTranslator::default());
         fake.enhance_script.lock().unwrap().extend([
             Err(TranslateError::Transient("a".into())),
@@ -882,51 +1068,56 @@ mod tests {
         ]);
         let (tx, rec, h) = start_items(fake.clone());
         tx.send(item(1, true, Some(EnhanceLevel::Correct))).unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await; // line 1 settled
         // Enhancement only (Arabic, or translation off): no translation badge at all.
         tx.send(item(2, false, Some(EnhanceLevel::Correct))).unwrap();
         drop(tx);
         h.await.unwrap();
 
         let ids: Vec<Vec<u64>> = fake.enhance_calls().into_iter().map(|c| c.0).collect();
-        assert_eq!(ids, vec![vec![1], vec![1], vec![2]], "one retry, no extra fallback requests");
-        assert!(fake.calls().is_empty(), "no separate translation request");
+        assert_eq!(ids, vec![vec![1], vec![1], vec![2]], "one retry");
+        assert!(fake.calls().is_empty(), "no separate translation request after a transient failure");
         assert_eq!(rec.finals(), vec![(1, "failed".into(), None)]);
         assert!(rec.updates().iter().all(|(id, _, _)| *id == 1), "line 2 never gets a translation update");
         assert_eq!(rec.enhanced(), vec![(2, "fixed:line 2".into(), "correct".into())]);
         assert!(rec.events("translation-error").is_empty());
 
-        // A bad batch shape falls back to one line at a time, as translation does.
+        // An enhancement-only batch with a bad shape falls back to one line at a time.
         let fake = Arc::new(FakeTranslator::default());
         fake.enhance_script.lock().unwrap().push_back(Err(TranslateError::BadShape));
         let (tx, rec, h) = start_items(fake.clone());
         for id in 1..=3 {
-            tx.send(item(id, true, Some(EnhanceLevel::Correct))).unwrap();
+            tx.send(item(id, false, Some(EnhanceLevel::Correct))).unwrap();
         }
         drop(tx);
         h.await.unwrap();
         let ids: Vec<Vec<u64>> = fake.enhance_calls().into_iter().map(|c| c.0).collect();
         assert_eq!(ids, vec![vec![1, 2, 3], vec![1], vec![2], vec![3]]);
-        assert_eq!(rec.finals().len(), 3);
-        assert!(rec.finals().iter().all(|(_, s, _)| s == "ok"));
+        assert_eq!(rec.enhanced().len(), 3);
+        assert!(rec.finals().is_empty());
 
-        // A fatal error switches off exactly like translation: one error, queue failed.
+        // A fatal error in either lane switches off exactly like translation: one error,
+        // every waiting translation failed, nothing improved.
         let fake = Arc::new(FakeTranslator::default());
-        fake.enhance_script.lock().unwrap().push_back(Err(TranslateError::Auth));
+        fake.enhance_script.lock().unwrap().extend([Err(TranslateError::Auth), Err(TranslateError::Auth)]);
         let (tx, rec, h) = start_items(fake.clone());
         tx.send(item(1, true, Some(EnhanceLevel::Correct))).unwrap();
         tx.send(item(2, false, Some(EnhanceLevel::Correct))).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        tx.send(item(3, true, Some(EnhanceLevel::Correct))).unwrap();
         drop(tx);
         h.await.unwrap();
-        assert_eq!(fake.enhance_calls().len(), 1);
+        assert!(fake.enhance_calls().len() <= 2, "no request after the switch-off");
         assert_eq!(rec.events("translation-error").len(), 1);
-        assert_eq!(rec.finals(), vec![(1, "failed".into(), None)]);
+        assert_eq!(rec.finals(), vec![(1, "failed".into(), None), (3, "failed".into(), None)]);
         assert!(rec.enhanced().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
     async fn level_switch_applies_to_new_lines_only() {
-        // Each line carries the level it was forwarded with; a backlog is never merged
-        // across levels, and level-off lines take today's translation-only request.
+        // Each line carries the level it was forwarded with. A backlog that mixes levels
+        // is still ONE translation request (as with level off); lines whose level is not
+        // the request's are improved afterwards with their own level.
         let fake = Arc::new(FakeTranslator {
             first_call_delay: Some(Duration::from_secs(12)),
             ..Default::default()
@@ -946,11 +1137,13 @@ mod tests {
             calls,
             vec![
                 (vec![1], EnhanceLevel::Correct),
-                (vec![2], EnhanceLevel::Correct),
-                (vec![3, 4], EnhanceLevel::Rephrase),
+                (vec![2, 3, 4, 5], EnhanceLevel::Correct),
+                (vec![3], EnhanceLevel::Rephrase),
+                (vec![4], EnhanceLevel::Rephrase),
             ]
         );
-        assert_eq!(fake.calls().into_iter().map(|c| c.0).collect::<Vec<_>>(), vec![vec![5]]);
+        assert!(fake.calls().is_empty());
+        assert_eq!(translation_requests(&fake), vec![vec![1], vec![2, 3, 4, 5]]);
         // Context: recent lines are the improved ones.
         assert_eq!(fake.enhance_calls()[1].2, vec!["fixed:line 1".to_string()]);
         // Every line improved at most once, with its own level; translations all ok.
@@ -966,7 +1159,180 @@ mod tests {
         let finals = rec.finals();
         assert_eq!(finals.iter().map(|(i, _, _)| *i).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5]);
         assert_eq!(finals[0].2.as_deref(), Some("ar:fixed:line 1"));
-        assert_eq!(finals[4].2.as_deref(), Some("ar:line 5"));
+        assert!(finals.iter().all(|(_, s, _)| s == "ok"));
+    }
+
+    /// Ids of every request that carried at least one translation line (either kind).
+    fn translation_requests(fake: &FakeTranslator) -> Vec<Vec<u64>> {
+        let mut out: Vec<Vec<u64>> = fake.calls().into_iter().map(|c| c.0).collect();
+        let translates = fake.enhance_translates.lock().unwrap().clone();
+        out.extend(fake.enhance_calls().into_iter().zip(translates).filter(|(_, t)| *t).map(|(c, _)| c.0));
+        out
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mixed_backlog_coalesces_like_level_off() {
+        // Long English (correct), short English (level off) and Arabic (enhancement only)
+        // lines pile up behind a 12 s request: the English backlog is still ONE request,
+        // as with level off, and no Arabic line sits in front of it.
+        let fake = Arc::new(FakeTranslator {
+            first_call_delay: Some(Duration::from_secs(12)),
+            ..Default::default()
+        });
+        let (tx, rec, h) = start_items(fake.clone());
+        tx.send(item(1, true, Some(EnhanceLevel::Correct))).unwrap();
+        tokio::task::yield_now().await; // line 1 in flight
+        tx.send(item(2, true, None)).unwrap();
+        tx.send(item(3, true, Some(EnhanceLevel::Correct))).unwrap();
+        tx.send(item(4, false, Some(EnhanceLevel::Correct))).unwrap();
+        tx.send(item(5, true, None)).unwrap();
+        tx.send(item(6, true, Some(EnhanceLevel::Correct))).unwrap();
+        tx.send(item(7, false, Some(EnhanceLevel::Correct))).unwrap();
+        drop(tx);
+        h.await.unwrap();
+
+        let english = [1, 2, 3, 5, 6];
+        let mut requests = translation_requests(&fake);
+        requests.sort();
+        assert_eq!(requests, vec![vec![1], vec![2, 3, 5, 6]], "same requests as level off");
+        // Arabic lines never ride in a translation request.
+        for ids in fake.enhance_calls().into_iter().map(|c| c.0) {
+            let arabic = ids.iter().any(|id| [4, 7].contains(id));
+            assert!(!arabic || ids.iter().all(|id| [4, 7].contains(id)), "{ids:?}");
+        }
+        let finals = rec.finals();
+        assert_eq!(finals.iter().map(|(i, _, _)| *i).collect::<Vec<_>>(), english.to_vec());
+        assert!(finals.iter().all(|(_, s, _)| s == "ok"));
+        // Long lines of the batch are improved with their own level; short ones are not.
+        let improved: Vec<u64> = rec.enhanced().into_iter().map(|e| e.0).collect();
+        for id in [1, 3, 4, 6, 7] {
+            assert!(improved.contains(&id), "line {id} improved: {improved:?}");
+        }
+        assert!(!improved.contains(&2) && !improved.contains(&5), "{improved:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn english_line_never_waits_for_an_enhancement_only_request() {
+        // An Arabic line's request hangs 12 s; an English line sent right after is
+        // translated at once, and no delay badge is raised.
+        let fake = Arc::new(FakeTranslator {
+            first_call_delay: Some(Duration::from_secs(12)),
+            ..Default::default()
+        });
+        let (tx, rec, h) = start_items(fake.clone());
+        tx.send(item(1, false, Some(EnhanceLevel::Correct))).unwrap();
+        tokio::task::yield_now().await; // Arabic request in flight
+        tx.send(item(2, true, Some(EnhanceLevel::Correct))).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(rec.finals(), vec![(2, "ok".into(), Some("ar:fixed:line 2".into()))]);
+        drop(tx);
+        h.await.unwrap();
+        assert!(rec.events("translation-delay").iter().all(|p| p["seconds"] == 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn english_waiting_on_english_raises_the_delay_badge() {
+        let fake = Arc::new(FakeTranslator {
+            first_call_delay: Some(Duration::from_secs(12)),
+            ..Default::default()
+        });
+        let (tx, rec, h) = start_items(fake.clone());
+        tx.send(item(1, true, Some(EnhanceLevel::Correct))).unwrap();
+        tokio::task::yield_now().await;
+        tx.send(item(2, true, None)).unwrap();
+        drop(tx);
+        h.await.unwrap();
+        let delays: Vec<u64> = rec.events("translation-delay").iter().map(|p| p["seconds"].as_u64().unwrap()).collect();
+        assert!(delays.contains(&5) && delays.contains(&11), "delays: {delays:?}");
+        assert_eq!(*delays.last().unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn large_backlog_is_one_request_like_level_off() {
+        // 12 waiting lines: level off sends one request of 12; so does enhancement
+        // (translation first; the improvement follows on its own, never delaying it).
+        let fake = Arc::new(FakeTranslator {
+            first_call_delay: Some(Duration::from_secs(12)),
+            ..Default::default()
+        });
+        let (tx, rec, h) = start_items(fake.clone());
+        tx.send(item(1, true, Some(EnhanceLevel::Correct))).unwrap();
+        tokio::task::yield_now().await;
+        for id in 2..=13 {
+            tx.send(item(id, true, Some(EnhanceLevel::Correct))).unwrap();
+        }
+        drop(tx);
+        h.await.unwrap();
+        let mut requests = translation_requests(&fake);
+        requests.sort();
+        assert_eq!(requests, vec![vec![1], (2..=13).collect::<Vec<u64>>()]);
+        assert_eq!(rec.finals().len(), 13);
+        assert!(rec.finals().iter().all(|(_, s, _)| s == "ok"));
+        let improved: Vec<u64> = rec.enhanced().into_iter().map(|e| e.0).collect();
+        assert_eq!(improved.len(), 13, "every line still improved: {improved:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn malformed_combined_reply_falls_back_to_translation_only() {
+        for bad in [TranslateError::BadShape, TranslateError::Refusal] {
+            // Single line.
+            let fake = Arc::new(FakeTranslator::default());
+            fake.enhance_script.lock().unwrap().push_back(Err(bad.clone()));
+            let (tx, rec, h) = start_items(fake.clone());
+            tx.send(item(1, true, Some(EnhanceLevel::Correct))).unwrap();
+            drop(tx);
+            h.await.unwrap();
+            assert_eq!(fake.calls().into_iter().map(|c| c.0).collect::<Vec<_>>(), vec![vec![1]], "{bad:?}");
+            assert_eq!(rec.finals(), vec![(1, "ok".into(), Some("ar:line 1".into()))], "{bad:?}");
+            assert!(rec.enhanced().is_empty());
+
+            // A batch: one translation-only request for the whole batch, no per-line retries.
+            let fake = Arc::new(FakeTranslator::default());
+            fake.enhance_script.lock().unwrap().push_back(Err(bad.clone()));
+            let (tx, rec, h) = start_items(fake.clone());
+            for id in 1..=3 {
+                tx.send(item(id, true, Some(EnhanceLevel::Correct))).unwrap();
+            }
+            drop(tx);
+            h.await.unwrap();
+            assert_eq!(fake.enhance_calls().len(), 1, "{bad:?}");
+            assert_eq!(fake.calls().into_iter().map(|c| c.0).collect::<Vec<_>>(), vec![vec![1, 2, 3]]);
+            assert!(rec.finals().iter().all(|(_, s, _)| s == "ok"));
+            assert_eq!(rec.finals().len(), 3);
+        }
+
+        // A reply without the translation of a line that wants one is malformed too.
+        let fake = Arc::new(FakeTranslator::default());
+        fake.enhance_script
+            .lock()
+            .unwrap()
+            .push_back(Ok(vec![Enhanced { improved: Some("fixed".into()), translation: None }]));
+        let (tx, rec, h) = start_items(fake.clone());
+        tx.send(item(1, true, Some(EnhanceLevel::Correct))).unwrap();
+        drop(tx);
+        h.await.unwrap();
+        assert_eq!(rec.finals(), vec![(1, "ok".into(), Some("ar:line 1".into()))]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_malformed_replies_switch_to_translation_only() {
+        // A model that cannot keep the JSON shape: after a few misses, lines go straight
+        // to the translation-only request (no doubled request per line).
+        let fake = Arc::new(FakeTranslator::default());
+        fake.enhance_script
+            .lock()
+            .unwrap()
+            .extend((0..10).map(|_| Err(TranslateError::BadShape)));
+        let (tx, rec, h) = start_items(fake.clone());
+        for id in 1..=6 {
+            tx.send(item(id, true, Some(EnhanceLevel::Correct))).unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        drop(tx);
+        h.await.unwrap();
+        assert_eq!(fake.enhance_calls().len(), MALFORMED_LATCH);
+        assert_eq!(fake.calls().len(), 6);
+        assert!(rec.finals().iter().all(|(_, s, _)| s == "ok"));
     }
 
     // ---------- ClaudeTranslator over wiremock (real time: real sockets) ----------
@@ -1021,6 +1387,33 @@ mod tests {
                 (3, "fixed 3".into(), "correct".into()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn ollama_garbled_combined_reply_still_translates() {
+        // A small local model wraps or garbles the JSON: the line is translated with the
+        // translation-only request instead of being marked failed.
+        let server = MockServer::start().await;
+        let chat = |content: &str| json!({ "message": { "role": "assistant", "content": content }, "done": true });
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(chat("Sure! Here is the JSON: {\"items\": [")))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(chat("مرحبا")))
+            .mount(&server)
+            .await;
+        let ollama = crate::translation::OllamaTranslator::new(Some(&server.uri()), "qwen3:8b".into());
+        let (tx, rec, h) = start_items(Arc::new(ollama));
+        tx.send(item(1, true, Some(EnhanceLevel::Correct))).unwrap();
+        drop(tx);
+        h.await.unwrap();
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        assert_eq!(rec.finals(), vec![(1, "ok".into(), Some("مرحبا".into()))]);
+        assert!(rec.enhanced().is_empty());
     }
 
     #[tokio::test]

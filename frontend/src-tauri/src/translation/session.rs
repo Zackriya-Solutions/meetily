@@ -1122,7 +1122,10 @@ mod tests {
         // Only line 4 (English, translation on) has a translation.
         assert_eq!(rec.finals(), vec![(4, "ok".to_string())]);
         assert_eq!(s.outcomes(), BTreeMap::from([(4, Some(format!("ar:{EN}")))]));
-        let improved: Vec<u64> = rec.events("transcript-enhanced").iter().map(|p| p["sequence_id"].as_u64().unwrap()).collect();
+        let mut improved: Vec<u64> =
+            rec.events("transcript-enhanced").iter().map(|p| p["sequence_id"].as_u64().unwrap()).collect();
+        // Arabic (enhancement-only) lines run beside the English ones: order may interleave.
+        improved.sort();
         assert_eq!(improved, vec![1, 2, 4, 5, 6]);
         let kept = s.improvements();
         assert_eq!(kept.len(), 5);
