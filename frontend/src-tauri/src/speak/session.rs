@@ -284,7 +284,8 @@ enum Reply {
 
 enum Msg {
     Cmd(Command, oneshot::Sender<Result<Reply, String>>),
-    VoiceSegment(oneshot::Sender<u64>),
+    /// A new voice sentence; the pause generation it was captured in.
+    VoiceSegment(oneshot::Sender<u64>, u64),
     Transcribed { id: u64, result: Result<String, String>, pcm: Vec<f32> },
     Delta { id: u64, epoch: u64, delta: SpeakDelta },
     Enriched { id: u64, epoch: u64, items: Vec<Enrichment> },
@@ -298,7 +299,8 @@ const ERR_UNKNOWN: &str = "That sentence was not found.";
 #[derive(Clone)]
 pub struct SpeakSession {
     tx: mpsc::UnboundedSender<Msg>,
-    stt_tx: mpsc::UnboundedSender<CaptureEvent>,
+    /// Capture events with the pause generation they were captured in.
+    stt_tx: mpsc::UnboundedSender<(CaptureEvent, u64)>,
     paused: Arc<AtomicBool>,
     pass_through: Arc<AtomicBool>,
     review: watch::Receiver<bool>,
@@ -377,7 +379,7 @@ impl SpeakSession {
 
     /// From the capture thread: never blocks.
     pub fn capture_event(&self, event: CaptureEvent) {
-        let _ = self.stt_tx.send(event);
+        let _ = self.stt_tx.send((event, self.pause_generation()));
     }
 
     pub fn is_paused(&self) -> bool {
@@ -485,13 +487,13 @@ static SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// Streams speech frames ahead and transcribes each segment, one at a time (Scribe has
 /// one socket). Seconds are counted from the segments sent.
 async fn stt_worker(
-    mut rx: mpsc::UnboundedReceiver<CaptureEvent>,
+    mut rx: mpsc::UnboundedReceiver<(CaptureEvent, u64)>,
     stt: Arc<dyn SpeakStt>,
     cost: Arc<CostCounter>,
     events: Arc<dyn TranslationSink>,
     tx: mpsc::UnboundedSender<Msg>,
 ) {
-    while let Some(event) = rx.recv().await {
+    while let Some((event, gen)) = rx.recv().await {
         match event {
             CaptureEvent::Frame(f) => stt.push_frames(f.speech, f.offset, &f.samples).await,
             CaptureEvent::Segment(pcm) => {
@@ -501,7 +503,7 @@ async fn stt_worker(
                 cost.add_stt_seconds(pcm.len() as f64 / STT_RATE);
                 events.emit_json(COST_EVENT, serde_json::to_value(cost.snapshot()).unwrap_or_default());
                 let (reply, id_rx) = oneshot::channel();
-                if tx.send(Msg::VoiceSegment(reply)).is_err() {
+                if tx.send(Msg::VoiceSegment(reply, gen)).is_err() {
                     break;
                 }
                 let Ok(id) = id_rx.await else { break };
@@ -584,10 +586,11 @@ impl Actor {
                     let r = self.command(cmd);
                     let _ = reply.send(r);
                 }
-                Msg::VoiceSegment(reply) => {
+                Msg::VoiceSegment(reply, gen) => {
                     let id = self.new_utt(UtteranceSource::Voice, String::new(), UtteranceStatus::Transcribing);
-                    // Reaching the session while paused, it was said before the pause.
-                    if self.state == RunState::Paused {
+                    // Reaching the session while paused, or captured before a pause since,
+                    // it was said before the pause.
+                    if self.state == RunState::Paused || gen != self.pause_gen.load(Ordering::SeqCst) {
                         if let Some(u) = self.utts.get_mut(&id) {
                             u.manual = true;
                         }
@@ -668,7 +671,10 @@ impl Actor {
         self.emit_utt(id);
     }
 
+    /// Failed (with a user-facing reason, never the sentence text). Also a notice, so
+    /// the widget shows it even when newer sentences follow at once.
     fn fail(&mut self, id: u64, message: String) {
+        self.notice(&format!("A sentence was not spoken: {message}"));
         if let Some(u) = self.utts.get_mut(&id) {
             u.u.status = UtteranceStatus::Failed;
             u.u.error = Some(message);
@@ -1012,7 +1018,6 @@ impl Actor {
                 if let Some((id, None)) = self.in_queue.remove(&qid) {
                     self.fail(id, "The output device stopped playing. Retry after restarting.".to_string());
                 }
-                self.notice(ERR_OUTPUT_STOPPED);
                 if let Some(faults) = &self.faults {
                     let _ = faults.send(ERR_OUTPUT_STOPPED.to_string());
                 }
@@ -1801,6 +1806,42 @@ mod tests {
         assert!(fault.contains("output device"), "{fault}");
         let events = h.events.0.lock().unwrap().clone();
         assert!(events.iter().any(|(e, _)| e == NOTICE_EVENT));
+    }
+
+    #[tokio::test]
+    async fn a_failed_sentence_is_announced_even_when_newer_ones_follow() {
+        let h = harness("auto", "correct");
+        let bad = h.session.type_text("fail me".into()).await.unwrap();
+        let good = h.session.type_text("ok".into()).await.unwrap();
+        wait_status(&h, bad, UtteranceStatus::Failed).await;
+        wait_status(&h, good, UtteranceStatus::Spoken).await;
+        let tts_bad = h.session.type_text("ttsfail".into()).await.unwrap();
+        wait_status(&h, tts_bad, UtteranceStatus::Failed).await;
+        let notices: Vec<String> = h.events.0.lock().unwrap().iter()
+            .filter(|(e, _)| e == NOTICE_EVENT)
+            .map(|(_, p)| p["message"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(notices.iter().all(|n| n.starts_with("A sentence was not spoken")), "{notices:?}");
+    }
+
+    #[tokio::test]
+    async fn segment_captured_before_a_quick_pause_is_review_only() {
+        // Captured, then pause + resume before the session gave it an id.
+        let h = harness("auto", "correct");
+        let gate = Arc::new(Notify::new());
+        *h.stt.gate.lock().unwrap() = Some(gate.clone());
+        h.session.capture_event(CaptureEvent::Segment(vec![0.2; 1600])); // 1: slow transcription
+        wait_status(&h, 1, UtteranceStatus::Transcribing).await;
+        h.session.capture_event(CaptureEvent::Segment(vec![0.2; 1600])); // 2: queued behind it
+        h.session.pause().await.unwrap();
+        h.session.resume().await.unwrap();
+        *h.stt.gate.lock().unwrap() = None;
+        gate.notify_one();
+        wait_status(&h, 2, UtteranceStatus::PendingReview).await;
+        wait_status(&h, 1, UtteranceStatus::PendingReview).await;
+        settle().await;
+        assert!(tts_calls(&h).is_empty());
     }
 
     #[tokio::test]

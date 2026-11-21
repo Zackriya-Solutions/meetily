@@ -110,10 +110,6 @@ impl<D: SpeechDetector> CaptureProcessor<D> {
         output: &dyn SpeakOutput,
         emit: &mut dyn FnMut(CaptureEvent),
     ) {
-        if pause_gen != self.seen_gen {
-            self.seen_gen = pause_gen;
-            self.detector.reset();
-        }
         if samples.is_empty() {
             return;
         }
@@ -124,6 +120,12 @@ impl<D: SpeechDetector> CaptureProcessor<D> {
                 output.push_passthrough(samples, self.rate);
             }
             return;
+        }
+        // Reset just before the detector is fed again (not at the pause itself: building
+        // a VAD there would delay the passthrough of the user's real voice).
+        if pause_gen != self.seen_gen {
+            self.seen_gen = pause_gen;
+            self.detector.reset();
         }
         let (frames, segments) = self.detector.process(samples);
         for frame in frames {

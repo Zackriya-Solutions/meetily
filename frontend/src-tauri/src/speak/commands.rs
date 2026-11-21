@@ -356,6 +356,11 @@ fn follow_device_faults<R: Runtime>(
         };
         let Some(running) = running else { return };
         let _ = app.emit(super::session::NOTICE_EVENT, serde_json::json!({ "message": message }));
+        // The main window may be hidden and the speak widget closes now: tell the user.
+        {
+            use tauri_plugin_notification::NotificationExt;
+            let _ = app.notification().builder().title("Speak translated stopped").body(&message).show();
+        }
         running.session.shutdown_with_error(message).await;
         drop(running);
         shortcuts::set_review(&app, false);
