@@ -7,6 +7,7 @@ import { Switch } from '@/components/ui/switch';
 import { ConsentDialog } from '@/components/ConsentDialog';
 import { EnhancementLevelPicker } from '@/components/EnhancementLevelPicker';
 import { MeetingGlossaryField } from '@/components/MeetingGlossaryField';
+import { MaxSentenceSelect } from '@/components/MaxSentenceSelect';
 import { useTranscriptionModels } from '@/hooks/useTranscriptionModels';
 import {
   CLAUDE_TRANSLATION_CONSENT_TEXT,
@@ -364,6 +365,7 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
             <option key={l} value={l}>{LANGUAGE_LABELS[l]}</option>
           ))}
         </select>
+        <MaxSentenceSelect compact disabled={disabled} />
         {pending && <span className="text-xs text-gray-500">Switching…</span>}
       </div>
       <span className="hidden h-5 w-px bg-gray-200 sm:block" aria-hidden="true" />

@@ -57,6 +57,7 @@ fn new_vad(input_rate: u32) -> Result<ContinuousVadProcessor, String> {
     let mut vad = ContinuousVadProcessor::new(input_rate, SPEAK_VAD_REDEMPTION_MS)
         .map_err(|_| "Could not start voice detection.".to_string())?;
     vad.set_live_tap(true);
+    vad.set_max_segment_ms(crate::audio::sentence_limit::current_ms());
     Ok(vad)
 }
 
@@ -68,6 +69,8 @@ impl VadDetector {
 
 impl SpeechDetector for VadDetector {
     fn process(&mut self, samples: &[f32]) -> (Vec<LiveSpeechFrame>, Vec<Vec<f32>>) {
+        // Maximum sentence length: a change applies from the next line.
+        self.vad.set_max_segment_ms(crate::audio::sentence_limit::current_ms());
         let segments = match self.vad.process_audio(samples) {
             Ok(s) => s.into_iter().map(|s| s.samples).collect(),
             Err(_) => Vec::new(),

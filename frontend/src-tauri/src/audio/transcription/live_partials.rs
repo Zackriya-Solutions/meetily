@@ -179,7 +179,7 @@ async fn forward_frames(mut rx: mpsc::Receiver<LiveSpeechFrame>, session: Scribe
         }
         batch.push(frame);
         for frame in batch {
-            if session.push_frames(frame.speech, frame.offset, &frame.samples).await.is_err() {
+            if session.push_frames_after(frame.follows, frame.speech, frame.offset, &frame.samples).await.is_err() {
                 failures += 1;
             }
         }
@@ -236,7 +236,7 @@ mod tests {
     use super::*;
 
     fn frame(speech: u64, offset: usize) -> LiveSpeechFrame {
-        LiveSpeechFrame { speech, offset, samples: vec![0.1; 1_600] }
+        LiveSpeechFrame { speech, offset, samples: vec![0.1; 1_600], follows: 0 }
     }
 
     #[test]

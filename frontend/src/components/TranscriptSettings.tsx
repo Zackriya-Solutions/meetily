@@ -9,6 +9,7 @@ import { ConsentDialog } from './ConsentDialog';
 import { ModelManager } from './WhisperModelManager';
 import { ParakeetModelManager } from './ParakeetModelManager';
 import { EnhancementSettingsSection } from './EnhancementSettingsSection';
+import { MaxSentenceSelect } from './MaxSentenceSelect';
 import { useTranscriptionModels } from '@/hooks/useTranscriptionModels';
 import {
     ARABIC_FALLBACK_WARNING,
@@ -305,6 +306,8 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
             )}
 
             <EnhancementSettingsSection />
+
+            <MaxSentenceSelect />
 
             <section className="space-y-3">
                 <div>

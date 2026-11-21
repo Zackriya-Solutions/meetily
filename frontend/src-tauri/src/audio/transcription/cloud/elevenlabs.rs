@@ -444,6 +444,13 @@ struct Inner {
     /// Latest speech whose streamed audio was committed (changed under `conn`):
     /// its frames still queued in the tap are dropped.
     finished_speech: AtomicU64,
+    /// A speech whose socket was retired at the streaming cap and whose commit
+    /// has not come yet (0: none; changed under `conn`). The next commit is
+    /// its own, so it then counts as finished.
+    capped_speech: AtomicU64,
+    /// Frames of the next line held until the line before it is committed
+    /// (changed under `conn`; see `push_frames_after`).
+    held: std::sync::Mutex<Option<HeldLine>>,
     /// No forwarder connect before this instant (after a failed one).
     push_backoff_until: std::sync::Mutex<Option<tokio::time::Instant>>,
     /// Glossary terms sent with every new connection (never logged).
@@ -628,21 +635,81 @@ impl Inner {
         }
     }
 
+    /// After a successful commit of `pcm`: a capped speech is finished now,
+    /// and a held line streams (unless `pcm` was that line's own segment: its
+    /// audio is then committed already).
+    async fn after_commit(&self, slot: &mut Option<Connection>, pcm: &[f32]) {
+        let capped = self.capped_speech.swap(0, Ordering::SeqCst);
+        if capped != 0 {
+            self.finished_speech.fetch_max(capped, Ordering::SeqCst);
+        }
+        let Some(held) = lock_held(&self.held).take() else { return };
+        let own = pcm.len() >= held.audio.len() && pcm[..held.audio.len()] == held.audio[..];
+        if own || held.speech <= self.finished_speech.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(conn) = slot.as_mut() else { return };
+        if !conn.streamed.is_empty() {
+            return;
+        }
+        let sent = tokio::time::timeout(PUSH_SEND_TIMEOUT, conn.send_audio_within(&held.audio, false, PUSH_SEND_TIMEOUT))
+            .await
+            .unwrap_or(Err(Failure::Fail(timeout_error())));
+        if sent.is_err() {
+            discard(slot);
+            return;
+        }
+        conn.streamed = held.audio;
+        conn.streamed_speech = held.speech;
+    }
+
+    fn hold(&self, speech: u64, pcm: &[f32]) {
+        lock_held(&self.held).get_or_insert_with(|| HeldLine { speech, audio: Vec::new() }).audio.extend_from_slice(pcm);
+    }
+
     /// Where a forwarder frame goes (called under the session lock).
     fn push_target(
         &self,
         slot: &mut Option<Connection>,
+        follows: u64,
         speech: u64,
         offset: usize,
         len: usize,
     ) -> Result<PushTarget, TranscriptionError> {
         // Closed while waiting for the lock: never reopen.
         self.ensure_open()?;
-        if speech <= self.finished_speech.load(Ordering::SeqCst) {
+        let finished = self.finished_speech.load(Ordering::SeqCst);
+        if speech <= finished {
             return Ok(PushTarget::Skip);
         }
         if slot.as_mut().is_some_and(|conn| !conn.drain_stale()) {
             *slot = None;
+        }
+        // A line already waiting: only its continuation joins it.
+        {
+            let mut held = lock_held(&self.held);
+            if let Some(h) = held.as_ref() {
+                if speech == h.speech {
+                    return Ok(if offset == h.audio.len() && h.audio.len() + len <= MAX_PUSH_SAMPLES {
+                        PushTarget::Wait
+                    } else {
+                        PushTarget::Skip
+                    });
+                }
+                if speech > h.speech {
+                    // A newer speech: the waiting line is over.
+                    *held = None;
+                }
+            }
+        }
+        // The start of a speech while an earlier one still awaits its commit: wait
+        // for that commit (streaming now would be skipped, or would take the socket
+        // that commit discards). Earlier = the line this one continues after a
+        // forced split, or the speech whose streamed audio is on the socket.
+        let earlier_pending = (follows > finished)
+            || slot.as_ref().is_some_and(|c| !c.streamed.is_empty() && c.streamed_speech < speech);
+        if offset == 0 && earlier_pending && len <= MAX_PUSH_SAMPLES {
+            return Ok(PushTarget::Wait);
         }
         let expected = match slot.as_ref() {
             Some(conn) if !conn.streamed.is_empty() => {
@@ -663,6 +730,7 @@ impl Inner {
                 // the line and retire the socket now; the commit starts clean.
                 perf_debug!("elevenlabs live: speech past the streaming cap; partials stop until its final");
                 if let Some(conn) = slot.take() {
+                    self.capped_speech.store(conn.streamed_speech, Ordering::SeqCst);
                     conn.retire(&self.partials);
                 }
             }
@@ -708,10 +776,22 @@ impl Inner {
     }
 }
 
+/// Frames of a line waiting for the commit of the line before it.
+struct HeldLine {
+    speech: u64,
+    audio: Vec<f32>,
+}
+
+fn lock_held(m: &std::sync::Mutex<Option<HeldLine>>) -> std::sync::MutexGuard<'_, Option<HeldLine>> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// What `push_frames` does with a frame.
 enum PushTarget {
     /// Ignore it (not the continuation of the streamed speech, over the cap, committed).
     Skip,
+    /// Hold it until the earlier speech is committed (see `Inner::held`).
+    Wait,
     /// Send it on the open socket.
     Open,
     /// It starts a speech and no socket is open: connect first.
@@ -770,6 +850,8 @@ impl ScribeLiveSession {
                 conn: Mutex::new(None),
                 partials,
                 finished_speech: AtomicU64::new(0),
+                capped_speech: AtomicU64::new(0),
+                held: std::sync::Mutex::new(None),
                 push_backoff_until: std::sync::Mutex::new(None),
                 keyterms: std::sync::Mutex::new(Vec::new()),
                 keyterms_refused: AtomicBool::new(false),
@@ -837,13 +919,16 @@ impl ScribeLiveSession {
                 }
             }
         }
+        inner.after_commit(&mut slot, pcm16k).await;
         Ok(texts.join(" "))
     }
 
     /// Stream audio of speech `speech` without committing (partials only; the
     /// commit comes with that speech's `transcribe_segment`). Frames are taken
     /// only in order from the speech start, one uncommitted speech at a time,
-    /// up to `MAX_PUSH_SAMPLES`; anything else is ignored (its words then come
+    /// up to `MAX_PUSH_SAMPLES`; the start of a later speech while an earlier one
+    /// awaits its commit is held and streamed right after that commit (see
+    /// `push_frames_after`); anything else is ignored (its words then come
     /// with the commit alone). A frame that continues nothing never opens a socket.
     ///
     /// Never waits on the network while holding the session lock for long: a
@@ -851,6 +936,19 @@ impl ScribeLiveSession {
     /// failure), and sends under it have a short timeout, so a commit queued
     /// behind the forwarder is delayed by at most `PUSH_SEND_TIMEOUT`.
     pub async fn push_frames(&self, speech: u64, offset: usize, pcm16k: &[f32]) -> Result<(), TranscriptionError> {
+        self.push_frames_after(0, speech, offset, pcm16k).await
+    }
+
+    /// `push_frames` for a line that continues line `follows` after a forced
+    /// split (maximum sentence length; 0: none). Its frames wait until that line
+    /// is committed, then stream, so the new line gets its partials.
+    pub async fn push_frames_after(
+        &self,
+        follows: u64,
+        speech: u64,
+        offset: usize,
+        pcm16k: &[f32],
+    ) -> Result<(), TranscriptionError> {
         let inner = &self.inner;
         inner.ensure_open()?;
         if pcm16k.is_empty() {
@@ -858,8 +956,12 @@ impl ScribeLiveSession {
         }
         {
             let mut slot = inner.conn.lock().await;
-            match inner.push_target(&mut slot, speech, offset, pcm16k.len())? {
+            match inner.push_target(&mut slot, follows, speech, offset, pcm16k.len())? {
                 PushTarget::Skip => return Ok(()),
+                PushTarget::Wait => {
+                    inner.hold(speech, pcm16k);
+                    return Ok(());
+                }
                 PushTarget::Open => return inner.push_on_open(&mut slot, speech, pcm16k).await,
                 PushTarget::Connect => {}
             }
@@ -877,8 +979,13 @@ impl ScribeLiveSession {
         };
         let mut slot = inner.conn.lock().await;
         // Closed, committed or replaced meanwhile: this socket is not needed.
-        if !matches!(inner.push_target(&mut slot, speech, offset, pcm16k.len())?, PushTarget::Connect) {
-            return Ok(());
+        match inner.push_target(&mut slot, follows, speech, offset, pcm16k.len())? {
+            PushTarget::Connect => {}
+            PushTarget::Wait => {
+                inner.hold(speech, pcm16k);
+                return Ok(());
+            }
+            PushTarget::Skip | PushTarget::Open => return Ok(()),
         }
         *slot = Some(conn);
         inner.push_on_open(&mut slot, speech, pcm16k).await
@@ -1597,6 +1704,106 @@ mod tests {
         assert_eq!(mock.accepted(), 1);
     }
 
+    /// A forced split (maximum sentence length) emits the next line's first
+    /// frames before the previous line's segment is committed. They wait and
+    /// stream right after that commit, so the new line gets its partials and no
+    /// audio is sent twice.
+    #[tokio::test]
+    async fn next_speech_frames_wait_for_the_previous_commit() {
+        let mock = Mock::start(vec![Script::Normal], "seg").await;
+        let s = session(&mock);
+        let first = ramp(1, 24_000);
+        let next = ramp(2, 30_000);
+        s.push_frames(1, 0, &first[..8_000]).await.unwrap();
+        // The split: the next line's frames arrive before the first line's commit.
+        s.push_frames_after(1, 2, 0, &next[..4_000]).await.unwrap();
+        s.push_frames_after(1, 2, 4_000, &next[4_000..8_000]).await.unwrap();
+        settle().await;
+        assert_eq!(mock.commit_flags(0), vec![false], "nothing of the next line goes before the commit");
+
+        assert_eq!(s.transcribe_segment(&first).await.unwrap(), "seg1");
+        settle().await;
+        assert_eq!(mock.commit_flags(0), vec![false, true, false], "the waiting frames follow the commit");
+        assert_eq!(decoded_total(&mock, 0), (24_000 + 8_000) * 2);
+
+        s.push_frames_after(1, 2, 8_000, &next[8_000..12_000]).await.unwrap();
+        assert_eq!(s.transcribe_segment(&next).await.unwrap(), "seg2");
+        assert_eq!(decoded_total(&mock, 0), (24_000 + 30_000) * 2, "no audio sent twice");
+        // The 18 000 unsent samples go as two <= 1 s messages, the last one committing.
+        assert_eq!(mock.commit_flags(0), vec![false, true, false, false, false, true]);
+        assert_eq!(mock.accepted(), 1);
+    }
+
+    /// The previous line streamed nothing (a dropped frame, a back-off): the
+    /// next line still waits for its commit instead of taking the socket (which
+    /// that commit would then discard, with the new line's partials).
+    #[tokio::test]
+    async fn continuation_waits_when_the_previous_line_streamed_nothing() {
+        let mock = Mock::start(vec![Script::Normal], "seg").await;
+        let s = session(&mock);
+        let first = ramp(1, 24_000);
+        let next = ramp(2, 12_000);
+        s.push_frames_after(1, 2, 0, &next[..4_000]).await.unwrap();
+        settle().await;
+        assert_eq!(mock.accepted(), 0, "no socket for a line that must wait");
+
+        assert_eq!(s.transcribe_segment(&first).await.unwrap(), "seg1");
+        settle().await;
+        assert_eq!(mock.commit_flags(0), vec![false, true, false]);
+        s.push_frames_after(1, 2, 4_000, &next[4_000..8_000]).await.unwrap();
+        assert_eq!(s.transcribe_segment(&next).await.unwrap(), "seg2");
+        assert_eq!(mock.accepted(), 1, "one socket for both lines");
+        assert_eq!(decoded_total(&mock, 0), (24_000 + 12_000) * 2, "no audio sent twice");
+        assert_eq!(mock.commit_flags(0), vec![false, true, false, false, true]);
+    }
+
+    /// A line longer than the streaming cap (limits of 30 or 60 s) has its
+    /// socket retired; the next line waits for that line's commit, or streams
+    /// at once when the commit came first.
+    #[tokio::test]
+    async fn continuation_after_a_capped_line() {
+        let mock = Mock::start(vec![], "seg").await;
+        let s = session(&mock);
+        let push_capped = |speech: u64, seg: Vec<f32>| {
+            let s = s.clone();
+            async move {
+                let mut offset = 0;
+                for frame in seg.chunks(SAMPLE_RATE) {
+                    s.push_frames(speech, offset, frame).await.unwrap();
+                    offset += frame.len();
+                }
+            }
+        };
+        // Frames of the next line before the capped line's commit.
+        let long = ramp(1, 22 * SAMPLE_RATE);
+        push_capped(1, long.clone()).await;
+        mock.wait_client_close(0).await;
+        let next = ramp(2, 12_000);
+        s.push_frames_after(1, 2, 0, &next[..4_000]).await.unwrap();
+        settle().await;
+        assert_eq!(mock.accepted(), 1, "no socket for a line that must wait");
+        assert_eq!(s.transcribe_segment(&long).await.unwrap(), "seg1");
+        settle().await;
+        assert_eq!(decoded_total(&mock, 1), (long.len() + 4_000) * 2, "the waiting frames follow the commit");
+        s.push_frames_after(1, 2, 4_000, &next[4_000..8_000]).await.unwrap();
+        assert_eq!(s.transcribe_segment(&next).await.unwrap(), "seg2");
+        assert_eq!(decoded_total(&mock, 1), (long.len() + next.len()) * 2, "no audio sent twice");
+        assert_eq!(mock.accepted(), 2);
+
+        // The capped line's commit before the next line's frames: they stream at once.
+        let long = ramp(3, 22 * SAMPLE_RATE);
+        push_capped(3, long.clone()).await;
+        mock.wait_client_close(1).await;
+        assert_eq!(s.transcribe_segment(&long).await.unwrap(), "seg3");
+        let before = decoded_total(&mock, 2);
+        let next = ramp(4, 8_000);
+        s.push_frames_after(3, 4, 0, &next[..4_000]).await.unwrap();
+        settle().await;
+        assert_eq!(decoded_total(&mock, 2), before + 4_000 * 2, "streamed at once");
+        assert_eq!(s.transcribe_segment(&next).await.unwrap(), "seg4");
+        assert_eq!(decoded_total(&mock, 2), before + 8_000 * 2);
+    }
+
     #[tokio::test]
     async fn frames_that_are_not_the_segment_prefix_are_discarded_with_the_socket() {
         let mock = Mock::start(vec![Script::Normal, Script::Normal], "seg").await;
@@ -1832,7 +2039,7 @@ mod tests {
         let (_provider, engine) = scribe_engine(&mock);
         slot.set(LiveState::On { selection: scribe_selection(), engine }, 0.0).await;
         assert!(slot.tap().is_active());
-        slot.tap().offer(LiveSpeechFrame { speech: 1, offset: 0, samples: ramp(1, 8_000) });
+        slot.tap().offer(LiveSpeechFrame { speech: 1, offset: 0, samples: ramp(1, 8_000), follows: 0 });
         for _ in 0..200 {
             if shown.lock().unwrap().iter().any(|t| t == "partial1") {
                 break;
@@ -1896,7 +2103,7 @@ mod tests {
         settle().await;
 
         let seg = ramp(1, 24_000);
-        slot.tap().offer(LiveSpeechFrame { speech: 1, offset: 0, samples: seg[..16_000].to_vec() });
+        slot.tap().offer(LiveSpeechFrame { speech: 1, offset: 0, samples: seg[..16_000].to_vec(), follows: 0 });
         let mut seen: Vec<(String, serde_json::Value)> = Vec::new();
         type Events = tokio::sync::mpsc::UnboundedReceiver<(String, serde_json::Value)>;
         async fn wait_for(events: &mut Events, seen: &mut Vec<(String, serde_json::Value)>, name: &str) {
@@ -1980,7 +2187,7 @@ mod tests {
         settle().await;
 
         let seg = ramp(1, 16_000);
-        slot.tap().offer(LiveSpeechFrame { speech: 1, offset: 0, samples: seg[..8_000].to_vec() });
+        slot.tap().offer(LiveSpeechFrame { speech: 1, offset: 0, samples: seg[..8_000].to_vec(), follows: 0 });
         wait_until("the streamed frame", || mock.received.lock().unwrap().first().map_or(0, |m| m.len()) == 1).await;
         assert!(slot.tap().is_active());
         chunk_tx

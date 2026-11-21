@@ -960,6 +960,8 @@ pub fn run() {
             audio::transcription::engine_selection::commands::get_engine_settings,
             audio::transcription::engine_selection::commands::save_engine_settings,
             audio::transcription::engine_selection::commands::set_cloud_consent,
+            audio::sentence_limit::commands::get_max_sentence_seconds,
+            audio::sentence_limit::commands::save_max_sentence_seconds,
             audio::transcription::cloud::commands::get_transcript_api_key_presence,
             audio::transcription::cloud::commands::save_transcription_api_key,
             audio::transcription::cloud::commands::test_transcription_api_key,

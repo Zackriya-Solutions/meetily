@@ -143,8 +143,8 @@ pub struct ScribeStt(pub ScribeLiveSession);
 
 #[async_trait]
 impl SpeakStt for ScribeStt {
-    async fn push_frames(&self, speech: u64, offset: usize, pcm16k: &[f32]) {
-        let _ = self.0.push_frames(speech, offset, pcm16k).await;
+    async fn push_frames(&self, f: &crate::audio::vad::LiveSpeechFrame) {
+        let _ = self.0.push_frames_after(f.follows, f.speech, f.offset, &f.samples).await;
     }
     async fn transcribe(&self, pcm16k: &[f32]) -> Result<String, String> {
         self.0.transcribe_segment(pcm16k).await.map_err(|_| "Speech recognition failed.".to_string())
@@ -218,6 +218,7 @@ async fn build_running<R: Runtime>(
     let state = app.try_state::<crate::state::AppState>().ok_or("The app is still starting.")?;
     let pool = state.db_manager.pool().clone();
     let s = settings::load_speak_settings(&pool).await?;
+    crate::audio::sentence_limit::refresh_from_db(&pool).await;
     if !s.enabled {
         // Shortcuts are registered only while the feature is enabled; so is the session.
         return Err("Turn on speak translated in the settings first.".to_string());

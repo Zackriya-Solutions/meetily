@@ -28,6 +28,23 @@ pub(crate) const POST_SPEECH_PAD_MS: u32 = 400;
 /// Smallest teed frame (fewer, larger frames through the bounded channel).
 const LIVE_TAP_MIN_FRAME_SAMPLES: usize = VAD_SAMPLE_RATE as usize / 10; // 100 ms
 
+/// Forced splits (maximum sentence length) cut at the quietest 30 ms frame of
+/// the last `SPLIT_LOOKBACK_MS` before the limit.
+pub(crate) const SPLIT_LOOKBACK_MS: u32 = 2000;
+const SPLIT_LOOKBACK_SAMPLES: usize = (VAD_SAMPLE_RATE * SPLIT_LOOKBACK_MS / 1000) as usize;
+/// A look-back frame counts as quiet when its RMS is at most this share of the
+/// look-back's mean frame RMS; with none, the cut is a hard cut at the limit.
+const QUIET_FRAME_RATIO: f32 = 0.5;
+
+/// Shortest speech silero turns into a segment (`min_speech_time`). After a
+/// forced split, a rest with less speech than this (only the tail of the speech
+/// and the post-speech pad) is not a line of its own.
+const MIN_SPEECH_MS: u32 = 250;
+/// A line after a forced split is teed only once it is longer than any such
+/// rest could be (so the STT never streams a line that is then dropped).
+const CONTINUATION_TEE_MIN_SAMPLES: usize =
+    (VAD_SAMPLE_RATE * (MIN_SPEECH_MS + POST_SPEECH_PAD_MS) / 1000) as usize;
+
 /// Speech numbers for the live tap, unique in the process (a session never
 /// sees a number twice, even across VAD processors).
 static NEXT_LIVE_SPEECH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -35,12 +52,15 @@ static NEXT_LIVE_SPEECH: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// Speech audio teed while the speech is still going (for live partials).
 /// `speech` numbers the speech bursts (increasing, process-wide); within one
 /// speech, frames are contiguous from `offset` 0 and are a strict prefix of
-/// the segment that speech becomes.
+/// the segment that speech becomes. `follows` is the speech this one continues
+/// after a forced split (maximum sentence length), else 0: the STT holds its
+/// frames until that line is committed.
 #[derive(Debug, Clone)]
 pub struct LiveSpeechFrame {
     pub speech: u64,
     pub offset: usize,
     pub samples: Vec<f32>,
+    pub follows: u64,
 }
 
 /// Processes audio in 30ms chunks but returns complete speech segments
@@ -58,8 +78,20 @@ pub struct ContinuousVadProcessor {
     large_speech_buffer_warned: bool,
     live_tap: bool,
     live_speech: u64,
+    /// The live speech the current one continues after a forced split (0: none).
+    live_follows: u64,
     live_sent: usize,
     live_frames: Vec<LiveSpeechFrame>,
+    /// Maximum sentence length in samples (0 = no limit), as last set; it is
+    /// latched into `active_max_samples` when a line starts (see `set_max_segment_ms`).
+    max_segment_samples: usize,
+    active_max_samples: usize,
+    /// Silence that ends a speech (silero's redemption time), in samples.
+    redemption_samples: usize,
+    /// Samples of silero's current speech already emitted by forced splits.
+    /// Silero keeps the whole speech until it ends; each split emits
+    /// `[emitted..cut]` of it and the line in progress is `[emitted..]`.
+    emitted: usize,
 }
 
 impl ContinuousVadProcessor {
@@ -79,8 +111,9 @@ impl ContinuousVadProcessor {
         // Use the caller's redemption time without additional capping. The batch
         // paths (`import.rs`, `retranscription.rs`) pass 2000ms to bridge natural
         // pauses; the live path (`pipeline.rs`) passes 500ms to reduce pause-induced
-        // latency. A qualifying silence is still required; bounded uninterrupted-
-        // speech delivery is tracked in #756.
+        // latency. Without a qualifying silence a segment ends only at the
+        // maximum sentence length (`set_max_segment_ms`), which only the live
+        // paths set.
         config.redemption_time = Duration::from_millis(redemption_time_ms as u64);
         config.pre_speech_pad = Duration::from_millis(300);   // Pre-speech padding for context
         config.post_speech_pad = Duration::from_millis(POST_SPEECH_PAD_MS as u64);  // Increased: more context at end
@@ -88,7 +121,7 @@ impl ContinuousVadProcessor {
         // CRITICAL FIX: Increased min_speech_time to prevent tiny 40ms fragments
         // Previous: 100ms allowed too-short segments that Whisper rejects
         // New: 250ms ensures segments are substantial enough for Whisper (>100ms requirement)
-        config.min_speech_time = Duration::from_millis(250);  // Prevent tiny fragments
+        config.min_speech_time = Duration::from_millis(MIN_SPEECH_MS as u64);  // Prevent tiny fragments
 
         debug!("Creating VAD session with: sample_rate={}Hz, redemption={}ms, min_speech={}ms, input_rate={}Hz",
                VAD_SAMPLE_RATE, redemption_time_ms, 250, input_sample_rate);
@@ -116,8 +149,13 @@ impl ContinuousVadProcessor {
             large_speech_buffer_warned: false,
             live_tap: false,
             live_speech: 0,
+            live_follows: 0,
             live_sent: 0,
             live_frames: Vec::new(),
+            max_segment_samples: 0,
+            active_max_samples: 0,
+            redemption_samples: (VAD_SAMPLE_RATE as u64 * redemption_time_ms as u64 / 1000) as usize,
+            emitted: 0,
         })
     }
 
@@ -156,6 +194,28 @@ impl ContinuousVadProcessor {
         }
     }
 
+    /// Maximum sentence length: uninterrupted speech is split into lines of at
+    /// most `ms` (0 = no limit, the default; the batch paths never set one).
+    /// A change applies from the next line: the line in progress keeps the
+    /// limit it started with.
+    ///
+    /// How a split works: silero owns the speech buffer until the speech ends,
+    /// so a split never touches it. It emits `[emitted..cut]` of silero's
+    /// current speech as a complete segment and advances `emitted`; the next
+    /// split, the speech end or the flush emits only from `emitted` on. Every
+    /// sample of the speech lands in exactly one line. The cut is the middle of
+    /// the quietest 30 ms frame in the last 2 s before the limit (a hard cut at
+    /// the limit when no frame there is clearly quieter). When the limit comes
+    /// in a silence (the speech may be ending), the split waits for the speech
+    /// end, so a line can end up to that silence + the post-speech pad past the
+    /// limit instead of leaving a line of silence alone. The live tap starts a
+    /// new speech number at the cut, so the STT commits the first line and
+    /// streams the rest as a new one; while a split is pending it holds back
+    /// the look-back window, so teed audio never passes the cut.
+    pub fn set_max_segment_ms(&mut self, ms: u32) {
+        self.max_segment_samples = (VAD_SAMPLE_RATE as u64 * ms as u64 / 1000) as usize;
+    }
+
     /// Frames teed since the last call.
     pub fn take_live_frames(&mut self) -> Vec<LiveSpeechFrame> {
         std::mem::take(&mut self.live_frames)
@@ -163,17 +223,92 @@ impl ContinuousVadProcessor {
 
     /// While in speech, silero's current speech is the segment-to-be from its
     /// (padded) start; tee what is new of it, minus the hold-back.
+    /// Offsets are relative to the line in progress (`emitted` on).
     fn tee_live_speech(&mut self) {
         let current = self.session.get_current_speech();
-        let ready = current.len().saturating_sub(LIVE_TAP_HOLDBACK_SAMPLES);
+        let line = current.get(self.emitted..).unwrap_or(&[]);
+        let mut ready = line.len().saturating_sub(LIVE_TAP_HOLDBACK_SAMPLES);
+        if self.active_max_samples > 0 {
+            // Never tee into the look-back window: the cut may land anywhere in it.
+            ready = ready.min(self.active_max_samples.saturating_sub(SPLIT_LOOKBACK_SAMPLES));
+        }
+        if self.live_follows != 0 && self.live_sent == 0 && line.len() < CONTINUATION_TEE_MIN_SAMPLES {
+            // A line after a split that may still turn out to be the speech's tail.
+            return;
+        }
         if ready >= self.live_sent + LIVE_TAP_MIN_FRAME_SAMPLES {
             self.live_frames.push(LiveSpeechFrame {
                 speech: self.live_speech,
                 offset: self.live_sent,
-                samples: current[self.live_sent..ready].to_vec(),
+                samples: line[self.live_sent..ready].to_vec(),
+                follows: self.live_follows,
             });
             self.live_sent = ready;
         }
+    }
+
+    /// Where to cut a line of `line.len() >= max` samples: the middle of the
+    /// quietest 30 ms frame of the look-back before `max`, or `max` itself when
+    /// no frame there is clearly quieter than the rest.
+    fn split_point(line: &[f32], max: usize, frame: usize) -> usize {
+        let from = max.saturating_sub(SPLIT_LOOKBACK_SAMPLES);
+        let rms: Vec<(usize, f32)> = line[from..max]
+            .chunks_exact(frame)
+            .enumerate()
+            .map(|(i, f)| (from + i * frame, (f.iter().map(|x| x * x).sum::<f32>() / f.len() as f32).sqrt()))
+            .collect();
+        if rms.is_empty() {
+            return max;
+        }
+        let mean = rms.iter().map(|(_, r)| r).sum::<f32>() / rms.len() as f32;
+        let (start, quietest) = rms
+            .iter()
+            .copied()
+            .fold((max, f32::INFINITY), |best, cur| if cur.1 < best.1 { cur } else { best });
+        if quietest <= mean * QUIET_FRAME_RATIO {
+            start + frame / 2
+        } else {
+            max
+        }
+    }
+
+    /// Emit the line in progress as a segment once it reaches the limit.
+    fn split_if_due(&mut self) {
+        let max = self.active_max_samples;
+        if max == 0 {
+            return;
+        }
+        let current = self.session.get_current_speech();
+        let Some(line) = current.get(self.emitted..) else { return };
+        if line.len() < max {
+            return;
+        }
+        // In a silence that may be the end of the speech: wait for silero to end
+        // it (a split now would leave a line of silence alone). If the speech
+        // goes on instead, the split comes then, cut within the same look-back.
+        if self.session.current_silence_samples() > 0 && line.len() < max + self.redemption_samples {
+            return;
+        }
+        let cut = Self::split_point(line, max, self.chunk_size);
+        let start_ms = Self::sample_ms(self.speech_start_sample + self.emitted);
+        let segment = SpeechSegment {
+            samples: line[..cut].to_vec(),
+            start_timestamp_ms: start_ms,
+            end_timestamp_ms: start_ms + Self::sample_ms(cut),
+            confidence: 0.9,
+        };
+        perf_debug!("VAD: maximum sentence length reached, split after {} samples", cut);
+        self.speech_segments.push_back(segment);
+        self.emitted += cut;
+        // The rest is a new line: a new live speech, and the current limit.
+        self.live_follows = self.live_speech;
+        self.live_speech = NEXT_LIVE_SPEECH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.live_sent = 0;
+        self.active_max_samples = self.max_segment_samples;
+    }
+
+    fn sample_ms(samples: usize) -> f64 {
+        samples as f64 * 1000.0 / VAD_SAMPLE_RATE as f64
     }
 
     /// Improved resampling from input sample rate to 16kHz with anti-aliasing
@@ -268,24 +403,29 @@ impl ContinuousVadProcessor {
                     real_sample_count
                 ));
             }
-            let samples = active_speech[..real_sample_count].to_vec();
-            let start_ms =
-                (self.speech_start_sample as f64 / VAD_SAMPLE_RATE as f64) * 1000.0;
-            let end_ms = (real_end_sample as f64 / VAD_SAMPLE_RATE as f64) * 1000.0;
+            // Only what no forced split emitted yet.
+            if self.emitted < real_sample_count {
+                let samples = active_speech[self.emitted..real_sample_count].to_vec();
+                let start_ms = Self::sample_ms(self.speech_start_sample + self.emitted);
+                let end_ms = Self::sample_ms(real_end_sample);
 
-            debug!("VAD flush: Force-ending speech - start={}ms, end={}ms, duration={}ms, samples={}",
-                  start_ms, end_ms, end_ms - start_ms, samples.len());
+                debug!("VAD flush: Force-ending speech - start={}ms, end={}ms, duration={}ms, samples={}",
+                      start_ms, end_ms, end_ms - start_ms, samples.len());
 
-            let segment = SpeechSegment {
-                samples,
-                start_timestamp_ms: start_ms,
-                end_timestamp_ms: end_ms,
-                confidence: 0.8, // Estimated confidence for forced end
-            };
+                let segment = SpeechSegment {
+                    samples,
+                    start_timestamp_ms: start_ms,
+                    end_timestamp_ms: end_ms,
+                    confidence: 0.8, // Estimated confidence for forced end
+                };
 
-            self.speech_segments.push_back(segment);
+                self.speech_segments.push_back(segment);
+            }
             self.current_speech.clear();
             self.in_speech = false;
+            // Silero may still end this speech later (audio after a flush): only
+            // what comes after the flushed end is new then.
+            self.emitted = self.emitted.max(real_sample_count);
         }
 
         // Extract all remaining segments
@@ -328,7 +468,10 @@ impl ContinuousVadProcessor {
                     self.speech_start_sample = timestamp_ms * VAD_SAMPLE_RATE as usize / 1000;
                     self.current_speech.clear();
                     self.live_speech = NEXT_LIVE_SPEECH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.live_follows = 0;
                     self.live_sent = 0;
+                    self.emitted = 0;
+                    self.active_max_samples = self.max_segment_samples;
                 }
                 VadTransition::SpeechEnd { start_timestamp_ms, end_timestamp_ms, samples } => {
                     // Only log if we were previously in speech state
@@ -344,11 +487,25 @@ impl ContinuousVadProcessor {
                     } else {
                         self.current_speech.clone()
                     };
+                    // After forced splits only the rest of the speech is new (it can be
+                    // empty when the last cut fell in the trailing silence).
+                    let emitted = std::mem::take(&mut self.emitted);
+                    let remainder_start_ms = start_timestamp_ms as f64 + Self::sample_ms(emitted);
+                    // After a split, a rest with less than `MIN_SPEECH_MS` of speech
+                    // before the post-speech pad is the speech's tail (silero ends
+                    // speech a little after it fades): no line of its own.
+                    let speech_end_ms = end_timestamp_ms.saturating_sub(POST_SPEECH_PAD_MS as usize) as f64;
+                    let tail_only = emitted > 0 && speech_end_ms - remainder_start_ms < MIN_SPEECH_MS as f64;
+                    let speech_samples = if tail_only {
+                        Vec::new()
+                    } else {
+                        speech_samples.get(emitted..).map(<[f32]>::to_vec).unwrap_or_default()
+                    };
 
                     if !speech_samples.is_empty() {
                         let segment = SpeechSegment {
                             samples: speech_samples,
-                            start_timestamp_ms: start_timestamp_ms as f64,
+                            start_timestamp_ms: remainder_start_ms,
                             end_timestamp_ms: end_timestamp_ms as f64,
                             confidence: 0.9, // VAD confidence
                         };
@@ -366,6 +523,7 @@ impl ContinuousVadProcessor {
         // Accumulate speech if we're currently in a speech state
         if self.in_speech {
             self.current_speech.extend_from_slice(chunk);
+            self.split_if_due();
             if self.live_tap {
                 self.tee_live_speech();
             }
@@ -722,6 +880,239 @@ mod tests {
             assert!(duration_ms >= 200.0, "Segment {} too short: {:.0}ms", i, duration_ms);
         }
     }
+
+    // ---- Maximum sentence length (forced splits of uninterrupted speech) ----
+
+    /// Voiced, vowel-like audio that silero keeps as ONE speech for as long as it
+    /// runs (harmonics of a wandering pitch under a moving formant, with a 4 Hz
+    /// syllable envelope whose troughs are quieter 30 ms frames).
+    fn continuous_speech(seconds: f32) -> Vec<f32> {
+        let n = (seconds * VAD_SAMPLE_RATE as f32) as usize;
+        let mut out = Vec::with_capacity(n);
+        let mut phase = 0.0f32;
+        let tau = 2.0 * std::f32::consts::PI;
+        for i in 0..n {
+            let t = i as f32 / VAD_SAMPLE_RATE as f32;
+            let syllable = 0.55 + 0.45 * (tau * 4.0 * t).sin();
+            let f0 = 120.0 + 30.0 * (tau * 0.7 * t).sin() + 15.0 * (tau * 3.1 * t).sin();
+            phase += f0 / VAD_SAMPLE_RATE as f32;
+            if phase >= 1.0 {
+                phase -= 1.0;
+            }
+            let formant = 500.0 + 300.0 * (tau * 2.0 * t).sin();
+            let mut v = 0.0;
+            for k in 1..25 {
+                let fk = f0 * k as f32;
+                let w = 1.0 / (1.0 + ((fk - formant) / 200.0).powi(2)) + 0.3 / k as f32;
+                v += w * (tau * phase * k as f32).sin();
+            }
+            out.push(0.08 * syllable * v);
+        }
+        out
+    }
+
+    /// 1 s of silence, `speech_s` of continuous speech, 2 s of silence.
+    fn long_talk(speech_s: f32) -> Vec<f32> {
+        let mut audio = vec![0.0f32; VAD_SAMPLE_RATE as usize];
+        audio.extend(continuous_speech(speech_s));
+        audio.extend(vec![0.0f32; 2 * VAD_SAMPLE_RATE as usize]);
+        audio
+    }
+
+    /// Feeds `audio` in 50 ms windows (like the pipeline's mixer), calling
+    /// `before_window(index, processor)` first; returns every segment (flush included).
+    fn run_vad(
+        audio: &[f32],
+        limit_ms: u32,
+        tap: bool,
+        mut before_window: impl FnMut(usize, &mut ContinuousVadProcessor),
+    ) -> (Vec<SpeechSegment>, Vec<LiveSpeechFrame>) {
+        let mut processor = ContinuousVadProcessor::new(16000, 500).expect("processor");
+        processor.set_max_segment_ms(limit_ms);
+        processor.set_live_tap(tap);
+        let mut segments = Vec::new();
+        let mut frames = Vec::new();
+        for (i, window) in audio.chunks(800).enumerate() {
+            before_window(i, &mut processor);
+            segments.extend(processor.process_audio(window).expect("process"));
+            frames.extend(processor.take_live_frames());
+        }
+        segments.extend(processor.flush().expect("flush"));
+        (segments, frames)
+    }
+
+    fn spans(segments: &[SpeechSegment]) -> Vec<(f64, f64)> {
+        segments.iter().map(|s| (s.start_timestamp_ms, s.end_timestamp_ms)).collect()
+    }
+
+    fn ms_of(samples: usize) -> f64 {
+        samples as f64 * 1000.0 / VAD_SAMPLE_RATE as f64
+    }
+
+    /// Precondition for every split test: without a limit the fixture is one
+    /// segment of the whole talk (else the split tests prove nothing).
+    fn unlimited_segment(audio: &[f32]) -> SpeechSegment {
+        let (segments, _) = run_vad(audio, 0, false, |_, _| {});
+        assert_eq!(segments.len(), 1, "fixture must be one speech without a limit: {:?}", spans(&segments));
+        segments.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn splits_uninterrupted_speech_at_limit() {
+        let audio = long_talk(65.0);
+        let whole = unlimited_segment(&audio);
+        assert!(ms_of(whole.samples.len()) > 64_000.0, "fixture speech too short: {:?}", spans(&[whole]));
+
+        let mut processor = ContinuousVadProcessor::new(16000, 500).expect("processor");
+        processor.set_max_segment_ms(20_000);
+        let mut segments = Vec::new();
+        let mut first_at_ms = None;
+        for (i, window) in audio.chunks(800).enumerate() {
+            let out = processor.process_audio(window).expect("process");
+            if first_at_ms.is_none() && !out.is_empty() {
+                first_at_ms = Some((i + 1) as f64 * 50.0);
+            }
+            segments.extend(out);
+        }
+        segments.extend(processor.flush().expect("flush"));
+
+        assert!(
+            (3..=4).contains(&segments.len()),
+            "65 s at a 20 s limit gives three or four lines: {:?}",
+            spans(&segments)
+        );
+        // The first line comes out while the talk goes on, right at the limit.
+        let first_at_ms = first_at_ms.expect("a segment came out");
+        assert!(first_at_ms < whole.start_timestamp_ms + 20_000.0 + 100.0, "first line at {first_at_ms} ms");
+        for segment in &segments {
+            let len_ms = ms_of(segment.samples.len());
+            assert!(len_ms <= 20_000.0, "line longer than the limit: {len_ms} ms");
+            assert!(
+                (segment.end_timestamp_ms - segment.start_timestamp_ms - len_ms).abs() < 0.001,
+                "timestamps and samples disagree: {:?}",
+                spans(&segments)
+            );
+        }
+        // Forced lines are cut within the last 2 s before the limit.
+        for segment in &segments[..segments.len() - 1] {
+            assert!(ms_of(segment.samples.len()) >= 18_000.0, "cut before the last 2 s: {:?}", spans(&segments));
+        }
+    }
+
+    #[test]
+    fn split_prefers_quiet_frame_in_last_2s() {
+        let mut audio = long_talk(30.0);
+        let whole = unlimited_segment(&audio);
+        let start = (whole.start_timestamp_ms * VAD_SAMPLE_RATE as f64 / 1000.0) as usize;
+        // A 90 ms hush 1.3 s before the limit (inside the last 2 s), short enough
+        // that silero stays in speech.
+        let hush_from = start + 18_700 * 16;
+        let hush_to = hush_from + 90 * 16;
+        audio[hush_from..hush_to].iter_mut().for_each(|s| *s = 0.0);
+        assert_eq!(unlimited_segment(&audio).samples.len(), whole.samples.len());
+
+        let (segments, _) = run_vad(&audio, 20_000, false, |_, _| {});
+        assert!(segments.len() >= 2, "{:?}", spans(&segments));
+        let cut = start + segments[0].samples.len();
+        assert!(
+            (hush_from..hush_to).contains(&cut),
+            "cut at sample {cut}, hush is {hush_from}..{hush_to}: {:?}",
+            spans(&segments)
+        );
+    }
+
+    #[test]
+    fn no_samples_lost_or_duplicated_across_split() {
+        let audio = long_talk(65.0);
+        let whole = unlimited_segment(&audio);
+        let (segments, _) = run_vad(&audio, 20_000, false, |_, _| {});
+        assert!(segments.len() >= 3, "{:?}", spans(&segments));
+        let joined: Vec<f32> = segments.iter().flat_map(|s| s.samples.iter().copied()).collect();
+        assert_eq!(joined.len(), whole.samples.len(), "{:?}", spans(&segments));
+        assert!(joined == whole.samples, "split lines must join back to the unsplit speech exactly");
+        assert_eq!(segments[0].start_timestamp_ms, whole.start_timestamp_ms);
+        for pair in segments.windows(2) {
+            assert!(
+                (pair[0].end_timestamp_ms - pair[1].start_timestamp_ms).abs() < 0.001,
+                "lines must be contiguous: {:?}",
+                spans(&segments)
+            );
+        }
+    }
+
+    #[test]
+    fn live_tap_new_speech_id_after_split() {
+        let audio = long_talk(65.0);
+        let (segments, frames) = run_vad(&audio, 20_000, true, |_, _| {});
+        assert!(segments.len() >= 3, "{:?}", spans(&segments));
+        let mut streamed: std::collections::BTreeMap<u64, Vec<f32>> = Default::default();
+        for frame in &frames {
+            let sent = streamed.entry(frame.speech).or_default();
+            assert_eq!(frame.offset, sent.len(), "frames of one speech are contiguous");
+            sent.extend_from_slice(&frame.samples);
+        }
+        assert_eq!(streamed.len(), segments.len(), "one speech id per line");
+        // Each line after a split says which line it continues (so the STT can
+        // hold its frames until that line is committed); the first follows none.
+        let ids: Vec<u64> = streamed.keys().copied().collect();
+        for frame in &frames {
+            let line = ids.iter().position(|&id| id == frame.speech).unwrap();
+            let expected = if line == 0 { 0 } else { ids[line - 1] };
+            assert_eq!(frame.follows, expected, "line {line} follows the line before it");
+        }
+        for (i, (segment, sent)) in segments.iter().zip(streamed.values()).enumerate() {
+            assert!(!sent.is_empty(), "line {i} streamed nothing");
+            assert!(sent.len() < segment.samples.len(), "line {i}: streamed past its end");
+            assert!(&segment.samples[..sent.len()] == &sent[..], "line {i}: not a prefix");
+        }
+    }
+
+    /// The limit reached in the silence right after the speech (before silero
+    /// ends it) must not produce a line of silence alone.
+    #[test]
+    fn no_silent_tail_line_when_the_limit_lands_after_the_speech() {
+        for speech_s in [19.3f32, 19.5, 19.7] {
+            let audio = long_talk(speech_s);
+            let whole = unlimited_segment(&audio);
+            let (segments, _) = run_vad(&audio, 20_000, false, |_, _| {});
+            let speech_end_ms = 1000.0 + speech_s as f64 * 1000.0;
+            for segment in &segments {
+                assert!(
+                    segment.start_timestamp_ms < speech_end_ms,
+                    "speech {speech_s} s: a line of silence alone: {:?} (whole {:?})",
+                    spans(&segments),
+                    spans(&[whole.clone()])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn limit_change_applies_to_next_segment() {
+        let audio = long_talk(65.0);
+        unlimited_segment(&audio);
+        // 5 s into the talk (window 120 = 6 s), the limit drops to 10 s.
+        let (segments, _) = run_vad(&audio, 20_000, false, |i, p| {
+            if i == 120 {
+                p.set_max_segment_ms(10_000);
+            }
+        });
+        assert!(segments.len() >= 5, "{:?}", spans(&segments));
+        let first = ms_of(segments[0].samples.len());
+        assert!(first > 18_000.0 && first <= 20_000.0, "the line in progress keeps its limit: {:?}", spans(&segments));
+        for segment in &segments[1..] {
+            assert!(ms_of(segment.samples.len()) <= 10_000.0, "the next lines use the new limit: {:?}", spans(&segments));
+        }
+
+        // Off mid-talk: the line in progress still splits, then no more splits.
+        let (segments, _) = run_vad(&audio, 20_000, false, |i, p| {
+            if i == 120 {
+                p.set_max_segment_ms(0);
+            }
+        });
+        assert_eq!(segments.len(), 2, "{:?}", spans(&segments));
+    }
+
     /// Leading silence, then speech that runs to the end of the buffer.
     ///
     /// This is the shape that matters for the flush path: an utterance that begins

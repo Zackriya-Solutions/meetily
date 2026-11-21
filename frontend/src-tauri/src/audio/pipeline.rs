@@ -20,8 +20,9 @@ use super::vad::{ContinuousVadProcessor};
 /// length. The live path cannot: with continuous audio (e.g. a podcast played
 /// as system audio) a 2000ms redemption keeps one VAD segment open
 /// indefinitely, withholds live transcript emission, and overruns the
-/// accumulated-speech-buffer warning threshold. Bounded live segmentation
-/// during continuous speech is tracked separately in #756.
+/// accumulated-speech-buffer warning threshold. Under continuous speech the
+/// live segments are bounded by the maximum sentence length instead
+/// (`sentence_limit`, default 20 s).
 const VAD_REDEMPTION_TIME_MS: u32 = 500;
 
 // Live tap prefix invariant: SpeechEnd fires once the silence passes the
@@ -1047,10 +1048,12 @@ impl AudioPipeline {
         // batch value (2000ms, `import.rs`/`retranscription.rs`) was tried here
         // first, but under continuous system audio it kept a VAD segment open
         // indefinitely and withheld live transcript emission, so live and batch
-        // deliberately diverge. Bounded live segments under continuous speech
-        // are tracked in #756.
-        let vad_processor =
+        // deliberately diverge. Live segments under continuous speech are
+        // bounded by the maximum sentence length (`sentence_limit`).
+        let mut vad_processor =
             ContinuousVadProcessor::new(sample_rate, VAD_REDEMPTION_TIME_MS)?;
+        // Maximum sentence length (live path only; the batch paths set none).
+        vad_processor.set_max_segment_ms(super::sentence_limit::current_ms());
         info!(
             "VAD-driven pipeline: segments dispatched per speech burst (redemption_time={}ms)",
             VAD_REDEMPTION_TIME_MS
@@ -1154,6 +1157,8 @@ impl AudioPipeline {
         // STEP 3: Send mixed audio for transcription (VAD + Whisper)
         let tap_on = self.live_tap.as_ref().is_some_and(|tap| tap.is_active());
         self.vad_processor.set_live_tap(tap_on);
+        // A changed maximum sentence length applies from the next line.
+        self.vad_processor.set_max_segment_ms(super::sentence_limit::current_ms());
         let vad_result = self.vad_processor.process_audio(&mixed_with_gain);
         if let (true, Some(tap)) = (tap_on, &self.live_tap) {
             for frame in self.vad_processor.take_live_frames() {

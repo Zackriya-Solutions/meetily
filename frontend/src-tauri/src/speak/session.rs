@@ -130,7 +130,7 @@ pub struct SpeakSnapshot {
 #[async_trait]
 pub trait SpeakStt: Send + Sync {
     /// Stream speech audio ahead of its commit (lower latency). Best effort.
-    async fn push_frames(&self, _speech: u64, _offset: usize, _pcm16k: &[f32]) {}
+    async fn push_frames(&self, _frame: &crate::audio::vad::LiveSpeechFrame) {}
     /// The committed text of one speech segment (16 kHz mono).
     async fn transcribe(&self, pcm16k: &[f32]) -> Result<String, String>;
     fn close(&self) {}
@@ -495,7 +495,7 @@ async fn stt_worker(
 ) {
     while let Some((event, gen)) = rx.recv().await {
         match event {
-            CaptureEvent::Frame(f) => stt.push_frames(f.speech, f.offset, &f.samples).await,
+            CaptureEvent::Frame(f) => stt.push_frames(&f).await,
             CaptureEvent::Segment(pcm) => {
                 if pcm.len() < MIN_SEGMENT_SAMPLES {
                     continue;
@@ -1288,7 +1288,7 @@ mod tests {
 
     #[async_trait]
     impl SpeakStt for MockStt {
-        async fn push_frames(&self, _s: u64, _o: usize, _pcm: &[f32]) {
+        async fn push_frames(&self, _f: &LiveSpeechFrame) {
             *self.frames.lock().unwrap() += 1;
         }
         async fn transcribe(&self, pcm16k: &[f32]) -> Result<String, String> {
@@ -1997,7 +1997,7 @@ mod tests {
                 }
             }
             if !self.current.is_empty() {
-                frames.push(LiveSpeechFrame { speech: 1, offset: 0, samples: self.current.clone() });
+                frames.push(LiveSpeechFrame { speech: 1, offset: 0, samples: self.current.clone(), follows: 0 });
             }
             (frames, segments)
         }

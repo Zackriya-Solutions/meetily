@@ -785,11 +785,13 @@ fn parse_transcript_enrichment(payload: &str) -> Option<(u64, Vec<crate::transla
 }
 
 /// A new recording: a saved `enrich` level goes back to the last saved non-enrich level
-/// (enrich lasts one recording).
+/// (enrich lasts one recording), and the maximum sentence length is read again.
 async fn reset_enrich_for_new_recording<R: Runtime>(app: &AppHandle<R>) {
     let Some(state) = app.try_state::<crate::state::AppState>() else {
         return;
     };
+    // Read the maximum sentence length the new recording's VAD uses.
+    crate::audio::sentence_limit::refresh_from_db(state.db_manager.pool()).await;
     match crate::translation::enhancement::reset_enrich_for_new_recording(state.db_manager.pool()).await {
         Ok(true) => info!("Enhancement level enrich reset for the new recording"),
         Ok(false) => {}
