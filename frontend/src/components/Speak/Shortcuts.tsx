@@ -1,14 +1,13 @@
 'use client';
 
-import { SPEAK_SHORTCUTS } from '@/lib/speak';
+import { SHORTCUTS_WAIT_NOTE, SPEAK_SHORTCUTS } from '@/lib/speak';
 
+/** `⌥⇧S start / pause · ⌥⏎ send · ⌥⌫ discard`, and when the last two work. */
 export function SpeakShortcuts() {
   return (
     <p className="text-xs text-gray-500">
-      Shortcuts:{' '}
-      {SPEAK_SHORTCUTS.map((s, i) => (
-        <span key={s.keys}>{i > 0 ? ' · ' : ''}<kbd className="rounded bg-gray-100 px-1 font-mono">{s.keys}</kbd> {s.action}</span>
-      ))}
+      {SPEAK_SHORTCUTS.map(s => `${s.keys} ${s.action}`).join(' · ')}
+      <span className="text-gray-400"> — {SHORTCUTS_WAIT_NOTE}</span>
     </p>
   );
 }

@@ -72,6 +72,11 @@ impl Visibility {
         self.recording
     }
 
+    /// A speak translated session runs (the widget can be shown again without a recording).
+    pub fn is_speak(&self) -> bool {
+        self.speak
+    }
+
     pub fn visible(&self) -> bool {
         self.active() && !self.hidden
     }
@@ -524,5 +529,17 @@ mod tests {
         // Already hidden: nothing more to do.
         lc.disabled(&host);
         assert!(host.take().is_empty());
+    }
+
+    #[test]
+    fn visibility_reports_a_speak_session() {
+        let mut v = Visibility::new();
+        assert!(!v.is_speak());
+        v.begin_speak();
+        v.hide();
+        assert!(v.is_speak() && !v.visible() && !v.is_recording(), "hidden with ✕, speak only");
+        assert!(v.show(), "can be shown again for the speak session");
+        v.end_speak();
+        assert!(!v.is_speak());
     }
 }

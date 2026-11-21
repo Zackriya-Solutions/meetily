@@ -10,7 +10,7 @@ pub const WIDGET_LABEL: &str = "recording-widget";
 /// Route of the widget page (static export: `widget.html`).
 pub const WIDGET_ROUTE: &str = "widget";
 /// Upper bound for the auto height (the page sets the height itself).
-pub const MAX_HEIGHT: f64 = 320.0;
+pub const MAX_HEIGHT: f64 = 440.0;
 
 /// Logical-point rectangle on the virtual desktop.
 #[derive(Clone, Copy, Debug, PartialEq)]

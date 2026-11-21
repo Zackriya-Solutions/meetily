@@ -6,7 +6,9 @@ import { SpeakSettings } from '../../src/components/Speak/SpeakSettings';
 import { SpeakWidgetControls } from '../../src/components/Speak/SpeakWidgetControls';
 import { Switch } from '../../src/components/ui/switch';
 import type { SpeakApi, SpeakSettingsData, Utterance } from '../../src/lib/speak';
-import { formatSpeakCost, MEET_SILENT_HINT, speakWidgetStatus } from '../../src/lib/speak';
+import { formatSpeakCost, MEET_SILENT_HINT, speakWidgetStatus, stageLine, SPEAK_EDIT_EVENT, requestCardEdit } from '../../src/lib/speak';
+import { SpeakTypeBox } from '../../src/components/Speak/SpeakTypeBox';
+import { RecordingWidget } from '../../src/components/RecordingWidget/RecordingWidget';
 
 let renderer: ReactTestRenderer | undefined;
 afterEach(async () => { if (renderer) await act(async () => renderer!.unmount()); renderer = undefined; });
@@ -497,3 +499,173 @@ describe('saved spoken lines', () => {
     expect(all()).toBe('Me (translated)');
   });
 });
+
+describe('combined screen feedback', () => {
+  const listening = { state: 'listening', utterances: [], cost: { sttSeconds: 0, ttsChars: 0 } };
+
+  test('type box Send button and Enter both send', async () => {
+    const sent: string[] = [];
+    let release: (ok: boolean) => void = () => {};
+    const onSend = (t: string) => { sent.push(t); return new Promise<boolean>(r => { release = r; }); };
+    await mount(<SpeakTypeBox onSend={onSend} />);
+    const box = () => root().findAll(n => n.type === 'textarea' && n.props['aria-label'] === 'Type to speak')[0];
+    const sendBtn = () => byAria('Send typed text');
+    await act(async () => { box().props.onChange({ target: { value: 'نحتاج نأجّل' } }); });
+    await act(async () => { sendBtn().props.onClick(); });
+    expect(sent).toEqual(['نحتاج نأجّل']);
+    // While the send is in flight, neither Enter nor Send sends it again (N-6).
+    await act(async () => { box().props.onKeyDown({ key: 'Enter', shiftKey: false, preventDefault: () => {}, nativeEvent: {} }); });
+    await act(async () => { sendBtn().props.onClick(); });
+    expect(sent.length).toBe(1);
+    await act(async () => { release(true); });
+    await flush();
+    expect(box().props.value).toBe('');
+    await act(async () => { box().props.onChange({ target: { value: 'ثاني' } }); });
+    await act(async () => { box().props.onKeyDown({ key: 'Enter', shiftKey: false, preventDefault: () => {}, nativeEvent: {} }); });
+    expect(sent).toEqual(['نحتاج نأجّل', 'ثاني']);
+  });
+
+  test('levels and partial events render meters and يسمع line', async () => {
+    const f = fakeApi({ get_speak_state: listening });
+    await mount(<SpeakPanel api={f.api} variant="column" />);
+    const meter = (label: string) => root().findAll(n => n.props?.['data-meter'] === label && typeof n.type === 'string')[0];
+    expect(all()).toContain('Mic');
+    expect(all()).toContain('To Meet');
+    f.fire('speak-levels', { mic: 0.6, out: 0.25 });
+    expect(meter('Mic').props.style.width).toBe('60%');
+    expect(meter('To Meet').props.style.width).toBe('25%');
+    f.fire('speak-partial', { text: 'والإصدار الثاني' });
+    expect(all()).toContain('يسمع: والإصدار الثاني…');
+    f.fire('speak-partial', { text: '' });
+    expect(all()).not.toContain('يسمع:');
+    f.fire('speak-partial', { text: 'كلام' });
+    f.fire('speak-state', { state: 'paused' });
+    expect(all()).not.toContain('يسمع:');
+  });
+
+  test('stage line shows times through Reached Meet', async () => {
+    const stages = { heard: 1000, translated: 1600, sent: 1700, reached: 3000 };
+    expect(stageLine({ status: 'spoken', stages } as any)).toEqual({ text: 'Heard → Translated → Sent → Reached Meet ✓ · 1.9 s', done: true });
+    // The wait for review is not counted.
+    expect(stageLine({ status: 'spoken', stages: { ...stages, sent: 9700, reached: 11000 } } as any)?.text).toBe('Heard → Translated → Sent → Reached Meet ✓ · 1.9 s');
+    expect(stageLine({ status: 'speaking', stages: { ...stages, reached: null } } as any)).toEqual({ text: 'Heard → Translated → Sent → …', done: false });
+    expect(stageLine({ status: 'pending_review', stages: { ...stages, sent: null, reached: null } } as any)).toBeNull();
+    const f = fakeApi({ get_speak_state: listening });
+    await mount(<SpeakPanel api={f.api} variant="column" />);
+    f.fire('speak-utterance', utt(1, { status: 'spoken', stages }));
+    expect(all()).toContain('Heard → Translated → Sent → Reached Meet ✓ · 1.9 s');
+  });
+
+  test('a sentence that may be another participant is flagged on the card', async () => {
+    const f = fakeApi({ get_speak_state: listening });
+    await mount(<SpeakPanel api={f.api} variant="column" />);
+    f.fire('speak-utterance', utt(1, { said: 'could you share', heard: 'could you share', maybeOther: true }));
+    expect(all()).toContain('Maybe another participant');
+    expect(button('✓ Send')).toBeDefined();
+  });
+
+  test('column copy follows the approved mockup', async () => {
+    const f = fakeApi({ get_speak_state: listening });
+    await mount(<SpeakPanel api={f.api} variant="column" />);
+    f.fire('speak-cost', { sttSeconds: 42, ttsChars: 318 });
+    expect(all()).toContain('0:42 sent · 318 characters');
+    expect(all()).toContain('⌥⇧S start / pause · ⌥⏎ send · ⌥⌫ discard');
+    expect(all()).toContain('only while a sentence waits');
+    expect(byAria('Type to speak').props.placeholder).toBe('اكتب جملة بالعربية…');
+  });
+
+  test('re-show widget in speak-only session', async () => {
+    const f = fakeApi({ get_speak_state: listening, is_recording_widget_visible: true });
+    await mount(<SpeakPanel api={f.api} variant="column" />);
+    expect(button('Show widget')).toBeUndefined();
+    f.fire('widget-visibility-changed', { visible: false, recording: false, speak: true });
+    await act(async () => { button('Show widget').props.onClick(); });
+    expect(f.called('show_recording_widget').length).toBe(1);
+    f.fire('widget-visibility-changed', { visible: true, recording: false, speak: true });
+    expect(button('Show widget')).toBeUndefined();
+    // Off: nothing to show.
+    f.fire('widget-visibility-changed', { visible: false, recording: false, speak: false });
+    f.fire('speak-state', { state: 'off' });
+    expect(button('Show widget')).toBeUndefined();
+  });
+
+  test('an edit request from the widget opens that card for editing', async () => {
+    const f = fakeApi({ get_speak_state: { ...listening, utterances: [utt(1), utt(2, { heard: 'second' })] } });
+    requestCardEdit(2);
+    await mount(<SpeakPanel api={f.api} variant="column" />);
+    const arabic = root().findAll(n => n.type === 'textarea' && n.props['aria-label'] === 'Arabic');
+    expect(arabic.length).toBe(1);
+    const editing = root().findAll(n => n.props?.['data-utterance'] === 2 && typeof n.type === 'string')[0];
+    expect(editing.findAll(n => n.type === 'textarea' && n.props['aria-label'] === 'English').length).toBe(1);
+  });
+});
+
+describe('widget review card', () => {
+  const widgetDeps = (f: ReturnType<typeof fakeApi>, log: string[]) => ({
+    getClock: async () => ({ state: 'recording' as const, seconds: 760 }),
+    getSnapshot: async () => ({ lines: [], live_on: true, translation_on: true }),
+    getSettings: async () => ({ widgetEnabled: true, widgetShowTranslation: true }),
+    saveSettings: async () => {},
+    capture: async () => null,
+    hide: async () => { log.push('hide'); },
+    showMain: async () => { log.push('show_main'); },
+    emit: async (event: string, payload?: unknown) => { log.push(`emit:${event}:${JSON.stringify(payload ?? null)}`); },
+    listen: async () => () => {},
+    every: () => () => {},
+    fitHeight: () => {},
+    startResize: () => {},
+    windowHeight: () => 0,
+    onWindowResize: () => () => {},
+    speak: f.api,
+  });
+
+  test('widget shows full card and acts by id', async () => {
+    const f = fakeApi({ get_speak_state: { state: 'listening', utterances: [], cost: { sttSeconds: 0, ttsChars: 0 } } });
+    const log: string[] = [];
+    await mount(<RecordingWidget deps={widgetDeps(f, log)} />);
+    f.fire('speak-utterance', utt(3, { said: 'نحتاج نأجّل', heard: 'We need to postpone', back: 'نحتاج إلى تأجيل' }));
+    f.fire('speak-utterance', utt(5, { heard: 'later one' }));
+    const text = all();
+    expect(text).toContain('قلتَ');
+    expect(text).toContain('سمعوا');
+    expect(text).toContain('عكسية');
+    expect(text).toContain('نحتاج إلى تأجيل');
+    expect(text).toContain('Waiting for review');
+    expect(text).not.toContain('later one');
+    let prevented = 0;
+    button('✓ Send').props.onMouseDown({ preventDefault: () => { prevented += 1; } });
+    expect(prevented).toBe(1);
+    await act(async () => { button('✓ Send').props.onClick(); });
+    expect(f.called('speak_send')[0][1]).toEqual({ id: 3 });
+    await act(async () => { byAria('Discard sentence').props.onClick(); });
+    expect(f.called('speak_discard')[0][1]).toEqual({ id: 3 });
+    // The 🗣 toggle sits in the header with the other icons.
+    expect(byAria('Speak translated')).toBeDefined();
+  });
+
+  test('the widget card is the sentence the shortcuts act on (flagged ones come last)', async () => {
+    const f = fakeApi({ get_speak_state: { state: 'listening', utterances: [], cost: { sttSeconds: 0, ttsChars: 0 } } });
+    const log: string[] = [];
+    await mount(<RecordingWidget deps={widgetDeps(f, log)} />);
+    f.fire('speak-utterance', utt(1, { said: 'could you share', heard: 'could you share', maybeOther: true }));
+    expect(all()).toContain('could you share');
+    f.fire('speak-utterance', utt(2, { heard: 'my own sentence' }));
+    expect(all()).toContain('my own sentence');
+    expect(all()).not.toContain('could you share');
+    await act(async () => { button('✓ Send').props.onClick(); });
+    expect(f.called('speak_send')[0][1]).toEqual({ id: 2 });
+  });
+
+  test('widget edit opens main window on card', async () => {
+    const f = fakeApi({ get_speak_state: { state: 'listening', utterances: [], cost: { sttSeconds: 0, ttsChars: 0 } } });
+    const log: string[] = [];
+    await mount(<RecordingWidget deps={widgetDeps(f, log)} />);
+    f.fire('speak-utterance', utt(4));
+    await act(async () => { button('✎ Edit').props.onClick(); });
+    expect(log).toContain('show_main');
+    expect(log).toContain(`emit:${SPEAK_EDIT_EVENT}:{"id":4}`);
+    // The widget never edits inline (it must not take focus).
+    expect(root().findAll(n => n.type === 'textarea').length).toBe(0);
+  });
+});
+

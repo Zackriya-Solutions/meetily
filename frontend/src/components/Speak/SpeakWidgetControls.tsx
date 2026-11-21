@@ -1,24 +1,95 @@
 'use client';
 
-import { useEffect, useRef } from 'react';
 import {
   defaultSpeakApi,
   latestInterrupted,
   MEET_SILENT_HINT,
   meetIsSilent,
   oldestPending,
+  SPEAK_EDIT_EVENT,
   SPEAK_FOCUS_EVENT,
-  SPEAK_NOTICE_EVENT,
   speakWidgetStatus,
   useSpeak,
+  useSpeakNotice,
   type SpeakApi,
+  type SpeakController,
 } from '@/lib/speak';
+import { UtteranceCard } from './UtteranceCard';
 
 const iconBtn =
-  'flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[15px] leading-none transition hover:bg-white/15 disabled:opacity-40';
-const DOT = { off: 'bg-gray-400', listening: 'bg-green-400', paused: 'bg-amber-400' } as const;
+  'flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[15px] leading-none transition hover:bg-gray-100 disabled:opacity-40';
+const DOT = { off: 'bg-gray-400', listening: 'bg-green-500', paused: 'bg-amber-500' } as const;
 const NEXT_TIP = { off: 'Start speaking translated', listening: 'Pause', paused: 'Resume' } as const;
-const TONE = { muted: 'text-white/60', active: 'text-emerald-300', error: 'text-red-300' } as const;
+const TONE = { muted: 'text-gray-500', active: 'text-emerald-700', error: 'text-red-600' } as const;
+// Clicks must never move focus away from the meeting app.
+const keepFocus = (e: { preventDefault(): void }) => e.preventDefault();
+
+/** 🗣 start / pause / resume, with the state dot (in the widget's header). */
+export function SpeakWidgetToggle({ speak }: { speak: SpeakController }) {
+  const toggle = () => {
+    if (speak.state === 'listening') void speak.pause();
+    else void speak.start();
+  };
+  return (
+    <button type="button" aria-label="Speak translated" title={NEXT_TIP[speak.state]} data-state={speak.state}
+      onMouseDown={keepFocus} onClick={toggle} className={`${iconBtn} w-auto gap-1 px-1`}>
+      <span aria-hidden>🗣</span>
+      <span aria-hidden className={`inline-block h-1.5 w-1.5 rounded-full ${DOT[speak.state]}`} />
+    </button>
+  );
+}
+
+interface BodyProps {
+  speak: SpeakController;
+  showMain: () => Promise<void>;
+  emit: (event: string, payload?: unknown) => Promise<void>;
+}
+
+/**
+ * The widget's speak block: the state line with the level meter, and the full review
+ * card (compact) of the oldest sentence waiting for review — or "Send again" for a
+ * stopped one. Send / ✕ act on that card's id; ✎ Edit opens the main window on it
+ * (the widget never edits in place, it must not take focus).
+ */
+export function SpeakWidgetBody({ speak, showMain, emit }: BodyProps) {
+  const pending = oldestPending(speak.utterances);
+  const card = pending ?? latestInterrupted(speak.utterances);
+  const status = speakWidgetStatus(speak.state, speak.utterances);
+  const speaking = speak.levels.out > 0;
+  const level = speaking ? speak.levels.out : speak.levels.mic;
+
+  const openTypeBox = () => {
+    void showMain().catch(() => {});
+    void emit(SPEAK_FOCUS_EVENT).catch(() => {});
+  };
+  const editInMain = (id: number) => {
+    void showMain().catch(() => {});
+    void emit(SPEAK_EDIT_EVENT, { id }).catch(() => {});
+  };
+
+  return (
+    <div className="px-3 pb-2" data-speak-controls="">
+      <div className="flex items-center gap-2 text-xs text-gray-500">
+        <span aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${DOT[speak.state]}`} />
+        <span role="status" aria-label="Speak state" className={`shrink-0 truncate ${TONE[status.tone]}`}>{status.text}</span>
+        <div className="relative h-1 min-w-[2rem] flex-1 rounded-full bg-gray-200" title={speaking ? 'To Meet' : 'Mic'}>
+          <div className={`absolute h-full rounded-full ${speaking ? 'bg-blue-500' : 'bg-green-500'}`}
+            style={{ width: `${Math.round(level * 100)}%` }} />
+        </div>
+        <button type="button" aria-label="Type to speak" title="Type to speak (opens nidal meet)"
+          onMouseDown={keepFocus} onClick={openTypeBox} className={`${iconBtn} h-5 w-5 text-[12px]`}>⌨</button>
+      </div>
+      {meetIsSilent(speak.state, speak.settings) && (
+        <p role="note" className="pt-0.5 text-xs text-amber-700">{MEET_SILENT_HINT}</p>
+      )}
+      {card && (
+        <div className="mt-2" data-speak-pending="">
+          <UtteranceCard utterance={card} actions={speak} compact onEdit={editInMain} />
+        </div>
+      )}
+    </div>
+  );
+}
 
 interface Props {
   api?: SpeakApi;
@@ -27,75 +98,15 @@ interface Props {
   onNotice?: (message: string) => void;
 }
 
-/**
- * Widget part of "Speak translated": toggle with state dot, the speak state line
- * (listening / translating / waiting for review / speaking / failed), the pending
- * sentence ✓/✕ (by its id), "Send again" for a stopped one, and ⌨ to the type box.
- * `speak-notice` messages go to the widget's notice line.
- */
+/** The toggle and the speak block together (own state), for hosts other than the widget header. */
 export function SpeakWidgetControls({ api = defaultSpeakApi, showMain, emit, onNotice }: Props) {
   const speak = useSpeak(api, onNotice);
-  const onNoticeRef = useRef(onNotice);
-  onNoticeRef.current = onNotice;
-
-  useEffect(() => {
-    let disposed = false;
-    let un: (() => void) | undefined;
-    api.listen<{ message?: string }>(SPEAK_NOTICE_EVENT, p => { if (!disposed && p?.message) onNoticeRef.current?.(p.message); })
-      .then(fn => { if (disposed) fn(); else un = fn; })
-      .catch(() => {});
-    return () => { disposed = true; un?.(); };
-  }, [api]);
-
+  useSpeakNotice(api, onNotice);
   if (!speak.settings?.enabled) return null;
-
-  const pending = oldestPending(speak.utterances);
-  const stopped = pending ? undefined : latestInterrupted(speak.utterances);
-  const card = pending ?? stopped;
-  const status = speakWidgetStatus(speak.state, speak.utterances);
-  // Clicks must never move focus away from the meeting app.
-  const keepFocus = (e: { preventDefault(): void }) => e.preventDefault();
-
-  const toggle = () => {
-    if (speak.state === 'listening') void speak.pause();
-    else void speak.start();
-  };
-  const openTypeBox = () => {
-    void showMain().catch(() => {});
-    void emit(SPEAK_FOCUS_EVENT).catch(() => {});
-  };
-
   return (
-    <div className="border-t border-white/10 px-2 py-1" data-speak-controls="">
-      <div className="flex items-center gap-1">
-        <button type="button" aria-label="Speak translated" title={NEXT_TIP[speak.state]} data-state={speak.state}
-          onMouseDown={keepFocus} onClick={toggle} className={`${iconBtn} w-auto gap-1.5 px-1.5`}>
-          <span aria-hidden>🗣</span>
-          <span aria-hidden className={`inline-block h-2 w-2 rounded-full ${DOT[speak.state]}`} />
-        </button>
-        <span role="status" aria-label="Speak state" className={`min-w-0 flex-1 truncate px-1 text-xs ${TONE[status.tone]}`}>
-          {status.text}
-        </span>
-        <button type="button" aria-label="Type to speak" title="Type to speak (opens nidal meet)"
-          onMouseDown={keepFocus} onClick={openTypeBox} className={iconBtn}>⌨</button>
-      </div>
-      {meetIsSilent(speak.state, speak.settings) && (
-        <p role="note" className="px-1 pb-0.5 text-xs text-amber-300">{MEET_SILENT_HINT}</p>
-      )}
-      {card && (
-        <div className="mt-1 flex items-start gap-1 rounded-md bg-white/10 px-2 py-1" data-speak-pending="">
-          <p dir="ltr" className="line-clamp-2 min-w-0 flex-1 break-words text-sm">{card.heard ?? card.said}</p>
-          {pending ? (
-            <button type="button" aria-label="Send sentence" title="Send (⌥⏎)" onMouseDown={keepFocus}
-              onClick={() => void speak.send(pending.id)} className={`${iconBtn} text-emerald-300`}>✓</button>
-          ) : (
-            <button type="button" aria-label="Send sentence again" title="Stopped — send again" onMouseDown={keepFocus}
-              onClick={() => void speak.send(card.id)} className={`${iconBtn} text-emerald-300`}>↻</button>
-          )}
-          <button type="button" aria-label="Discard sentence" title={pending ? 'Discard (⌥⌫)' : 'Discard'} onMouseDown={keepFocus}
-            onClick={() => void speak.discard(card.id)} className={iconBtn}>✕</button>
-        </div>
-      )}
+    <div>
+      <div className="flex items-center px-2"><SpeakWidgetToggle speak={speak} /></div>
+      <SpeakWidgetBody speak={speak} showMain={showMain} emit={emit} />
     </div>
   );
 }

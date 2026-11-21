@@ -8,6 +8,7 @@ import { ConsentDialog } from '@/components/ConsentDialog';
 import { EnhancementLevelPicker } from '@/components/EnhancementLevelPicker';
 import { MeetingGlossaryField } from '@/components/MeetingGlossaryField';
 import { MaxSentenceSelect } from '@/components/MaxSentenceSelect';
+import { SpeakSwitch } from '@/components/Speak/SpeakSwitch';
 import { useTranscriptionModels } from '@/hooks/useTranscriptionModels';
 import {
   CLAUDE_TRANSLATION_CONSENT_TEXT,
@@ -388,6 +389,11 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
         disabled={disabled}
       />
       {isRecording && <MeetingGlossaryField disabled={disabled} />}
+      <span className="hidden h-5 w-px bg-gray-200 sm:block" aria-hidden="true" />
+      <SpeakSwitch
+        disabled={disabled}
+        onError={(message) => toast.error('Could not turn on Speak translated', { description: message })}
+      />
       <ConsentDialog
         open={pendingCloud !== null}
         title={`Send audio to ${pendingCloud ? providerDisplayName(pendingCloud.provider, customStt?.baseUrl) : ''}?`}

@@ -21,7 +21,8 @@ import {
   type WidgetLinesState,
   type WidgetTranscriptUpdate,
 } from '@/lib/widget';
-import { SpeakWidgetControls } from '@/components/Speak/SpeakWidgetControls';
+import { SpeakWidgetBody, SpeakWidgetToggle } from '@/components/Speak/SpeakWidgetControls';
+import { defaultSpeakApi, useSpeak, useSpeakNotice } from '@/lib/speak';
 
 const CLOCK_POLL_MS = 1000;
 const NOTICE_MS = 3000;
@@ -30,7 +31,7 @@ const STATE_ICON: Record<RecordingClock['state'], string> = { recording: '🔴',
 const STATE_LABEL: Record<RecordingClock['state'], string> = { recording: 'Recording', paused: 'Paused', stopped: 'Stopped' };
 
 const iconBtn =
-  'flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[15px] leading-none transition hover:bg-white/15 disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent';
+  'flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[15px] leading-none text-gray-600 transition hover:bg-gray-100 disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent';
 
 /**
  * Floating recording widget (window `recording-widget`). Reads everything from the native
@@ -49,6 +50,11 @@ export function RecordingWidget({ deps: depsOverride }: { deps?: Partial<WidgetD
   const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null);
   const [capturing, setCapturing] = useState(false);
   const cardRef = useRef<HTMLDivElement>(null);
+  // "Speak translated": the 🗣 toggle in the header, the review card below it.
+  const speakNotice = useCallback((text: string) => setNotice({ text, error: true }), []);
+  const speak = useSpeak(deps.speak ?? defaultSpeakApi, speakNotice);
+  useSpeakNotice(deps.speak ?? defaultSpeakApi, speakNotice);
+  const speakOn = speak.settings?.enabled === true;
 
   // Clock: one native source, polled every second.
   useEffect(() => {
@@ -164,18 +170,20 @@ export function RecordingWidget({ deps: depsOverride }: { deps?: Partial<WidgetD
 
   return (
     <div ref={cardRef} className="relative select-none p-1" data-tauri-drag-region>
-      <div className="overflow-hidden rounded-xl border border-white/10 bg-neutral-900/90 text-white shadow-lg backdrop-blur">
+      <div className="overflow-hidden rounded-xl border border-gray-200 bg-white/95 text-[14px] text-gray-800 shadow-xl backdrop-blur">
         <div className="flex h-9 items-center gap-1 px-2" data-tauri-drag-region>
           <button
             type="button"
             aria-label="Open nidal meet"
             title={`${STATE_LABEL[clock.state]} · Open nidal meet`}
             onClick={() => void deps.showMain().catch(() => {})}
-            className="flex shrink-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-sm font-semibold tabular-nums hover:bg-white/15"
+            className="flex shrink-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-sm tabular-nums hover:bg-gray-100"
           >
             {recordingLive ? (
               <>
-                <span aria-hidden className={clock.state === 'recording' ? 'animate-pulse' : undefined}>{STATE_ICON[clock.state]}</span>
+                {clock.state === 'recording'
+                  ? <span aria-hidden className="animate-pulse text-red-500">●</span>
+                  : <span aria-hidden>{STATE_ICON[clock.state]}</span>}
                 <span>{formatClock(clock.seconds)}</span>
               </>
             ) : (
@@ -184,7 +192,7 @@ export function RecordingWidget({ deps: depsOverride }: { deps?: Partial<WidgetD
           </button>
 
           <div className="min-w-0 flex-1 truncate px-1 text-xs" data-tauri-drag-region role="status">
-            {notice && <span className={notice.error ? 'text-red-300' : 'text-emerald-300'}>{notice.text}</span>}
+            {notice && <span className={notice.error ? 'text-red-600' : 'text-emerald-700'}>{notice.text}</span>}
           </div>
 
           {recordingLive && (
@@ -198,23 +206,19 @@ export function RecordingWidget({ deps: depsOverride }: { deps?: Partial<WidgetD
                 onClick={() => void toggleTranslation()} className={`${iconBtn} ${showTranslation ? '' : 'opacity-40'}`}>🌐</button>
             </>
           )}
+          {speakOn && <SpeakWidgetToggle speak={speak} />}
           <button type="button" aria-label="Hide widget" title="Hide widget"
-            onClick={() => void deps.hide().catch(() => {})} className={`${iconBtn} text-white/70`}>✕</button>
+            onClick={() => void deps.hide().catch(() => {})} className={`${iconBtn} text-gray-400`}>✕</button>
         </div>
 
-        <SpeakWidgetControls
-          api={deps.speak}
-          showMain={deps.showMain}
-          emit={deps.emit}
-          onNotice={text => setNotice({ text, error: true })}
-        />
+        {speakOn && <SpeakWidgetBody speak={speak} showMain={deps.showMain} emit={deps.emit} />}
 
         {recordingLive && showTranslation && (
-          <div className="space-y-1 border-t border-white/10 px-3 py-2 text-[15px] leading-snug" data-tauri-drag-region="deep">
+          <div className="space-y-1 border-t border-gray-100 px-3 py-2 text-[15px] leading-snug" data-tauri-drag-region="deep">
             {shown.off ? (
-              <p className="text-sm text-white/50">Live transcription is off</p>
+              <p className="text-sm text-gray-400">Live transcription is off</p>
             ) : shown.lines.length === 0 ? (
-              <p className="text-sm text-white/50">Waiting for speech…</p>
+              <p className="text-sm text-gray-400">Waiting for speech…</p>
             ) : (
               shown.lines.map(l => (
                 <p key={l.id} dir="auto" data-widget-line="" className="line-clamp-2 break-words">{l.text}</p>

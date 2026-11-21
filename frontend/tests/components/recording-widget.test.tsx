@@ -99,7 +99,7 @@ describe('recording widget', () => {
 
   test('shows state and duration from clock', async () => {
     const w = await render(f);
-    expect(w.textOf(w.byLabel('Open nidal meet'))).toBe('🔴12:40');
+    expect(w.textOf(w.byLabel('Open nidal meet'))).toBe('●12:40');
 
     f.state.clock = { state: 'paused', seconds: 3725 };
     f.ticks.forEach(t => t());

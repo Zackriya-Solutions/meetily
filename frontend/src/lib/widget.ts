@@ -14,7 +14,7 @@ export const WIDGET_VISIBILITY_EVENT = 'widget-visibility-changed';
 export const MAX_WIDGET_LINES = 6;
 /** Window height bounds (logical points), matching the native window limits. */
 export const MIN_WIDGET_HEIGHT = 44;
-export const MAX_WIDGET_HEIGHT = 320;
+export const MAX_WIDGET_HEIGHT = 440;
 
 /** The window height for a card of `height` points, within the native limits. */
 export function clampWidgetHeight(height: number): number {

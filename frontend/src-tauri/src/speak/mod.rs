@@ -7,6 +7,7 @@ pub mod capture;
 pub mod commands;
 pub mod cost;
 pub mod devices;
+pub mod levels;
 pub mod meeting;
 pub mod output;
 pub mod queue;

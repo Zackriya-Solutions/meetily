@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use super::output::FaultSender;
 
+use super::levels::MicMeter;
 use super::session::{SpeakOutput, SpeakSession};
 use crate::audio::vad::{ContinuousVadProcessor, LiveSpeechFrame};
 
@@ -95,11 +96,18 @@ pub struct CaptureProcessor<D: SpeechDetector> {
     rate: u32,
     /// Pause generation last seen (see `SpeakSession::pause_generation`).
     seen_gen: u64,
+    /// The "Mic" meter, fed here (processing thread), never in the audio callback.
+    meter: Option<Arc<MicMeter>>,
 }
 
 impl<D: SpeechDetector> CaptureProcessor<D> {
     pub fn new(detector: D, rate: u32) -> Self {
-        Self { detector, rate, seen_gen: 0 }
+        Self { detector, rate, seen_gen: 0, meter: None }
+    }
+
+    pub fn with_meter(mut self, meter: Arc<MicMeter>) -> Self {
+        self.meter = Some(meter);
+        self
     }
 
     /// `pause_gen` moves at every pause: the detector is reset once per pause, even one
@@ -115,6 +123,9 @@ impl<D: SpeechDetector> CaptureProcessor<D> {
     ) {
         if samples.is_empty() {
             return;
+        }
+        if let Some(meter) = &self.meter {
+            meter.record(samples);
         }
         if paused {
             // The VAD is not fed: nothing of this reaches STT. The sink drops it unless
@@ -264,12 +275,14 @@ pub fn start_capture(
         .name("speak-vad".into())
         .spawn(move || {
             let mut emit = |e: CaptureEvent| session.capture_event(e);
-            let processor = CaptureProcessor::new(detector, rate);
+            let processor = CaptureProcessor::new(detector, rate).with_meter(session.mic_meter());
             watch_input(rx, processor, INPUT_SILENT_TIMEOUT, faults, |p, samples| {
+                // Generation before paused (see `PauseFlags`).
+                let (pause_gen, paused) = session.pause_state();
                 p.process(
                     samples,
-                    session.is_paused(),
-                    session.pause_generation(),
+                    paused,
+                    pause_gen,
                     session.pass_through(),
                     output.as_ref(),
                     &mut emit,

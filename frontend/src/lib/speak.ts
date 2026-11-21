@@ -35,6 +35,15 @@ export type UtteranceStatus =
   | 'transcribing' | 'translating' | 'pending_review' | 'queued'
   | 'speaking' | 'spoken' | 'failed' | 'discarded' | 'interrupted';
 
+/** Wall-clock ms when the sentence passed each stage (null: not yet). */
+export interface Stages {
+  heard: number | null;
+  translated: number | null;
+  sent: number | null;
+  /** The last sample was played on the meeting device. */
+  reached: number | null;
+}
+
 export interface Utterance {
   id: number;
   said: string;
@@ -45,7 +54,13 @@ export interface Utterance {
   enrichments: Enrichment[];
   source: 'voice' | 'typed';
   error?: string;
+  stages?: Stages;
+  /** English heard by the microphone: maybe another participant (click-only, expires). */
+  maybeOther?: boolean;
 }
+
+/** `speak-levels` (0..1). */
+export interface SpeakLevels { mic: number; out: number }
 
 export interface SpeakCost { sttSeconds: number; ttsChars: number }
 
@@ -70,11 +85,22 @@ export const SPOKEN_LINE_LABEL = 'Me (translated)';
 export const isSpokenLine = (t: { translation_provider?: string | null }) => t.translation_provider === SPOKEN_LINE_PROVIDER;
 
 export const SPEAK_FOCUS_EVENT = 'speak-focus-type';
+/** Emitted by the widget's ✎ Edit with `{ id }`: the main window opens that card. */
+export const SPEAK_EDIT_EVENT = 'speak-edit-card';
+export const SPEAK_LEVELS_EVENT = 'speak-levels';
+export const SPEAK_PARTIAL_EVENT = 'speak-partial';
+/** `kind` of a `speak-notice` about one failed sentence (the card shows it). */
+export const NOTICE_SENTENCE_FAILED = 'sentence-failed';
+/** Rust broadcast `{ visible, recording, speak }` (same as `WIDGET_VISIBILITY_EVENT`). */
+const WIDGET_VISIBILITY = 'widget-visibility-changed';
 export const SPEAK_SHORTCUTS = [
   { keys: '⌥⇧S', action: 'start / pause' },
-  { keys: '⌥⏎', action: 'send the sentence' },
-  { keys: '⌥⌫', action: 'discard the sentence' },
+  { keys: '⌥⏎', action: 'send' },
+  { keys: '⌥⌫', action: 'discard' },
 ] as const;
+/** The review shortcuts are registered only while a sentence waits. */
+export const SHORTCUTS_WAIT_NOTE = '⌥⏎ / ⌥⌫ work only while a sentence waits for review.';
+export const MAYBE_OTHER_LABEL = 'Maybe another participant — send by click only';
 export const HEADPHONES_HINT = 'Use headphones — speakers can feed the spoken English back into your microphone.';
 /** Meet's microphone is BlackHole: nothing reaches it unless a session is running. */
 export const MEET_SILENT_HINT = "Meet hears nothing from you — start Speak translated or switch Meet's microphone";
@@ -111,9 +137,42 @@ function mmss(seconds: number): string {
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
 }
 
-/** `This session: {m:ss} sent · {n} characters spoken` */
-export function formatSpeakCost(cost: SpeakCost): string {
-  return `This session: ${mmss(cost.sttSeconds)} sent · ${cost.ttsChars} characters spoken`;
+/** `This session: {m:ss} sent · {n} characters spoken` (compact: `{m:ss} sent · {n} characters`). */
+export function formatSpeakCost(cost: SpeakCost, compact = false): string {
+  const core = `${mmss(cost.sttSeconds)} sent · ${cost.ttsChars} characters`;
+  return compact ? core : `This session: ${core} spoken`;
+}
+
+const STAGE_LABELS = ['Heard', 'Translated', 'Sent'] as const;
+
+/**
+ * `Heard → Translated → Sent → Reached Meet ✓ · {s} s` once the sentence reached the
+ * meeting, the stages so far while it is on its way, null before it was sent. `{s}` is
+ * the time the app took: heard → translated plus sent → reached (a wait for review is
+ * not counted).
+ */
+export function stageLine(u: Pick<Utterance, 'status' | 'stages'>): { text: string; done: boolean } | null {
+  const s = u.stages;
+  if (!s || s.sent == null || !['queued', 'speaking', 'spoken'].includes(u.status)) return null;
+  const steps = STAGE_LABELS.join(' → ');
+  if (s.reached == null || u.status !== 'spoken') return { text: `${steps} → …`, done: false };
+  const ms = Math.max(0, (s.translated ?? s.sent) - (s.heard ?? s.translated ?? s.sent)) + Math.max(0, s.reached - s.sent);
+  return { text: `${steps} → Reached Meet ✓ · ${(ms / 1000).toFixed(1)} s`, done: true };
+}
+
+/** A `speak-notice` worth a toast in the main window (a sentence failure is on its card). */
+export function shouldToastNotice(p: { message?: string; kind?: string } | null | undefined): boolean {
+  return !!p?.message && p.kind !== NOTICE_SENTENCE_FAILED;
+}
+
+/**
+ * Where the main window goes for a widget request (⌨, ✎ Edit): the recording page hosts
+ * the speak column during a recording, the speak page otherwise. Null: stay.
+ */
+export function speakRouteFor(pathname: string | null, isRecording: boolean): string | null {
+  // Both pages host the speak panel: stay on either.
+  if (pathname === '/' || pathname === '/speak') return null;
+  return isRecording ? '/' : '/speak';
 }
 
 /** A microphone that would feed the meeting back (BlackHole) or the output device itself. */
@@ -137,9 +196,14 @@ export function applyUtterance(list: Utterance[], u: Utterance): Utterance[] {
   return [...rest, u].sort((a, b) => a.id - b.id);
 }
 
-/** The oldest sentence waiting for review (the one ⌥⏎ / ⌥⌫ act on). */
+/**
+ * The sentence the widget shows for review: the oldest waiting one that is not flagged
+ * "maybe another participant" (the one ⌥⏎ / ⌥⌫ act on, so the card and the shortcut
+ * never point at different sentences), else the oldest flagged one (click only).
+ */
 export function oldestPending(list: Utterance[]): Utterance | undefined {
-  return list.filter(u => u.status === 'pending_review').sort((a, b) => a.id - b.id)[0];
+  const waiting = list.filter(u => u.status === 'pending_review').sort((a, b) => a.id - b.id);
+  return waiting.find(u => !u.maybeOther) ?? waiting[0];
 }
 
 /** The newest sentence cut by Stop audio / Pause (offered as "Send again"). */
@@ -183,12 +247,90 @@ export function onTypeBoxFocusRequest(fn: () => void): Unlisten {
   return () => window.removeEventListener(FOCUS_WINDOW_EVENT, fn);
 }
 
+// "Edit this card" from the widget's ✎, also when no panel is mounted yet.
+let cardEditRequest: number | null = null;
+const cardEditListeners = new Set<(id: number) => void>();
+export function requestCardEdit(id: number) {
+  cardEditRequest = id;
+  cardEditListeners.forEach(fn => fn(id));
+}
+export function consumeCardEditRequest(): number | null {
+  const id = cardEditRequest;
+  cardEditRequest = null;
+  return id;
+}
+/** Listeners see every request; the panel consumes it. */
+export function onCardEditRequest(fn: (id: number) => void): Unlisten {
+  cardEditListeners.add(fn);
+  return () => { cardEditListeners.delete(fn); };
+}
+
+/** Notices for the widget's notice line (subscribed for as long as it is mounted). */
+export function useSpeakNotice(api: SpeakApi, onNotice: ((message: string) => void) | undefined) {
+  const ref = useRef(onNotice);
+  ref.current = onNotice;
+  useEffect(() => {
+    let disposed = false;
+    let un: Unlisten | undefined;
+    api.listen<{ message?: string }>(SPEAK_NOTICE_EVENT, p => { if (!disposed && p?.message) ref.current?.(p.message); })
+      .then(fn => { if (disposed) fn(); else un = fn; })
+      .catch(() => {});
+    return () => { disposed = true; un?.(); };
+  }, [api]);
+}
+
+/** The feature switch (saved setting), following saves made anywhere. */
+export function useSpeakEnabled(api: SpeakApi): boolean {
+  const [enabled, setEnabled] = useState(false);
+  useEffect(() => {
+    let disposed = false;
+    let un: Unlisten | undefined;
+    let fromEvent = false;
+    api.listen<SpeakSettingsData>(SPEAK_SETTINGS_CHANGED_EVENT, s => {
+      if (!disposed && s) { fromEvent = true; setEnabled(s.enabled === true); }
+    })
+      .then(fn => { if (disposed) fn(); else un = fn; })
+      .catch(() => {});
+    api.invoke<SpeakSettingsData>('get_speak_settings')
+      .then(s => { if (!disposed && !fromEvent && s) setEnabled(s.enabled === true); })
+      .catch(() => {});
+    return () => { disposed = true; un?.(); };
+  }, [api]);
+  return enabled;
+}
+
+/**
+ * The floating widget is hidden (✕) while a speak session runs: offer to show it again.
+ * During a recording the recording bar's "Show widget" does the same.
+ */
+export function useWidgetHidden(api: SpeakApi): boolean {
+  const [hidden, setHidden] = useState(false);
+  useEffect(() => {
+    let disposed = false;
+    let un: Unlisten | undefined;
+    api.listen<{ visible?: boolean; speak?: boolean; recording?: boolean }>(WIDGET_VISIBILITY, p => {
+      if (!disposed) setHidden(p?.visible === false && (p?.speak === true || p?.recording === true));
+    })
+      .then(fn => { if (disposed) fn(); else un = fn; })
+      .catch(() => {});
+    api.invoke<boolean>('is_recording_widget_visible')
+      .then(v => { if (!disposed && v === false) setHidden(true); })
+      .catch(() => {});
+    return () => { disposed = true; un?.(); };
+  }, [api]);
+  return hidden;
+}
+
 export interface SpeakController {
   settings: SpeakSettingsData | null;
   state: SpeakStateName;
   utterances: Utterance[];
   cost: SpeakCost;
   error: string | null;
+  /** Mic and "To Meet" levels (0..1). */
+  levels: SpeakLevels;
+  /** Scribe's partial text of the speech in progress ('' when none). */
+  partial: string;
   /** Start, or resume when paused. */
   start(): Promise<void>;
   pause(): Promise<void>;
@@ -217,6 +359,8 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
   const [utterances, setUtterances] = useState<Utterance[]>([]);
   const [cost, setCost] = useState<SpeakCost>({ sttSeconds: 0, ttsChars: 0 });
   const [error, setError] = useState<string | null>(null);
+  const [levels, setLevels] = useState<SpeakLevels>({ mic: 0, out: 0 });
+  const [partial, setPartial] = useState('');
   const stateRef = useRef<SpeakStateName>('off');
   // A state event already received is newer than the snapshot read after subscribing.
   const stateEventSeen = useRef(false);
@@ -241,6 +385,10 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
       }
       stateRef.current = next;
       setState(next);
+      if (next !== 'listening') {
+        setPartial('');
+        if (next === 'off') setLevels({ mic: 0, out: 0 });
+      }
     };
 
     void Promise.all([
@@ -255,6 +403,13 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
         setUtterances(list => applyUtterance(list, u));
       }),
       on<SpeakCost>('speak-cost', c => setCost(c)),
+      on<SpeakLevels>(SPEAK_LEVELS_EVENT, l => setLevels({
+        mic: Math.min(1, Math.max(0, Number(l?.mic) || 0)),
+        out: Math.min(1, Math.max(0, Number(l?.out) || 0)),
+      })),
+      on<{ text?: string }>(SPEAK_PARTIAL_EVENT, p => {
+        if (stateRef.current === 'listening' || !p?.text) setPartial((p?.text ?? '').trim());
+      }),
     ]).then(() => Promise.all([
       api.invoke<SpeakSnapshot>('get_speak_state').then(snap => {
         if (disposed || !snap) return;
@@ -304,7 +459,7 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
   }, [api, settings]);
 
   return {
-    settings, state, utterances, cost, error,
+    settings, state, utterances, cost, error, levels, partial,
     start: () => act('speak_start'),
     pause: () => act('speak_pause'),
     stopAudio: () => act('speak_stop_audio'),

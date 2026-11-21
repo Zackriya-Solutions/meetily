@@ -11,6 +11,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::levels::OutEnvelope;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputSource {
     Silence,
@@ -190,6 +192,8 @@ pub struct OutputSink {
     source: Arc<AtomicU8>,
     targets: Vec<Target>,
     _streams: Mutex<Vec<Box<dyn Send>>>,
+    /// Levels of what was pushed to the meeting device ("To Meet" meter).
+    envelope: Mutex<OutEnvelope>,
 }
 
 impl OutputSink {
@@ -200,7 +204,7 @@ impl OutputSink {
     }
 
     pub fn open_with(backend: &dyn OutputBackend, device: &str, monitor: bool) -> Result<OutputSink, String> {
-        let mut sink = OutputSink { source: Arc::new(AtomicU8::new(OutputSource::Silence.code())), targets: Vec::new(), _streams: Mutex::new(Vec::new()) };
+        let mut sink = OutputSink { source: Arc::new(AtomicU8::new(OutputSource::Silence.code())), targets: Vec::new(), _streams: Mutex::new(Vec::new()), envelope: Mutex::new(OutEnvelope::default()) };
         sink.add_target(backend, Some(device))?;
         // A monitor on the very device already in use would double the audio.
         if monitor && backend.default_device_name().as_deref() != Some(device) {
@@ -238,6 +242,17 @@ impl OutputSink {
             t.buffer.clear();
             *t.resamplers.lock().unwrap_or_else(|e| e.into_inner()) = Resamplers::default();
         }
+        self.envelope.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// Level (0..1) of what the meeting device plays now: the pushed block at the
+    /// device's position (computed here, off the audio callback).
+    pub fn out_level(&self) -> f32 {
+        if self.source() == OutputSource::Silence {
+            return 0.0;
+        }
+        let pending = self.pending_samples();
+        self.envelope.lock().unwrap_or_else(|e| e.into_inner()).level(pending)
     }
 
     fn push(&self, src: OutputSource, samples: &[f32], rate: u32) {
@@ -246,7 +261,7 @@ impl OutputSink {
         }
         // The raw mic goes to the meeting device only (never to the monitor).
         let targets = if src == OutputSource::Passthrough { &self.targets[..self.targets.len().min(1)] } else { &self.targets[..] };
-        for t in targets {
+        for (i, t) in targets.iter().enumerate() {
             let converted = {
                 let mut rs = t.resamplers.lock().unwrap_or_else(|e| e.into_inner());
                 let slot = if src == OutputSource::Speech { &mut rs.speech } else { &mut rs.passthrough };
@@ -266,6 +281,11 @@ impl OutputSink {
                 );
             } else {
                 t.buffer.append_if(&self.source, src.code(), &converted);
+            }
+            if i == 0 {
+                // 10 ms blocks of what the meeting device will play.
+                let block = (t.rate as usize / 100).max(1);
+                self.envelope.lock().unwrap_or_else(|e| e.into_inner()).push(&converted, block);
             }
         }
     }
@@ -404,6 +424,28 @@ mod tests {
         fn default_device_name(&self) -> Option<String> {
             self.default_name.clone()
         }
+    }
+
+    #[test]
+    fn out_level_follows_what_the_device_plays() {
+        let be = MockBackend::new(24_000);
+        let sink = OutputSink::open_with(&be, "Speakers", false).unwrap();
+        let dev = be.buffer(0);
+        assert_eq!(sink.out_level(), 0.0, "silence");
+        sink.set_source(OutputSource::Speech);
+        let mut speech = vec![0.5f32; 240];
+        speech.extend(vec![0.0f32; 240]);
+        sink.push_speech(&speech, 24_000);
+        let loud = sink.out_level();
+        assert!(loud > 0.85, "the loud part is next: {loud}");
+        dev.fill_frames(240, |_, _| {});
+        // (The resampler carries one sample over, so the quiet block is not all zeros.)
+        assert!(sink.out_level() < 0.6, "the quiet part is playing");
+        dev.fill_frames(240, |_, _| {});
+        assert_eq!(sink.out_level(), 0.0, "drained");
+        sink.push_speech(&[0.5; 240], 24_000);
+        sink.cut_speech();
+        assert_eq!(sink.out_level(), 0.0, "cut");
     }
 
     #[test]

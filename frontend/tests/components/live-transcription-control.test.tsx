@@ -244,6 +244,36 @@ describe('during recording', () => {
   });
 });
 
+describe('navigation during a recording', () => {
+  test('live and translate state survive navigation', async () => {
+    // A recording runs with live transcript and Translate on; the user opens another
+    // page (the control unmounts) and comes back (a fresh mount).
+    liveState = { provider: 'localWhisper', model: 'small', language: 'en' };
+    translationState = true;
+    settings.liveStartsEnabled = false;
+    translationSettings.translationStartsEnabled = false;
+    engine.setLiveForNextRecording(false);
+    await render(true);
+    expect(liveSwitch().props.checked).toBe(true);
+    expect(translateSwitch().props.checked).toBe(true);
+    await act(async () => renderer!.unmount());
+    renderer = undefined;
+    await render(true);
+    expect(liveSwitch().props.checked).toBe(true);
+    expect(translateSwitch().props.checked).toBe(true);
+    const engineSelect = renderer!.root.findAllByType('select').find(s => s.props['aria-label'] === 'Engine')!;
+    expect(engineSelect.props.value).toBe('localWhisper:small');
+    // Nothing was switched by coming back.
+    expect(sent('set_live_transcription')).toHaveLength(0);
+    expect(sent('set_live_translation')).toHaveLength(0);
+  });
+
+  test('the Speak translated switch is in the live controls', async () => {
+    await render(false);
+    expect(switches().some(s => s.props['aria-label'] === 'Speak translated')).toBe(true);
+  });
+});
+
 describe('translation consent', () => {
   const buttonsOf = () => renderer!.root.findAllByType('button');
   const click = async (label: string) => {

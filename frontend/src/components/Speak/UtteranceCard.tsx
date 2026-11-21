@@ -1,19 +1,36 @@
 'use client';
 
-import { useState } from 'react';
-import { STATUS_LABEL, type Utterance } from '@/lib/speak';
+import { useEffect, useRef, useState } from 'react';
+import { MAYBE_OTHER_LABEL, STATUS_LABEL, stageLine, type Utterance } from '@/lib/speak';
 import type { SpeakController } from '@/lib/speak';
-
-const btn = 'rounded-md border border-gray-300 bg-white px-2 py-1 text-sm hover:bg-gray-50 disabled:opacity-50';
-const label = 'text-xs font-medium text-gray-500';
 
 type Actions = Pick<SpeakController, 'send' | 'discard' | 'edit' | 'retry' | 'acceptEnrichment' | 'rejectEnrichment'>;
 
+interface Props {
+  utterance: Utterance;
+  actions: Actions;
+  /** The floating widget's smaller card (its buttons never take focus). */
+  compact?: boolean;
+  /** ✎ Edit does this instead of editing in place (the widget opens the main window). */
+  onEdit?: (id: number) => void;
+  /** Changes when this card is asked to open for editing (an edit from the widget). */
+  editRequest?: number;
+}
+
+const STATUS_TONE: Partial<Record<Utterance['status'], string>> = {
+  pending_review: 'text-amber-700',
+  interrupted: 'text-amber-700',
+  speaking: 'text-blue-700',
+  queued: 'text-blue-700',
+};
+
 /** One sentence: what you said, what they heard, the back-translation, additions. */
-export function UtteranceCard({ utterance: u, actions }: { utterance: Utterance; actions: Actions }) {
+export function UtteranceCard({ utterance: u, actions, compact = false, onEdit, editRequest }: Props) {
   const [editing, setEditing] = useState(false);
   const [arabic, setArabic] = useState('');
   const [english, setEnglish] = useState('');
+  const cardRef = useRef<HTMLDivElement>(null);
+  const arabicRef = useRef<HTMLTextAreaElement>(null);
 
   const beginEdit = () => {
     setArabic(u.said);
@@ -28,28 +45,53 @@ export function UtteranceCard({ utterance: u, actions }: { utterance: Utterance;
   };
 
   const canEdit = u.status === 'pending_review' || u.status === 'failed' || u.status === 'translating' || u.status === 'interrupted';
+  const canDiscard = canEdit;
+
+  // Asked from the widget: open this card for editing and bring it into view.
+  useEffect(() => {
+    if (editRequest === undefined || !canEdit) return;
+    beginEdit();
+    cardRef.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editRequest]);
+  useEffect(() => {
+    if (editing) arabicRef.current?.focus?.();
+  }, [editing]);
+
   const additions = u.enrichments.filter(e => e.status !== 'rejected');
+  const stage = stageLine(u);
+  // Clicks in the widget must never move focus away from the meeting app.
+  const keepFocus = compact ? (e: { preventDefault(): void }) => e.preventDefault() : undefined;
+
+  const text = compact ? 'text-[14px]' : 'text-base';
+  const tag = compact ? 'text-[11px]' : 'text-xs';
+  const btnSize = compact ? 'px-2.5 py-0.5 text-[13px]' : 'px-3 py-1 text-sm';
+  const primary = `rounded-md bg-gray-900 text-white hover:bg-gray-800 disabled:opacity-50 ${btnSize}`;
+  const secondary = `rounded-md border border-gray-300 bg-white hover:bg-gray-50 disabled:opacity-50 ${btnSize}`;
+  const highlighted = u.status === 'pending_review' || editing;
 
   return (
-    <div data-utterance={u.id} className="space-y-1.5 rounded-lg border border-gray-200 bg-white p-3">
+    <div
+      ref={cardRef}
+      data-utterance={u.id}
+      className={`rounded-lg border bg-white ${compact ? 'space-y-1 p-2.5' : 'space-y-1.5 p-3'} ${highlighted ? 'border-blue-300' : 'border-gray-200'}`}
+    >
       {u.said.trim() !== '' && (
-        <div>
-          <span className={label}>قلتَ</span>
-          <p dir="auto" className="text-base text-gray-900">{u.said}</p>
-        </div>
+        <p dir="rtl" className={`${text} text-gray-900`}>
+          <span className={`${tag} ml-1 text-gray-500`}>قلتَ</span> {u.said}
+        </p>
       )}
       {u.heard && (
-        <div>
-          <span className={label}>سمعوا</span>
-          <p dir="ltr" lang="en" className="text-base font-medium text-gray-900">{u.heard}</p>
-        </div>
+        <p dir="ltr" lang="en" className={`${text} font-medium text-gray-900`}>
+          <span className={`${tag} mr-1 font-normal text-gray-500`}>سمعوا</span> {u.heard}
+        </p>
       )}
       {u.back && (
-        <div>
-          <span className={label}>عكسية</span>
-          <p dir="rtl" lang="ar" className="text-sm text-gray-500">{u.back}</p>
-        </div>
+        <p dir="rtl" lang="ar" className={`${compact ? 'text-[12px]' : 'text-sm'} text-gray-500`}>
+          <span className={`${tag} ml-1`}>عكسية</span> {u.back}
+        </p>
       )}
+      {u.maybeOther && <p className={`${tag} text-amber-700`}>{MAYBE_OTHER_LABEL}</p>}
 
       {additions.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
@@ -59,9 +101,9 @@ export function UtteranceCard({ utterance: u, actions }: { utterance: Utterance;
               {e.status === 'pending' ? (
                 <>
                   <button type="button" aria-label={`Accept addition: ${e.text}`} className="px-1 text-green-700 hover:text-green-900"
-                    onClick={() => void actions.acceptEnrichment(u.id, e.id)}>✓</button>
+                    onMouseDown={keepFocus} onClick={() => void actions.acceptEnrichment(u.id, e.id)}>✓</button>
                   <button type="button" aria-label={`Reject addition: ${e.text}`} className="px-1 text-gray-500 hover:text-gray-800"
-                    onClick={() => void actions.rejectEnrichment(u.id, e.id)}>✕</button>
+                    onMouseDown={keepFocus} onClick={() => void actions.rejectEnrichment(u.id, e.id)}>✕</button>
                 </>
               ) : (
                 <span className="text-xs text-blue-700">added</span>
@@ -73,35 +115,49 @@ export function UtteranceCard({ utterance: u, actions }: { utterance: Utterance;
 
       {editing && (
         <div className="space-y-2">
-          <textarea aria-label="Arabic" dir="rtl" rows={2} value={arabic} onChange={e => setArabic(e.target.value)}
+          <textarea ref={arabicRef} aria-label="Arabic" dir="rtl" rows={2} value={arabic} onChange={e => setArabic(e.target.value)}
             className="w-full rounded-md border border-gray-300 px-2 py-1 text-sm" />
           <textarea aria-label="English" dir="ltr" rows={2} value={english} onChange={e => setEnglish(e.target.value)}
             className="w-full rounded-md border border-gray-300 px-2 py-1 text-sm" />
           <div className="flex gap-2">
-            <button type="button" className={btn} onClick={saveEdit}>Save edit</button>
-            <button type="button" className={btn} onClick={() => setEditing(false)}>Cancel</button>
+            <button type="button" className={primary} onClick={saveEdit}>Save edit</button>
+            <button type="button" className={secondary} onClick={() => setEditing(false)}>Cancel</button>
           </div>
         </div>
       )}
 
-      <div className="flex flex-wrap items-center gap-2 pt-1">
-        {u.status === 'failed' ? (
-          <button type="button" className={`${btn} text-red-700`} onClick={() => void actions.retry(u.id)}>{STATUS_LABEL.failed}</button>
-        ) : (
-          <span role="status" className="text-xs text-gray-500">{STATUS_LABEL[u.status]}</span>
-        )}
-        {u.status === 'failed' && u.error && <span className="text-xs text-red-600">{u.error}</span>}
-        {u.status === 'pending_review' && !editing && (
-          <button type="button" className={`${btn} border-green-300 text-green-800`} onClick={() => void actions.send(u.id)}>✓ Send</button>
-        )}
-        {u.status === 'interrupted' && !editing && (
-          <button type="button" className={`${btn} border-green-300 text-green-800`} onClick={() => void actions.send(u.id)}>↻ Send again</button>
-        )}
-        {canEdit && !editing && <button type="button" className={btn} onClick={beginEdit}>✎ Edit</button>}
-        {(u.status === 'pending_review' || u.status === 'failed' || u.status === 'translating' || u.status === 'interrupted') && (
-          <button type="button" aria-label="Discard" className={btn} onClick={() => void actions.discard(u.id)}>✕</button>
-        )}
-      </div>
+      {stage ? (
+        <p className={`${tag} ${stage.done ? 'text-green-700' : 'text-blue-700'}`}>{stage.text}</p>
+      ) : null}
+
+      {!editing && (canEdit || u.status === 'interrupted' || (!stage && STATUS_LABEL[u.status])) && (
+        <div className={`flex flex-wrap items-center ${compact ? 'gap-1.5' : 'gap-2'} pt-1`}>
+          {u.status === 'failed' && (
+            <button type="button" className={`${secondary} text-red-700`} onMouseDown={keepFocus}
+              onClick={() => void actions.retry(u.id)}>{STATUS_LABEL.failed}</button>
+          )}
+          {u.status === 'pending_review' && (
+            <button type="button" aria-label={compact ? 'Send sentence' : undefined} title={u.maybeOther ? undefined : 'Send (⌥⏎)'}
+              className={primary} onMouseDown={keepFocus} onClick={() => void actions.send(u.id)}>✓ Send</button>
+          )}
+          {u.status === 'interrupted' && (
+            <button type="button" aria-label={compact ? 'Send sentence again' : undefined} className={primary}
+              onMouseDown={keepFocus} onClick={() => void actions.send(u.id)}>↻ Send again</button>
+          )}
+          {canEdit && (
+            <button type="button" className={secondary} onMouseDown={keepFocus}
+              onClick={() => (onEdit ? onEdit(u.id) : beginEdit())}>✎ Edit</button>
+          )}
+          {canDiscard && (
+            <button type="button" aria-label={compact ? 'Discard sentence' : 'Discard'} className={secondary}
+              onMouseDown={keepFocus} onClick={() => void actions.discard(u.id)}>✕</button>
+          )}
+          {u.status === 'failed' && u.error && <span className={`${tag} text-red-600`}>{u.error}</span>}
+          {u.status !== 'failed' && !stage && STATUS_LABEL[u.status] && (
+            <span role="status" className={`ml-auto ${tag} ${STATUS_TONE[u.status] ?? 'text-gray-500'}`}>{STATUS_LABEL[u.status]}</span>
+          )}
+        </div>
+      )}
     </div>
   );
 }

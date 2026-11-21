@@ -152,6 +152,9 @@ impl SpeakStt for ScribeStt {
     fn close(&self) {
         self.0.shutdown();
     }
+    fn partials(&self) -> Option<tokio::sync::broadcast::Receiver<String>> {
+        Some(self.0.subscribe_partials())
+    }
 }
 
 /// Claude: streaming translation, and the plain request used for enrichment.
@@ -191,7 +194,12 @@ pub struct SpeakManager {
 }
 
 pub fn session_config(s: &SpeakSettings) -> SessionConfig {
-    SessionConfig { mode: s.mode.clone(), level: s.level.clone(), pass_through_when_paused: s.pass_through_when_paused }
+    SessionConfig {
+        mode: s.mode.clone(),
+        level: s.level.clone(),
+        pass_through_when_paused: s.pass_through_when_paused,
+        other_voice_timeout: super::session::OTHER_VOICE_TIMEOUT,
+    }
 }
 
 async fn current_session<R: Runtime>(app: &AppHandle<R>) -> Option<SpeakSession> {
@@ -324,6 +332,7 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
             let session = running.session.clone();
             *guard = Some(running);
             drop(guard);
+            shortcuts::reset_taken_reports();
             shortcuts::register_toggle(app);
             follow_review_shortcuts(app, review);
             follow_device_faults(app, session, fault_rx);

@@ -20,6 +20,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::capture::CaptureEvent;
 use super::cost::{CostCounter, SpeakCost};
+use super::levels::{LevelGate, MicMeter, LEVELS_EVENT, LEVEL_INTERVAL};
 use super::output::{FaultSender, OutputSink, OutputSource, ERR_OUTPUT_STOPPED};
 use super::queue::{QueueEvent, SpeakQueue, SpeechSink};
 use super::settings::MODE_AUTO;
@@ -34,6 +35,14 @@ pub const STATE_EVENT: &str = "speak-state";
 pub const UTTERANCE_EVENT: &str = "speak-utterance";
 pub const COST_EVENT: &str = "speak-cost";
 pub const NOTICE_EVENT: &str = "speak-notice";
+/// Scribe partials of the speech in progress (`{ text }`; empty clears the line).
+pub const PARTIAL_EVENT: &str = "speak-partial";
+/// `kind` of a notice about one failed sentence: the card shows it, so the main window
+/// does not toast it (the widget still shows it in its notice line).
+pub const NOTICE_SENTENCE_FAILED: &str = "sentence-failed";
+/// An English voice sentence (maybe another participant on open speakers) nobody sent
+/// or edited is discarded after this long.
+pub const OTHER_VOICE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Speaker of the spoken lines saved with a meeting.
 pub const SPEAKER_LABEL: &str = "Me (translated)";
 /// Shorter VAD segments are noise, not speech (same floor as the meeting pipeline: 50 ms).
@@ -76,6 +85,59 @@ pub enum UtteranceStatus {
     Interrupted,
 }
 
+/// When a sentence passed each stage (wall clock, ms since the epoch): `heard` = the
+/// speech ended (or the text was typed), `translated` = the English was complete,
+/// `sent` = handed to the voice, `reached` = its last sample was played on the meeting
+/// device. A new translation clears the later stages; a new send clears `reached`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stages {
+    pub heard: Option<u64>,
+    pub translated: Option<u64>,
+    pub sent: Option<u64>,
+    pub reached: Option<u64>,
+}
+
+fn now_ms() -> u64 {
+    chrono::Utc::now().timestamp_millis().max(0) as u64
+}
+
+/// The pause state the capture thread reads. A pause stores `paused` before it moves
+/// the generation, and a reader loads the generation before `paused`: a reader that
+/// sees the new generation also sees `paused`, so no pre-pause buffer is fed to the
+/// freshly reset detector.
+#[derive(Default)]
+pub struct PauseFlags {
+    paused: AtomicBool,
+    generation: AtomicU64,
+}
+
+impl PauseFlags {
+    fn pause(&self) {
+        self.pause_with(|| {})
+    }
+
+    fn pause_with(&self, between: impl FnOnce()) {
+        self.paused.store(true, Ordering::SeqCst);
+        between();
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+    }
+
+    /// `(generation, paused)`.
+    pub fn read(&self) -> (u64, bool) {
+        self.read_with(|| {})
+    }
+
+    fn read_with(&self, between: impl FnOnce()) -> (u64, bool) {
+        let generation = self.generation.load(Ordering::SeqCst);
+        between();
+        (generation, self.paused.load(Ordering::SeqCst))
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum UtteranceSource {
@@ -99,6 +161,13 @@ pub struct Utterance {
     /// User-facing reason when `status` is `failed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default)]
+    pub stages: Stages,
+    /// English voice input: maybe another participant heard through open speakers.
+    /// Sent by a click only (never by ⌥⏎ / ⌥⌫) and discarded after
+    /// `OTHER_VOICE_TIMEOUT` unless sent or edited.
+    #[serde(default, rename = "maybeOther")]
+    pub maybe_other: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +203,10 @@ pub trait SpeakStt: Send + Sync {
     /// The committed text of one speech segment (16 kHz mono).
     async fn transcribe(&self, pcm16k: &[f32]) -> Result<String, String>;
     fn close(&self) {}
+    /// Partial transcripts of the speech in progress (empty text: cleared), if any.
+    fn partials(&self) -> Option<tokio::sync::broadcast::Receiver<String>> {
+        None
+    }
 }
 
 /// Translation (streaming) and the plain enrichment request (Claude in production).
@@ -151,6 +224,10 @@ pub trait SpeakOutput: Send + Sync {
     fn push_passthrough(&self, samples: &[f32], rate: u32);
     fn cut_speech(&self);
     fn pending_samples(&self) -> usize;
+    /// Level (0..1) of what the meeting device is playing now.
+    fn out_level(&self) -> f32 {
+        0.0
+    }
 }
 
 impl SpeakOutput for OutputSink {
@@ -168,6 +245,9 @@ impl SpeakOutput for OutputSink {
     }
     fn pending_samples(&self) -> usize {
         OutputSink::pending_samples(self)
+    }
+    fn out_level(&self) -> f32 {
+        OutputSink::out_level(self)
     }
 }
 
@@ -223,6 +303,8 @@ pub struct SessionConfig {
     /// "off" | "correct" | "rephrase" | "enrich"
     pub level: String,
     pub pass_through_when_paused: bool,
+    /// See `OTHER_VOICE_TIMEOUT` (shorter in tests).
+    pub other_voice_timeout: Duration,
 }
 
 pub struct SessionDeps {
@@ -290,6 +372,8 @@ enum Msg {
     Delta { id: u64, epoch: u64, delta: SpeakDelta },
     Enriched { id: u64, epoch: u64, items: Vec<Enrichment> },
     Queue(QueueEvent),
+    /// An English voice sentence waited `other_voice_timeout` (since that instant).
+    ExpireOther { id: u64, since: Instant },
 }
 
 const ERR_NOT_RUNNING: &str = "Speak translated is not running.";
@@ -301,10 +385,10 @@ pub struct SpeakSession {
     tx: mpsc::UnboundedSender<Msg>,
     /// Capture events with the pause generation they were captured in.
     stt_tx: mpsc::UnboundedSender<(CaptureEvent, u64)>,
-    paused: Arc<AtomicBool>,
+    pause: Arc<PauseFlags>,
     pass_through: Arc<AtomicBool>,
     review: watch::Receiver<bool>,
-    pause_gen: Arc<AtomicU64>,
+    mic: Arc<MicMeter>,
 }
 
 impl SpeakSession {
@@ -314,10 +398,10 @@ impl SpeakSession {
         let (tx, rx) = mpsc::unbounded_channel();
         let (stt_tx, stt_rx) = mpsc::unbounded_channel();
         let (queue_tx, mut queue_rx) = mpsc::unbounded_channel::<QueueEvent>();
-        let paused = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(PauseFlags::default());
         let pass_through = Arc::new(AtomicBool::new(config.pass_through_when_paused));
         let (review_tx, review) = watch::channel(false);
-        let pause_gen = Arc::new(AtomicU64::new(0));
+        let mic = Arc::new(MicMeter::default());
         let queue = SpeakQueue::new(
             deps.tts.clone(),
             Arc::new(QueueSink(deps.output.clone())),
@@ -341,6 +425,10 @@ impl SpeakSession {
             deps.events.clone(),
             tx.clone(),
         ));
+        let side_tasks = vec![
+            tokio::spawn(run_levels(mic.clone(), deps.output.clone(), deps.events.clone())),
+            tokio::spawn(run_partials(deps.stt.partials(), deps.events.clone())),
+        ];
         let key = (chrono::Utc::now().timestamp_millis().max(0) as u64)
             .wrapping_mul(1000)
             .wrapping_add(SESSION_SEQ.fetch_add(1, Ordering::SeqCst) % 1000);
@@ -356,7 +444,7 @@ impl SpeakSession {
             tx: tx.clone(),
             config,
             state: RunState::Listening,
-            paused: paused.clone(),
+            pause: pause.clone(),
             pass_through: pass_through.clone(),
             session_key: key,
             utts: BTreeMap::new(),
@@ -368,13 +456,13 @@ impl SpeakSession {
             started_at: HashMap::new(),
             review_tx,
             last_review_action: None,
-            pause_gen: pause_gen.clone(),
             faults: deps.faults,
+            side_tasks,
         };
         actor.output.set_source(OutputSource::Silence);
         actor.emit_state(None);
         tokio::spawn(actor.run(rx));
-        SpeakSession { tx, stt_tx, paused, pass_through, review, pause_gen }
+        SpeakSession { tx, stt_tx, pause, pass_through, review, mic }
     }
 
     /// From the capture thread: never blocks.
@@ -383,7 +471,17 @@ impl SpeakSession {
     }
 
     pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::SeqCst)
+        self.pause.read().1
+    }
+
+    /// `(pause generation, paused)`, read in the order that pairs with a pause's writes.
+    pub fn pause_state(&self) -> (u64, bool) {
+        self.pause.read()
+    }
+
+    /// Where the capture records the microphone level (on its processing thread).
+    pub fn mic_meter(&self) -> Arc<MicMeter> {
+        self.mic.clone()
     }
 
     pub fn pass_through(&self) -> bool {
@@ -392,7 +490,7 @@ impl SpeakSession {
 
     /// Moves at every pause: the capture drops the speech in progress when it changes.
     pub fn pause_generation(&self) -> u64 {
-        self.pause_gen.load(Ordering::SeqCst)
+        self.pause.read().0
     }
 
     /// Same running session (handles are clones).
@@ -484,6 +582,33 @@ impl SpeakSession {
 
 static SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// `speak-levels` at most every `LEVEL_INTERVAL`, only when a level changed.
+async fn run_levels(mic: Arc<MicMeter>, output: Arc<dyn SpeakOutput>, events: Arc<dyn TranslationSink>) {
+    let mut gate = LevelGate::default();
+    let mut tick = tokio::time::interval(LEVEL_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        if let Some((m, o)) = gate.offer(Instant::now(), mic.take(), output.out_level()) {
+            events.emit_json(LEVELS_EVENT, serde_json::json!({ "mic": m, "out": o }));
+        }
+    }
+}
+
+/// Scribe partials as `speak-partial` (at most 10 per second, the latest never lost).
+async fn run_partials(rx: Option<tokio::sync::broadcast::Receiver<String>>, events: Arc<dyn TranslationSink>) {
+    let Some(rx) = rx else { return };
+    let sink: crate::audio::transcription::live_partials::PartialSink = Arc::new(move |text: &str| {
+        events.emit_json(PARTIAL_EVENT, serde_json::json!({ "text": text }));
+    });
+    crate::audio::transcription::live_partials::run_partial_emitter(
+        rx,
+        sink,
+        crate::audio::transcription::live_partials::PARTIAL_INTERVAL,
+    )
+    .await;
+}
+
 /// Streams speech frames ahead and transcribes each segment, one at a time (Scribe has
 /// one socket). Seconds are counted from the segments sent.
 async fn stt_worker(
@@ -551,7 +676,7 @@ struct Actor {
     tx: mpsc::UnboundedSender<Msg>,
     config: SessionConfig,
     state: RunState,
-    paused: Arc<AtomicBool>,
+    pause: Arc<PauseFlags>,
     pass_through: Arc<AtomicBool>,
     session_key: u64,
     utts: BTreeMap<u64, Utt>,
@@ -569,8 +694,9 @@ struct Actor {
     review_tx: watch::Sender<bool>,
     /// Last send or discard, from any path (debounce of the review shortcuts).
     last_review_action: Option<Instant>,
-    pause_gen: Arc<AtomicU64>,
     faults: Option<FaultSender>,
+    /// Levels and partials emitters (stopped at shutdown).
+    side_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl Actor {
@@ -590,7 +716,7 @@ impl Actor {
                     let id = self.new_utt(UtteranceSource::Voice, String::new(), UtteranceStatus::Transcribing);
                     // Reaching the session while paused, or captured before a pause since,
                     // it was said before the pause.
-                    if self.state == RunState::Paused || gen != self.pause_gen.load(Ordering::SeqCst) {
+                    if self.state == RunState::Paused || gen != self.pause.read().0 {
                         if let Some(u) = self.utts.get_mut(&id) {
                             u.manual = true;
                         }
@@ -602,6 +728,7 @@ impl Actor {
                 Msg::Delta { id, epoch, delta } => self.on_delta(id, epoch, delta),
                 Msg::Enriched { id, epoch, items } => self.on_enriched(id, epoch, items),
                 Msg::Queue(e) => self.on_queue(e),
+                Msg::ExpireOther { id, since } => self.expire_other(id, since),
             }
         }
     }
@@ -616,7 +743,8 @@ impl Actor {
         if let Some(u) = self.utts.get(&id) {
             self.events.emit_json(UTTERANCE_EVENT, serde_json::to_value(&u.u).unwrap_or_default());
         }
-        let pending = self.utts.values().any(|u| u.u.status == UtteranceStatus::PendingReview);
+        // Flagged English voice sentences are click-only: they never need the shortcuts.
+        let pending = self.utts.values().any(|u| u.u.status == UtteranceStatus::PendingReview && !u.u.maybe_other);
         self.review_tx.send_if_modified(|v| std::mem::replace(v, pending) != pending);
     }
 
@@ -633,6 +761,10 @@ impl Actor {
         self.events.emit_json(NOTICE_EVENT, serde_json::json!({ "message": message }));
     }
 
+    fn clear_partial(&self) {
+        self.events.emit_json(PARTIAL_EVENT, serde_json::json!({ "text": "" }));
+    }
+
     fn new_utt(&mut self, source: UtteranceSource, said: String, status: UtteranceStatus) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -646,6 +778,8 @@ impl Actor {
             enrichments: Vec::new(),
             source,
             error: None,
+            stages: Stages { heard: Some(now_ms()), ..Stages::default() },
+            maybe_other: false,
         };
         self.utts.insert(
             id,
@@ -659,22 +793,59 @@ impl Actor {
     }
 
     fn set_status(&mut self, id: u64, status: UtteranceStatus) {
+        let mut expire = None;
         if let Some(u) = self.utts.get_mut(&id) {
             if status == UtteranceStatus::PendingReview && u.u.status != UtteranceStatus::PendingReview {
-                u.pending_since = Some(Instant::now());
+                let since = Instant::now();
+                u.pending_since = Some(since);
+                if u.u.maybe_other {
+                    expire = Some(since);
+                }
             }
             u.u.status = status;
             if status != UtteranceStatus::Failed {
                 u.u.error = None;
             }
         }
+        if let Some(since) = expire {
+            let (tx, after) = (self.tx.clone(), self.config.other_voice_timeout);
+            tokio::spawn(async move {
+                tokio::time::sleep(after).await;
+                let _ = tx.send(Msg::ExpireOther { id, since });
+            });
+        }
         self.emit_utt(id);
     }
 
+    /// A flagged English voice sentence still waiting since `since`: nobody claimed it.
+    fn expire_other(&mut self, id: u64, since: Instant) {
+        let waiting = self.utts.get(&id).is_some_and(|u| {
+            u.u.maybe_other && u.u.status == UtteranceStatus::PendingReview && u.pending_since == Some(since)
+        });
+        if waiting {
+            if let Some(u) = self.utts.get_mut(&id) {
+                u.epoch += 1;
+                u.ready = false;
+            }
+            self.set_status(id, UtteranceStatus::Discarded);
+        }
+    }
+
     /// Failed (with a user-facing reason, never the sentence text). Also a notice, so
-    /// the widget shows it even when newer sentences follow at once.
+    /// the widget shows it even when newer sentences follow at once; marked as a
+    /// sentence failure, so the main window (where the card shows it) does not toast it.
     fn fail(&mut self, id: u64, message: String) {
-        self.notice(&format!("A sentence was not spoken: {message}"));
+        self.events.emit_json(
+            NOTICE_EVENT,
+            serde_json::json!({
+                "message": format!("A sentence was not spoken: {message}"),
+                "kind": NOTICE_SENTENCE_FAILED,
+            }),
+        );
+        self.fail_quietly(id, message);
+    }
+
+    fn fail_quietly(&mut self, id: u64, message: String) {
         if let Some(u) = self.utts.get_mut(&id) {
             u.u.status = UtteranceStatus::Failed;
             u.u.error = Some(message);
@@ -719,6 +890,7 @@ impl Actor {
         utt.u.improved = None;
         utt.u.enrichments.clear();
         utt.u.error = None;
+        utt.u.stages = Stages { heard: utt.u.stages.heard, ..Stages::default() };
         utt.english_input = crate::translation::detect::needs_translation(&utt.u.said);
         if utt.english_input && utt.u.source == UtteranceSource::Voice {
             utt.manual = true;
@@ -789,6 +961,8 @@ impl Actor {
             Ok(text) => match non_empty(text) {
                 Some(text) => {
                     if let Some(u) = self.utts.get_mut(&id) {
+                        // English heard by the microphone: maybe another participant.
+                        u.u.maybe_other = crate::translation::detect::needs_translation(&text);
                         u.u.said = text;
                     }
                     self.start_translation(id);
@@ -823,6 +997,7 @@ impl Actor {
                     if let Some(text) = non_empty(text) {
                         utt.u.heard = Some(text);
                         utt.ready = true;
+                        utt.u.stages.translated.get_or_insert_with(now_ms);
                         self.after_ready(id);
                     }
                 }
@@ -838,6 +1013,9 @@ impl Actor {
                 utt.u.improved = non_empty(r.improved);
                 utt.u.back = if utt.english_input { None } else { non_empty(r.back_translation) };
                 utt.ready = utt.u.heard.is_some();
+                if utt.ready {
+                    utt.u.stages.translated.get_or_insert_with(now_ms);
+                }
                 let ready = utt.ready;
                 if ready && !was_ready {
                     self.after_ready(id);
@@ -905,6 +1083,8 @@ impl Actor {
         let Some(text) = utt.u.heard.clone().and_then(non_empty) else { return };
         utt.u.status = UtteranceStatus::Queued;
         utt.u.error = None;
+        utt.u.stages.sent = Some(now_ms());
+        utt.u.stages.reached = None;
         let accepted: Vec<String> = utt
             .u
             .enrichments
@@ -981,6 +1161,11 @@ impl Actor {
                     match addition {
                         None => {
                             if matches!(self.status(id), Some(UtteranceStatus::Queued | UtteranceStatus::Speaking)) {
+                                // The queue reports Spoken once the device has played the
+                                // last sample: it reached the meeting.
+                                if let Some(u) = self.utts.get_mut(&id) {
+                                    u.u.stages.reached = Some(now_ms());
+                                }
                                 self.set_status(id, UtteranceStatus::Spoken);
                                 self.save_spoken(id);
                             }
@@ -1046,14 +1231,33 @@ impl Actor {
         }
     }
 
+    /// Everything stops. Sentences queued or speaking are updated before `off`: failed
+    /// when a device fault stopped the session (no notice each: the fault has its own),
+    /// interrupted on a plain Off. Never left on "Speaking".
     fn shutdown(&mut self, error: Option<String>) {
-        self.queue.stop();
+        match &error {
+            None => self.stop_items(),
+            Some(_) => {
+                self.queue.stop();
+                let items: Vec<u64> = self.in_queue.drain().filter_map(|(_, (id, a))| a.is_none().then_some(id)).collect();
+                for id in items {
+                    if matches!(self.status(id), Some(UtteranceStatus::Queued | UtteranceStatus::Speaking)) {
+                        self.fail_quietly(id, "This sentence was not spoken: speak translated stopped.".to_string());
+                    }
+                }
+            }
+        }
         self.in_queue.clear();
         self.output.set_source(OutputSource::Silence);
         self.stt.close();
         self.stt_task.abort();
+        for task in self.side_tasks.drain(..) {
+            task.abort();
+        }
+        self.clear_partial();
+        self.events.emit_json(LEVELS_EVENT, serde_json::json!({ "mic": 0.0, "out": 0.0 }));
         self.state = RunState::Off;
-        self.paused.store(false, Ordering::SeqCst);
+        self.pause.resume();
         self.review_tx.send_if_modified(|v| std::mem::replace(v, false));
         self.emit_state(error);
     }
@@ -1062,7 +1266,7 @@ impl Actor {
         let pending = self
             .utts
             .values()
-            .filter(|u| u.u.status == UtteranceStatus::PendingReview)
+            .filter(|u| u.u.status == UtteranceStatus::PendingReview && !u.u.maybe_other)
             .map(|u| (u.u.id, u.pending_since.unwrap_or_else(Instant::now)));
         shortcut_target(pending, self.last_review_action, Instant::now())
     }
@@ -1127,16 +1331,16 @@ impl Actor {
                         }
                     }
                     self.state = RunState::Paused;
-                    self.pause_gen.fetch_add(1, Ordering::SeqCst);
-                    self.paused.store(true, Ordering::SeqCst);
+                    self.pause.pause();
                     self.update_source();
+                    self.clear_partial();
                     self.emit_state(None);
                 }
             }
             Command::Resume => {
                 if self.state == RunState::Paused {
                     self.state = RunState::Listening;
-                    self.paused.store(false, Ordering::SeqCst);
+                    self.pause.resume();
                     self.update_source();
                     self.emit_state(None);
                     self.release_auto();
@@ -1169,6 +1373,8 @@ impl Actor {
                 ) {
                     return Err("This sentence can no longer be edited.".to_string());
                 }
+                // Edited: the user's own sentence now (no longer "maybe another participant").
+                utt.u.maybe_other = false;
                 if let Some(arabic) = arabic.and_then(non_empty) {
                     // Re-translated, then waits for review in both modes.
                     utt.u.said = arabic;
@@ -1184,6 +1390,7 @@ impl Actor {
                     utt.u.heard = Some(english);
                     utt.u.back = None;
                     utt.u.enrichments.clear();
+                    utt.u.stages = Stages { heard: utt.u.stages.heard, translated: Some(now_ms()), ..Stages::default() };
                     self.forget_additions(id);
                     self.set_status(id, UtteranceStatus::PendingReview);
                     self.release_auto();
@@ -1217,6 +1424,8 @@ impl Actor {
                     });
                 } else if utt.ready && utt.u.heard.is_some() {
                     // The translation was fine; speaking failed: send it again after review.
+                    utt.u.stages.sent = None;
+                    utt.u.stages.reached = None;
                     self.set_status(id, UtteranceStatus::PendingReview);
                 } else {
                     self.start_translation(id);
@@ -1284,10 +1493,20 @@ mod tests {
         frames: Mutex<usize>,
         reply: Mutex<Option<String>>,
         gate: Mutex<Option<Arc<Notify>>>,
+        partials: std::sync::OnceLock<tokio::sync::broadcast::Sender<String>>,
+    }
+
+    impl MockStt {
+        fn partial_sender(&self) -> tokio::sync::broadcast::Sender<String> {
+            self.partials.get_or_init(|| tokio::sync::broadcast::channel(16).0).clone()
+        }
     }
 
     #[async_trait]
     impl SpeakStt for MockStt {
+        fn partials(&self) -> Option<tokio::sync::broadcast::Receiver<String>> {
+            Some(self.partial_sender().subscribe())
+        }
         async fn push_frames(&self, _f: &LiveSpeechFrame) {
             *self.frames.lock().unwrap() += 1;
         }
@@ -1445,7 +1664,12 @@ mod tests {
     }
 
     fn config(mode: &str, level: &str) -> SessionConfig {
-        SessionConfig { mode: mode.into(), level: level.into(), pass_through_when_paused: true }
+        SessionConfig {
+            mode: mode.into(),
+            level: level.into(),
+            pass_through_when_paused: true,
+            other_voice_timeout: OTHER_VOICE_TIMEOUT,
+        }
     }
 
     fn harness_with(cfg: SessionConfig, translator: MockTranslator, meeting: Arc<dyn MeetingHook>) -> Harness {
@@ -2138,6 +2362,187 @@ mod tests {
         assert_eq!(row, ("a".into(), "EN:a".into(), "en".into(), SPEAKER_LABEL.into(), 12.5));
     }
 
+    #[tokio::test]
+    async fn stages_recorded() {
+        let h = harness("review", "correct");
+        let a = h.session.type_text("stall a".into()).await.unwrap();
+        let u = wait_status(&h, a, UtteranceStatus::PendingReview).await;
+        let heard = u.stages.heard.expect("heard");
+        let translated = u.stages.translated.expect("translated");
+        assert!(heard <= translated);
+        assert_eq!((u.stages.sent, u.stages.reached), (None, None), "waits for review: not sent");
+        h.session.send(a).await.unwrap();
+        let u = wait_status(&h, a, UtteranceStatus::Speaking).await;
+        assert!(u.stages.sent.expect("sent") >= translated);
+        assert_eq!(u.stages.reached, None, "still playing: not reached");
+        h.session.stop_audio().await.unwrap();
+        let u = wait_status(&h, a, UtteranceStatus::Interrupted).await;
+        assert_eq!(u.stages.reached, None, "cut: never reached the meeting");
+
+        let b = h.session.type_text("b".into()).await.unwrap();
+        wait_status(&h, b, UtteranceStatus::PendingReview).await;
+        h.session.send(b).await.unwrap();
+        let u = wait_status(&h, b, UtteranceStatus::Spoken).await;
+        let s = u.stages;
+        let (h0, t, se, r) = (s.heard.unwrap(), s.translated.unwrap(), s.sent.unwrap(), s.reached.expect("reached"));
+        assert!(h0 <= t && t <= se && se <= r, "{s:?}");
+        let v = serde_json::to_value(&u).unwrap();
+        assert!(v["stages"]["reached"].is_u64(), "{v}");
+    }
+
+    #[tokio::test]
+    async fn levels_throttled_and_off_callback() {
+        let h = harness("review", "correct");
+        // The microphone level is measured where the processing thread runs the VAD
+        // (CaptureProcessor), from what the audio callback handed over.
+        let mut p = CaptureProcessor::new(MockDetector::default(), 16_000).with_meter(h.session.mic_meter());
+        let out = MockOutput::default();
+        let start = Instant::now();
+        // The level changes faster than the events may go out.
+        while start.elapsed() < Duration::from_millis(1000) {
+            let amp = [0.5, 0.02, 0.2, 0.05][(start.elapsed().as_millis() / 30 % 4) as usize];
+            p.process(&[amp; 160], false, 0, true, &out, &mut |_| {});
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        settle().await;
+        let levels: Vec<serde_json::Value> = h.events.0.lock().unwrap().iter()
+            .filter(|(e, _)| e == super::super::levels::LEVELS_EVENT)
+            .map(|(_, p)| p.clone())
+            .collect();
+        assert!(levels.len() >= 5, "levels are emitted: {}", levels.len());
+        assert!(levels.len() <= 17, "at most 15 per second: {}", levels.len());
+        assert!(levels.iter().any(|l| l["mic"].as_f64().unwrap_or(0.0) > 0.3), "{levels:?}");
+        assert!(levels.iter().all(|l| l["out"].is_number()));
+    }
+
+    #[tokio::test]
+    async fn partials_forwarded_and_cleared() {
+        let h = harness("review", "correct");
+        let tx = h.stt.partial_sender();
+        let _ = tx.send("أهلا".to_string());
+        settle().await;
+        let partials = || -> Vec<String> {
+            h.events.0.lock().unwrap().iter()
+                .filter(|(e, _)| e == PARTIAL_EVENT)
+                .map(|(_, p)| p["text"].as_str().unwrap_or("?").to_string())
+                .collect()
+        };
+        assert_eq!(partials(), vec!["أهلا".to_string()]);
+        h.session.pause().await.unwrap();
+        assert_eq!(partials().last().map(String::as_str), Some(""), "pause clears the partial line");
+        h.session.resume().await.unwrap();
+        let _ = tx.send("ثاني".to_string());
+        settle().await;
+        h.session.shutdown().await;
+        assert_eq!(partials().last().map(String::as_str), Some(""), "off clears the partial line");
+    }
+
+    #[tokio::test]
+    async fn english_voice_is_flagged_click_only_and_expires() {
+        let meeting = Arc::new(MockMeeting::default());
+        let cfg = SessionConfig { other_voice_timeout: Duration::from_millis(900), ..config("review", "correct") };
+        let h = harness_with(cfg, MockTranslator::default(), meeting);
+        let mut watch = h.session.review_watch();
+        *h.stt.reply.lock().unwrap() = Some("could you share the screen please".into());
+        h.session.capture_event(CaptureEvent::Segment(vec![0.2; 1600]));
+        let u = wait_status(&h, 1, UtteranceStatus::PendingReview).await;
+        assert!(u.maybe_other, "flagged: maybe another participant");
+        assert_eq!(serde_json::to_value(&u).unwrap()["maybeOther"], true);
+        assert!(!*watch.borrow_and_update(), "does not register the review shortcuts");
+        settled_for_shortcut().await;
+        assert_eq!(h.session.send_oldest().await.unwrap(), None, "never a shortcut target");
+        assert_eq!(h.session.discard_oldest().await.unwrap(), None);
+        // Unanswered: discarded by itself.
+        wait_status(&h, 1, UtteranceStatus::Discarded).await;
+
+        // Arabic sentences are not flagged and still use the shortcuts.
+        *h.stt.reply.lock().unwrap() = None;
+        h.session.capture_event(CaptureEvent::Segment(vec![0.2; 1600]));
+        let u = wait_status(&h, 2, UtteranceStatus::PendingReview).await;
+        assert!(!u.maybe_other);
+        assert!(*watch.borrow_and_update());
+
+        // A click still sends a flagged one; an edit makes it the user's own (no expiry).
+        *h.stt.reply.lock().unwrap() = Some("thanks everyone for joining".into());
+        h.session.capture_event(CaptureEvent::Segment(vec![0.2; 1600]));
+        wait_status(&h, 3, UtteranceStatus::PendingReview).await;
+        h.session.edit(3, Some("Thanks for joining.".into()), None).await.unwrap();
+        let u = utt(&h, 3).await;
+        assert!(!u.maybe_other);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(utt(&h, 3).await.status, UtteranceStatus::PendingReview, "edited: not expired");
+        *h.stt.reply.lock().unwrap() = Some("see you next week then".into());
+        h.session.capture_event(CaptureEvent::Segment(vec![0.2; 1600]));
+        wait_status(&h, 4, UtteranceStatus::PendingReview).await;
+        h.session.send(4).await.unwrap();
+        wait_status(&h, 4, UtteranceStatus::Spoken).await;
+    }
+
+    #[tokio::test]
+    async fn fault_fails_queued_items_and_off_interrupts_them() {
+        let h = harness("review", "correct");
+        let a = h.session.type_text("stall a".into()).await.unwrap();
+        let b = h.session.type_text("b".into()).await.unwrap();
+        wait_status(&h, b, UtteranceStatus::PendingReview).await;
+        h.session.send(a).await.unwrap();
+        settled_for_shortcut().await;
+        h.session.send(b).await.unwrap();
+        wait_status(&h, a, UtteranceStatus::Speaking).await;
+        assert_eq!(utt(&h, b).await.status, UtteranceStatus::Queued);
+        h.session.shutdown_with_error("The output device stopped.".into()).await;
+        let events = h.events.0.lock().unwrap().clone();
+        let last_of = |id: u64| events.iter().rev()
+            .find(|(e, p)| e == UTTERANCE_EVENT && p["id"] == id)
+            .map(|(_, p)| p.clone()).unwrap();
+        assert_eq!(last_of(a)["status"], "failed");
+        assert_eq!(last_of(b)["status"], "failed");
+        assert!(last_of(a)["error"].as_str().unwrap().contains("not spoken"), "{}", last_of(a));
+        let state_at = events.iter().position(|(e, _)| e == STATE_EVENT && events.len() > 0).unwrap();
+        let _ = state_at;
+        let last_state = events.iter().rposition(|(e, _)| e == STATE_EVENT).unwrap();
+        let last_utt = events.iter().rposition(|(e, _)| e == UTTERANCE_EVENT).unwrap();
+        assert!(last_utt < last_state, "the items change before off");
+        let notices = events.iter().filter(|(e, _)| e == NOTICE_EVENT).count();
+        assert_eq!(notices, 0, "no notice per sentence at a fault (the device notice is enough)");
+
+        // A plain Off: what was playing is interrupted, not left on Speaking.
+        let h = harness("review", "correct");
+        let c = h.session.type_text("stall c".into()).await.unwrap();
+        wait_status(&h, c, UtteranceStatus::PendingReview).await;
+        h.session.send(c).await.unwrap();
+        wait_status(&h, c, UtteranceStatus::Speaking).await;
+        h.session.shutdown().await;
+        let events = h.events.0.lock().unwrap().clone();
+        let last = events.iter().rev().find(|(e, p)| e == UTTERANCE_EVENT && p["id"] == c).unwrap();
+        assert_eq!(last.1["status"], "interrupted");
+    }
+
+    #[tokio::test]
+    async fn failure_notices_are_marked_as_sentence_failures() {
+        let h = harness("auto", "correct");
+        let bad = h.session.type_text("fail me".into()).await.unwrap();
+        wait_status(&h, bad, UtteranceStatus::Failed).await;
+        let events = h.events.0.lock().unwrap().clone();
+        let notice = events.iter().find(|(e, _)| e == NOTICE_EVENT).unwrap();
+        assert_eq!(notice.1["kind"], NOTICE_SENTENCE_FAILED);
+    }
+
+    #[test]
+    fn pause_flags_are_read_in_the_reverse_of_their_write_order() {
+        let f = PauseFlags::default();
+        // A reader between the two writes of a pause: seeing the new generation means
+        // seeing "paused" too, so no pre-pause audio is fed to the reset detector.
+        f.pause_with(|| {
+            let (gen, paused) = f.read();
+            assert!(gen == 0 || paused, "new generation seen while not paused");
+        });
+        assert_eq!(f.read(), (1, true));
+        f.resume();
+        // A pause between the reader's two loads: old generation, paused.
+        assert_eq!(f.read_with(|| f.pause()), (1, true));
+        assert_eq!(f.read(), (2, true));
+    }
+
     #[test]
     fn utterance_wire_format() {
         let u = Utterance {
@@ -2150,8 +2555,12 @@ mod tests {
             enrichments: vec![],
             source: UtteranceSource::Typed,
             error: None,
+            stages: Stages::default(),
+            maybe_other: false,
         };
         let v = serde_json::to_value(&u).unwrap();
+        assert_eq!(v["maybeOther"], false);
+        assert_eq!(v["stages"], serde_json::json!({ "heard": null, "translated": null, "sent": null, "reached": null }));
         assert_eq!(v["status"], "pending_review");
         assert_eq!(v["source"], "typed");
         assert!(v.get("error").is_none());

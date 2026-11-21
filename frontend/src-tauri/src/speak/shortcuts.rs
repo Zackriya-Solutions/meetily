@@ -20,6 +20,26 @@ pub enum Action {
     DiscardOldest,
 }
 
+/// Shortcuts already reported as taken by another app in this session: the review
+/// shortcuts are registered again at every new pending sentence, and the notice must
+/// not repeat each time.
+static TAKEN_REPORTED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// True the first time `label` is reported in this session.
+pub fn first_taken_report(label: &'static str) -> bool {
+    let mut seen = TAKEN_REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&label) {
+        return false;
+    }
+    seen.push(label);
+    true
+}
+
+/// A new session reports a taken shortcut again (once).
+pub fn reset_taken_reports() {
+    TAKEN_REPORTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 fn notice<R: Runtime>(app: &AppHandle<R>, message: &str) {
     use tauri::Emitter;
     let _ = app.emit(NOTICE_EVENT, serde_json::json!({ "message": message }));
@@ -70,7 +90,7 @@ mod imp {
                     tauri::async_runtime::spawn(run(app.clone(), action));
                 }
             });
-            if registered.is_err() {
+            if registered.is_err() && first_taken_report(label) {
                 log::warn!("A speak shortcut could not be registered (taken by another app)");
                 notice(app, &format!("The shortcut {label} is used by another app. Use the panel or the widget instead."));
             }
@@ -145,4 +165,19 @@ pub fn register_at_startup<R: Runtime>(app: &AppHandle<R>) {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn taken_shortcut_is_reported_once_per_session() {
+        reset_taken_reports();
+        assert!(first_taken_report("⌥⏎"));
+        assert!(!first_taken_report("⌥⏎"), "the next pending sentence re-registers: no repeat");
+        assert!(first_taken_report("⌥⌫"));
+        reset_taken_reports();
+        assert!(first_taken_report("⌥⏎"), "a new session reports it again");
+    }
 }

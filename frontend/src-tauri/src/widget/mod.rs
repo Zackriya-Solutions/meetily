@@ -5,7 +5,7 @@
 //! current recording only, every new recording shows it again, and it closes
 //! when the recording ends. A "speak translated" session also opens it (without
 //! a recording) and keeps it open until both have ended. The "visible" state is broadcast as
-//! `widget-visibility-changed { visible, recording }` and mirrored in the tray menu.
+//! `widget-visibility-changed { visible, recording, speak }` and mirrored in the tray menu.
 
 pub mod commands;
 pub mod lifecycle;
@@ -82,12 +82,13 @@ impl<R: Runtime> WidgetHost for TauriHost<'_, R> {
         }
     }
 
-    /// `widget-visibility-changed { visible, recording }`, plus the tray's
+    /// `widget-visibility-changed { visible, recording, speak }`, plus the tray's
     /// Show/Hide item when asked.
     fn notify(&self, visibility: Visibility, refresh_tray: bool) {
         let payload = serde_json::json!({
             "visible": visibility.visible(),
             "recording": visibility.is_recording(),
+            "speak": visibility.is_speak(),
         });
         if let Err(e) = self.0.emit(VISIBILITY_EVENT, payload) {
             log::warn!("Recording widget: failed to emit visibility: {}", e);
@@ -160,7 +161,8 @@ pub fn on_speak_ended<R: Runtime>(app: &AppHandle<R>) {
     LIFECYCLE.speak_end(&TauriHost(app));
 }
 
-/// "Show widget" (main window) / tray. Errors when no recording is active.
+/// "Show widget" (main window, speak panel) / tray. Errors when neither a recording nor a
+/// speak session is active.
 pub async fn show<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     let Some(generation) = LIFECYCLE.request_show() else {
         return Err(lifecycle::NO_RECORDING.to_string());
