@@ -1,8 +1,7 @@
-//! The `recording-widget` window: geometry rules, the Rust-owned visibility
-//! state, and window creation. AppKit calls sit behind [`NativeWindow`] so the
-//! rules stay testable; they are real on macOS only.
+//! The `recording-widget` window: geometry rules and window creation. Native
+//! calls sit behind [`NativeWindow`] so the show sequence stays testable; the
+//! AppKit ones are real on macOS only.
 
-use std::sync::Mutex;
 use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 use super::settings::{WidgetSettings, MAX_WIDTH, MIN_WIDTH};
@@ -60,66 +59,30 @@ pub fn restore_position(
     }
 }
 
-/// "Hidden for this recording", owned by Rust and broadcast on change.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Visibility {
-    recording: bool,
-    hidden: bool,
-}
-
-impl Visibility {
-    pub const fn new() -> Self {
-        Self { recording: false, hidden: false }
-    }
-
-    /// Every new recording shows the widget again (when enabled).
-    pub fn begin_recording(&mut self, enabled: bool) {
-        self.recording = true;
-        self.hidden = !enabled;
-    }
-
-    /// ✕: hidden for the current recording only.
-    pub fn hide(&mut self) {
-        self.hidden = true;
-    }
-
-    /// "Show widget" / tray: false when no recording is active.
-    pub fn show(&mut self) -> bool {
-        if self.recording {
-            self.hidden = false;
-        }
-        self.recording
-    }
-
-    pub fn end_recording(&mut self) {
-        self.recording = false;
-        self.hidden = false;
-    }
-
-    pub fn is_recording(&self) -> bool {
-        self.recording
-    }
-
-    pub fn visible(&self) -> bool {
-        self.recording && !self.hidden
-    }
-}
-
-static VISIBILITY: Mutex<Visibility> = Mutex::new(Visibility::new());
-
-pub fn with_visibility<T>(f: impl FnOnce(&mut Visibility) -> T) -> T {
-    let mut guard = VISIBILITY.lock().unwrap_or_else(|e| e.into_inner());
-    f(&mut guard)
-}
-
-/// Window behaviour Tauri does not expose. Real on macOS, a no-op (or the
-/// plain Tauri call) elsewhere.
+/// What showing the widget needs from the native window.
 pub trait NativeWindow {
+    /// Reload the page (a reused window, for the new recording's snapshot).
+    fn reload(&self);
+    /// Keep the window out of screenshots and screen sharing.
+    fn protect_content(&self);
     /// Join every Space and sit over full-screen apps at the floating level.
+    /// AppKit only; a no-op elsewhere.
     fn float_over_fullscreen(&self);
     /// Bring the window to the front without making it key or activating
     /// Meetily (Tauri's `show()` makes the window key).
     fn order_front_without_focus(&self);
+}
+
+/// Every show, of a new or a reused window: protection and the AppKit
+/// behaviour are applied again before the window comes to the front, so they
+/// never depend on how the window was created.
+pub fn present(native: &impl NativeWindow, reload: bool) {
+    if reload {
+        native.reload();
+    }
+    native.protect_content();
+    native.float_over_fullscreen();
+    native.order_front_without_focus();
 }
 
 pub struct TauriNativeWindow<'a, R: Runtime>(pub &'a WebviewWindow<R>);
@@ -178,6 +141,18 @@ impl<R: Runtime> TauriNativeWindow<'_, R> {
 }
 
 impl<R: Runtime> NativeWindow for TauriNativeWindow<'_, R> {
+    fn reload(&self) {
+        if let Err(e) = self.0.eval("window.location.reload()") {
+            log::warn!("Recording widget: reload failed: {}", e);
+        }
+    }
+
+    fn protect_content(&self) {
+        if let Err(e) = self.0.set_content_protected(true) {
+            log::warn!("Recording widget: content protection failed: {}", e);
+        }
+    }
+
     fn float_over_fullscreen(&self) {
         #[cfg(target_os = "macos")]
         self.on_main(appkit::float_over_fullscreen);
@@ -234,10 +209,7 @@ pub fn geometry<R: Runtime>(window: &WebviewWindow<R>) -> Option<(f64, f64, f64)
 /// `reload`: an existing window reloads so it reads the new recording's snapshot.
 pub fn open<R: Runtime>(app: &AppHandle<R>, settings: &WidgetSettings, reload: bool) -> tauri::Result<()> {
     if let Some(window) = app.get_webview_window(WIDGET_LABEL) {
-        if reload {
-            let _ = window.eval("window.location.reload()");
-        }
-        TauriNativeWindow(&window).order_front_without_focus();
+        present(&TauriNativeWindow(&window), reload);
         return Ok(());
     }
 
@@ -260,12 +232,13 @@ pub fn open<R: Runtime>(app: &AppHandle<R>, settings: &WidgetSettings, reload: b
         .visible_on_all_workspaces(true)
         .content_protected(true)
         .focused(false)
+        // The widget is never key (it must not take focus from Meet), so without
+        // this the first click while another app is frontmost only activates it.
+        .accept_first_mouse(true)
         .visible(false)
         .build()?;
 
-    let native = TauriNativeWindow(&window);
-    native.float_over_fullscreen();
-    native.order_front_without_focus();
+    present(&TauriNativeWindow(&window), false);
     Ok(())
 }
 
@@ -300,32 +273,46 @@ mod tests {
         assert_eq!(restore_position(Some((10.0, 40.0)), 360.0, &both, MAIN), (10.0, 40.0));
     }
 
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct Recorder(RefCell<Vec<&'static str>>);
+
+    impl NativeWindow for Recorder {
+        fn reload(&self) {
+            self.0.borrow_mut().push("reload");
+        }
+        fn protect_content(&self) {
+            self.0.borrow_mut().push("protect_content");
+        }
+        fn float_over_fullscreen(&self) {
+            self.0.borrow_mut().push("float_over_fullscreen");
+        }
+        fn order_front_without_focus(&self) {
+            self.0.borrow_mut().push("order_front_without_focus");
+        }
+    }
+
     #[test]
-    fn hidden_flag_resets_on_new_recording() {
-        let mut v = Visibility::new();
-        assert!(!v.visible());
-        assert!(!v.show(), "nothing to show outside a recording");
-        assert!(!v.visible());
+    fn every_show_reapplies_protection_and_overlay_before_ordering_front() {
+        let new_window = Recorder::default();
+        present(&new_window, false);
+        assert_eq!(new_window.0.take(), ["protect_content", "float_over_fullscreen", "order_front_without_focus"]);
 
-        v.begin_recording(true);
-        assert!(v.visible());
-        v.hide();
-        assert!(!v.visible());
-        assert!(v.show());
-        assert!(v.visible());
-        v.hide();
-        v.end_recording();
-        assert!(!v.visible() && !v.is_recording());
+        // A reused window (next recording): reloads, then the same sequence.
+        let reused = Recorder::default();
+        present(&reused, true);
+        assert_eq!(
+            reused.0.take(),
+            ["reload", "protect_content", "float_over_fullscreen", "order_front_without_focus"]
+        );
+    }
 
-        // Hidden last time: the next recording shows it again.
-        v.begin_recording(true);
-        assert!(v.visible());
-
-        // Disabled in settings: starts hidden, but "Show widget" still works.
-        v.end_recording();
-        v.begin_recording(false);
-        assert!(!v.visible());
-        assert!(v.show());
-        assert!(v.visible());
+    #[test]
+    fn logical_rect_divides_by_the_scale_factor() {
+        let r = logical_rect(&tauri::PhysicalPosition::new(3024, -400), &tauri::PhysicalSize::new(3840, 2160), 2.0);
+        assert_eq!(r, Rect { x: 1512.0, y: -200.0, width: 1920.0, height: 1080.0 });
+        // A bogus scale never divides by zero.
+        assert_eq!(logical_rect(&tauri::PhysicalPosition::new(10, 20), &tauri::PhysicalSize::new(30, 40), 0.0).width, 30.0);
     }
 }
