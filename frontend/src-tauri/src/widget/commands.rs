@@ -3,7 +3,7 @@
 use serde::Serialize;
 use tauri::{AppHandle, Runtime};
 
-use super::settings::{load_widget_settings, save_widget_settings as save_settings, WidgetSettings};
+use super::settings::{load_widget_settings, save_widget_settings as save_settings, WidgetSettings, WidgetSettingsPatch};
 use super::snapshot::WidgetSnapshot;
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,20 +40,51 @@ pub async fn get_widget_settings(
     load_widget_settings(state.db_manager.pool()).await
 }
 
-/// Geometry fields left out (or null) keep their stored value.
+/// Fields left out (or null) keep their stored value: the Settings switch sends
+/// `widgetEnabled`, the widget's 🌐 `widgetShowTranslation`. Turning the switch
+/// off during a recording hides the widget now.
 #[tauri::command]
-pub async fn save_widget_settings(
+pub async fn save_widget_settings<R: Runtime>(
+    app: AppHandle<R>,
     state: tauri::State<'_, crate::state::AppState>,
-    settings: WidgetSettings,
+    settings: WidgetSettingsPatch,
 ) -> Result<(), String> {
-    save_settings(state.db_manager.pool(), &settings).await
+    save_settings(state.db_manager.pool(), &settings).await?;
+    if settings.widget_enabled == Some(false) {
+        super::on_disabled(&app);
+    }
+    Ok(())
+}
+
+/// `get_widget_snapshot`: the snapshot plus whether ✨ can work (the live
+/// summary needs a cloud provider, as the main window's ✨).
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct WidgetSnapshotReply {
+    #[serde(flatten)]
+    pub snapshot: WidgetSnapshot,
+    pub summary_available: bool,
+}
+
+/// Same rule as the main window's ✨ and `interim_summary`: cloud providers only.
+pub fn summary_available(provider: Option<&str>) -> bool {
+    provider.is_some_and(crate::attachments::interim_summary::is_cloud_provider)
 }
 
 /// Last lines (with translations) and live/translation state of the current
 /// recording, read by the widget when it loads.
 #[tauri::command]
-pub async fn get_widget_snapshot() -> WidgetSnapshot {
-    super::snapshot::current()
+pub async fn get_widget_snapshot(
+    state: tauri::State<'_, crate::state::AppState>,
+) -> Result<WidgetSnapshotReply, String> {
+    let provider = crate::database::repositories::setting::SettingsRepository::get_model_config(state.db_manager.pool())
+        .await
+        .ok()
+        .flatten()
+        .map(|c| c.provider);
+    Ok(WidgetSnapshotReply {
+        snapshot: super::snapshot::current(),
+        summary_available: summary_available(provider.as_deref()),
+    })
 }
 
 #[tauri::command]
@@ -112,5 +143,48 @@ mod tests {
         let v = serde_json::to_value(clock_from(true, Some((true, 3.0)))).unwrap();
         assert_eq!(v["state"], "paused");
         assert_eq!(v["seconds"], 3.0);
+    }
+
+    /// The clock's inputs come from `RecordingState` (as `current_clock_inputs`
+    /// reads them): a closed and an open pause are not counted.
+    #[test]
+    fn clock_excludes_pauses_from_the_recording_state() {
+        use std::thread::sleep;
+        use std::time::Duration;
+        let state = crate::audio::recording_state::RecordingState::new();
+        state.start_recording().unwrap();
+        sleep(Duration::from_millis(60));
+        state.pause_recording().unwrap();
+        sleep(Duration::from_millis(250));
+        state.resume_recording().unwrap();
+        sleep(Duration::from_millis(60));
+        state.pause_recording().unwrap();
+        sleep(Duration::from_millis(250));
+
+        let total = state.get_recording_duration().unwrap();
+        let clock = clock_from(true, Some((state.is_paused(), state.get_active_recording_duration().unwrap())));
+        assert_eq!(clock.state, ClockState::Paused);
+        assert!(clock.seconds >= 0.1, "active {}", clock.seconds);
+        assert!(clock.seconds <= total - 0.5, "pauses counted: total {total}, clock {}", clock.seconds);
+    }
+
+    #[test]
+    fn summary_available_only_with_a_cloud_provider() {
+        for p in ["claude", "openai", "groq", "openrouter", "custom-openai", "Claude"] {
+            assert!(summary_available(Some(p)), "{p}");
+        }
+        for p in ["ollama", "builtin-ai", ""] {
+            assert!(!summary_available(Some(p)), "{p}");
+        }
+        assert!(!summary_available(None));
+
+        let reply = WidgetSnapshotReply {
+            snapshot: WidgetSnapshot { lines: vec![], live_on: true, translation_on: false },
+            summary_available: true,
+        };
+        let v = serde_json::to_value(reply).unwrap();
+        // Flat wire format: the widget reads one object.
+        assert_eq!(v["live_on"], true);
+        assert_eq!(v["summary_available"], true);
     }
 }

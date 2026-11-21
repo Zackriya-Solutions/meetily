@@ -1,8 +1,9 @@
 //! Persisted widget settings (transcript_settings row id '1').
 //!
 //! Position (`widgetX`/`widgetY`) and width are logical points, written by Rust
-//! when the widget is hidden or closed. A save without geometry keeps the
-//! stored geometry, so the Settings switch never wipes the position.
+//! when the widget is hidden or closed. Saves are patches: a field left out
+//! keeps its stored value, so the Settings switch, the widget's 🌐 and the
+//! geometry never overwrite each other.
 
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
@@ -44,6 +45,34 @@ impl WidgetSettings {
     }
 }
 
+/// `save_widget_settings`: only the fields present are written.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WidgetSettingsPatch {
+    #[serde(default)]
+    pub widget_enabled: Option<bool>,
+    #[serde(default)]
+    pub widget_show_translation: Option<bool>,
+    #[serde(default)]
+    pub widget_x: Option<f64>,
+    #[serde(default)]
+    pub widget_y: Option<f64>,
+    #[serde(default)]
+    pub widget_width: Option<f64>,
+}
+
+impl From<&WidgetSettings> for WidgetSettingsPatch {
+    fn from(s: &WidgetSettings) -> Self {
+        Self {
+            widget_enabled: Some(s.widget_enabled),
+            widget_show_translation: Some(s.widget_show_translation),
+            widget_x: s.widget_x,
+            widget_y: s.widget_y,
+            widget_width: s.widget_width,
+        }
+    }
+}
+
 pub async fn load_widget_settings(pool: &SqlitePool) -> Result<WidgetSettings, String> {
     let row = sqlx::query(
         "SELECT widgetEnabled, widgetShowTranslation, widgetX, widgetY, widgetWidth \
@@ -68,17 +97,18 @@ pub async fn load_widget_settings(pool: &SqlitePool) -> Result<WidgetSettings, S
     })
 }
 
-/// Saves the flags; geometry fields that are `None` keep their stored value.
-pub async fn save_widget_settings(pool: &SqlitePool, s: &WidgetSettings) -> Result<(), String> {
+/// Writes the fields present in the patch; the others keep their stored value
+/// (or the column default on the first insert).
+pub async fn save_widget_settings(pool: &SqlitePool, s: &WidgetSettingsPatch) -> Result<(), String> {
     // Legacy provider/model columns are NOT NULL: set on first insert, untouched on update.
     sqlx::query(
         r#"
         INSERT INTO transcript_settings
             (id, provider, model, widgetEnabled, widgetShowTranslation, widgetX, widgetY, widgetWidth)
-        VALUES ('1', $1, $2, $3, $4, $5, $6, $7)
+        VALUES ('1', $1, $2, COALESCE($3, 1), COALESCE($4, 1), $5, $6, $7)
         ON CONFLICT(id) DO UPDATE SET
-            widgetEnabled = excluded.widgetEnabled,
-            widgetShowTranslation = excluded.widgetShowTranslation,
+            widgetEnabled = COALESCE($3, widgetEnabled),
+            widgetShowTranslation = COALESCE($4, widgetShowTranslation),
             widgetX = COALESCE(excluded.widgetX, widgetX),
             widgetY = COALESCE(excluded.widgetY, widgetY),
             widgetWidth = COALESCE(excluded.widgetWidth, widgetWidth)
@@ -86,8 +116,8 @@ pub async fn save_widget_settings(pool: &SqlitePool, s: &WidgetSettings) -> Resu
     )
     .bind(crate::audio::transcription::engine_selection::PROVIDER_PARAKEET)
     .bind(crate::config::DEFAULT_PARAKEET_MODEL)
-    .bind(s.widget_enabled as i64)
-    .bind(s.widget_show_translation as i64)
+    .bind(s.widget_enabled.map(i64::from))
+    .bind(s.widget_show_translation.map(i64::from))
     .bind(s.widget_x.filter(|v| v.is_finite()))
     .bind(s.widget_y.filter(|v| v.is_finite()))
     .bind(s.widget_width.filter(|v| v.is_finite()))
@@ -114,11 +144,11 @@ pub async fn save_widget_geometry(pool: &SqlitePool, x: f64, y: f64, width: f64)
     if updated.rows_affected() > 0 {
         return Ok(());
     }
-    let s = WidgetSettings {
+    let s = WidgetSettingsPatch {
         widget_x: Some(x),
         widget_y: Some(y),
         widget_width: Some(width),
-        ..WidgetSettings::defaults()
+        ..Default::default()
     };
     save_widget_settings(pool, &s).await
 }
@@ -163,14 +193,14 @@ mod tests {
             widget_y: Some(-40.0),
             widget_width: Some(500.0),
         };
-        save_widget_settings(&pool, &s).await.unwrap();
+        save_widget_settings(&pool, &(&s).into()).await.unwrap();
         assert_eq!(load_widget_settings(&pool).await.unwrap(), s);
 
-        // Flags only (the Settings switch): geometry is kept.
-        let flags = WidgetSettings { widget_enabled: true, ..WidgetSettings::defaults() };
-        save_widget_settings(&pool, &flags).await.unwrap();
+        // The Settings switch sends only its flag: 🌐 and the geometry are kept.
+        let switch = WidgetSettingsPatch { widget_enabled: Some(true), ..Default::default() };
+        save_widget_settings(&pool, &switch).await.unwrap();
         let loaded = load_widget_settings(&pool).await.unwrap();
-        assert!(loaded.widget_enabled && loaded.widget_show_translation);
+        assert!(loaded.widget_enabled && !loaded.widget_show_translation);
         assert_eq!(loaded.widget_x, Some(1200.5));
         assert_eq!(loaded.widget_y, Some(-40.0));
         assert_eq!(loaded.widget_width, Some(500.0));
@@ -189,9 +219,8 @@ mod tests {
         assert_eq!(v["widgetShowTranslation"], true);
         assert_eq!(v["widgetX"], serde_json::Value::Null);
         // The Settings switch may send only the flags.
-        let s: WidgetSettings =
-            serde_json::from_str(r#"{"widgetEnabled":false,"widgetShowTranslation":true}"#).unwrap();
-        assert!(!s.widget_enabled && s.widget_x.is_none());
+        let s: WidgetSettingsPatch = serde_json::from_str(r#"{"widgetEnabled":false}"#).unwrap();
+        assert_eq!(s, WidgetSettingsPatch { widget_enabled: Some(false), ..Default::default() });
     }
 
     #[tokio::test]
@@ -203,11 +232,31 @@ mod tests {
         assert!(loaded.widget_enabled && loaded.widget_show_translation);
         assert_eq!((loaded.widget_x, loaded.widget_y, loaded.widget_width), (Some(10.0), Some(20.0), Some(400.0)));
 
-        let flags = WidgetSettings { widget_show_translation: false, ..WidgetSettings::defaults() };
-        save_widget_settings(&pool, &flags).await.unwrap();
+        let globe = WidgetSettingsPatch { widget_show_translation: Some(false), ..Default::default() };
+        save_widget_settings(&pool, &globe).await.unwrap();
         save_widget_geometry(&pool, -5.0, 30.0, 300.0).await.unwrap();
         let loaded = load_widget_settings(&pool).await.unwrap();
         assert!(!loaded.widget_show_translation);
         assert_eq!((loaded.widget_x, loaded.widget_y, loaded.widget_width), (Some(-5.0), Some(30.0), Some(300.0)));
+    }
+
+    /// The widget's 🌐 and the Settings switch save different fields; neither
+    /// reverts the other, whatever each one loaded earlier.
+    #[tokio::test]
+    async fn globe_and_settings_switch_do_not_overwrite_each_other() {
+        let pool = pool().await;
+        // First save ever, from the switch: the other flag gets its default.
+        let off = WidgetSettingsPatch { widget_enabled: Some(false), ..Default::default() };
+        save_widget_settings(&pool, &off).await.unwrap();
+        let loaded = load_widget_settings(&pool).await.unwrap();
+        assert!(!loaded.widget_enabled && loaded.widget_show_translation);
+
+        let globe = WidgetSettingsPatch { widget_show_translation: Some(false), ..Default::default() };
+        save_widget_settings(&pool, &globe).await.unwrap();
+        let on = WidgetSettingsPatch { widget_enabled: Some(true), ..Default::default() };
+        save_widget_settings(&pool, &on).await.unwrap();
+        let loaded = load_widget_settings(&pool).await.unwrap();
+        assert!(loaded.widget_enabled, "switch saved");
+        assert!(!loaded.widget_show_translation, "🌐 choice kept");
     }
 }
