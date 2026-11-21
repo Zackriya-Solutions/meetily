@@ -1,7 +1,8 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { Enrichment } from '@/lib/enhancement';
+import type { TranscriptSegmentData } from '@/types';
 
 export type SpeakMode = 'review' | 'auto';
 export type SpeakLevel = 'off' | 'correct' | 'rephrase' | 'enrich';
@@ -546,4 +547,82 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
     rejectEnrichment: (id, enrichmentId) => act('speak_reject_enrichment', { id, enrichmentId }),
     setMode,
   };
+}
+
+// ---------------------------------------------------------------------------------------
+// B: spoken lines in the live meeting transcript ("Me (translated)", display only)
+// ---------------------------------------------------------------------------------------
+
+/** `speak-spoken-line` / `get_live_spoken_lines`. */
+export interface LiveSpokenLine {
+  session: number;
+  id: number;
+  arabic: string;
+  english: string;
+  /** Recording seconds when it was first spoken. */
+  audio_start_time: number;
+}
+export const SPEAK_SPOKEN_LINE_EVENT = 'speak-spoken-line';
+
+const spokenKey = (l: Pick<LiveSpokenLine, 'session' | 'id'>) => `${l.session}-${l.id}`;
+
+/**
+ * The meeting lines with the spoken lines merged in by start time (a spoken line goes
+ * after meeting lines that start at or before it). Same array when there are none.
+ */
+export function withSpokenLines(segments: TranscriptSegmentData[], lines: LiveSpokenLine[]): TranscriptSegmentData[] {
+  if (lines.length === 0) return segments;
+  const spoken: TranscriptSegmentData[] = [...lines]
+    .sort((a, b) => a.audio_start_time - b.audio_start_time)
+    .map(l => ({
+      id: `spoken-${spokenKey(l)}`,
+      timestamp: l.audio_start_time,
+      text: l.arabic,
+      translation: { text: l.english, status: 'ok' as const },
+      spoken: true,
+    }));
+  const merged: TranscriptSegmentData[] = [];
+  let i = 0;
+  for (const line of segments) {
+    while (i < spoken.length && spoken[i].timestamp < line.timestamp) merged.push(spoken[i++]);
+    merged.push(line);
+  }
+  while (i < spoken.length) merged.push(spoken[i++]);
+  return merged;
+}
+
+/**
+ * Spoken lines of the recording in progress: read from the recording folder when a
+ * recording is (or becomes) active — so they survive navigating away and back — then
+ * kept up to date by `speak-spoken-line` (upserted by session and id). A new recording
+ * starts empty.
+ */
+export function useLiveSpokenLines(isRecording: boolean, api: SpeakApi = defaultSpeakApi): LiveSpokenLine[] {
+  const [lines, setLines] = useState<Map<string, LiveSpokenLine>>(() => new Map());
+  useEffect(() => {
+    if (!isRecording) return;
+    let disposed = false;
+    let un: Unlisten | undefined;
+    const fromEvents = new Set<string>();
+    setLines(new Map());
+    api.listen<LiveSpokenLine>(SPEAK_SPOKEN_LINE_EVENT, l => {
+      if (disposed || !l || typeof l.id !== 'number') return;
+      fromEvents.add(spokenKey(l));
+      setLines(m => new Map(m).set(spokenKey(l), l));
+    })
+      .then(fn => { if (disposed) fn(); else un = fn; })
+      .catch(() => {})
+      .then(() => api.invoke<LiveSpokenLine[]>('get_live_spoken_lines'))
+      .then(saved => {
+        if (disposed || !Array.isArray(saved)) return;
+        setLines(m => {
+          const next = new Map(m);
+          for (const l of saved) if (!fromEvents.has(spokenKey(l))) next.set(spokenKey(l), l);
+          return next;
+        });
+      })
+      .catch(() => {});
+    return () => { disposed = true; un?.(); };
+  }, [api, isRecording]);
+  return useMemo(() => [...lines.values()].sort((a, b) => a.audio_start_time - b.audio_start_time), [lines]);
 }

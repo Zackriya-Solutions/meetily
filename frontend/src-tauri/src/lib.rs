@@ -974,6 +974,7 @@ pub fn run() {
             speak::commands::list_speak_devices,
             speak::commands::test_speak_voice,
             speak::commands::speak_start,
+            speak::meeting::get_live_spoken_lines,
             speak::commands::speak_pause,
             speak::commands::speak_stop,
             speak::commands::speak_stop_audio,

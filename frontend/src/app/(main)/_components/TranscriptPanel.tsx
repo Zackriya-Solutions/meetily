@@ -13,6 +13,7 @@ import { useCallback, useMemo } from 'react';
 import { formatGapMessage } from '@/lib/translation';
 import { liveEnrichmentHint } from '@/lib/enhancement';
 import type { TranscriptSegmentData } from '@/types';
+import { useLiveSpokenLines, withSpokenLines } from '@/lib/speak';
 
 /**
  * TranscriptPanel Component
@@ -43,6 +44,9 @@ export function TranscriptPanel({
   const { isRecording, isPaused } = useRecordingState();
   const { checkPermissions, isChecking, hasSystemAudio, hasMicrophone } = usePermissionCheck();
   const isLinux = useIsLinux();
+  // Sentences spoken with "Speak translated" during this recording ("Me (translated)").
+  const spokenLines = useLiveSpokenLines(isRecording);
+  const showSpoken = isRecording || isStopping || isProcessingStop;
 
   // Convert transcripts to segments for virtualized view. Gaps (stretches not transcribed live)
   // sit at their position in the timeline; each line carries its Arabic translation, if any.
@@ -82,6 +86,12 @@ export function TranscriptPanel({
     while (g < sortedGaps.length) merged.push(sortedGaps[g++]);
     return merged;
   }, [transcripts, translations, gaps, improvements, enrichments]);
+
+  // Display only: the spoken lines are saved with the meeting from speak_lines.json.
+  const shownSegments = useMemo(
+    () => (showSpoken ? withSpokenLines(segments, spokenLines) : segments),
+    [segments, spokenLines, showSpoken],
+  );
 
   // Stable, so the memoized lines do not re-render on every transcript update.
   const onEnrichmentDecision = useCallback((_segmentId: string, sequenceId: number | undefined, id: string, accept: boolean) => {
@@ -154,7 +164,7 @@ export function TranscriptPanel({
         <div className="flex justify-center">
           <div className="w-2/3 max-w-[750px]">
             <VirtualizedTranscriptView
-              segments={segments}
+              segments={shownSegments}
               isRecording={isRecording}
               isPaused={isPaused}
               isProcessing={isProcessingStop}

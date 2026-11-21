@@ -47,31 +47,48 @@ pub fn read_spoken_lines(folder: &Path) -> Vec<SavedSpokenLine> {
 }
 
 /// Upsert `line` into `folder`'s file at `line.at`, or `now` when it has none. An
-/// existing line keeps its time.
-pub fn save_spoken_line(folder: &Path, line: &SpokenLine, now: f64) -> Result<(), String> {
+/// existing line keeps its time. Returns the line's time (recording seconds).
+pub fn save_spoken_line(folder: &Path, line: &SpokenLine, now: f64) -> Result<f64, String> {
     let at = line.at.unwrap_or(now);
     // One writer at a time (spoken events can arrive close together).
     static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut file = SpokenFile { lines: read_spoken_lines(folder) };
-    match file.lines.iter_mut().find(|l| l.session == line.session && l.id == line.id) {
+    let saved_at = match file.lines.iter_mut().find(|l| l.session == line.session && l.id == line.id) {
         Some(existing) => {
             existing.arabic = line.arabic.clone();
             existing.english = line.english.clone();
+            existing.audio_start_time
         }
-        None => file.lines.push(SavedSpokenLine {
-            session: line.session,
-            id: line.id,
-            arabic: line.arabic.clone(),
-            english: line.english.clone(),
-            audio_start_time: if at.is_finite() && at > 0.0 { at } else { 0.0 },
-            timestamp: chrono::Utc::now().format("%H:%M:%S").to_string(),
-        }),
-    }
+        None => {
+            let at = if at.is_finite() && at > 0.0 { at } else { 0.0 };
+            file.lines.push(SavedSpokenLine {
+                session: line.session,
+                id: line.id,
+                arabic: line.arabic.clone(),
+                english: line.english.clone(),
+                audio_start_time: at,
+                timestamp: chrono::Utc::now().format("%H:%M:%S").to_string(),
+            });
+            at
+        }
+    };
     let json = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
     let tmp = folder.join(format!("{SPOKEN_FILE}.tmp"));
     std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, folder.join(SPOKEN_FILE)).map_err(|e| e.to_string())
+    std::fs::rename(&tmp, folder.join(SPOKEN_FILE)).map_err(|e| e.to_string())?;
+    Ok(saved_at)
+}
+
+/// Spoken lines of the recording in progress (the meeting page reads them when it
+/// mounts mid-recording, so they survive navigating away and back).
+#[tauri::command]
+pub async fn get_live_spoken_lines() -> Result<Vec<SavedSpokenLine>, String> {
+    let folder = crate::audio::recording_commands::speak_meeting_info(0).and_then(|i| i.folder);
+    Ok(match folder {
+        Some(folder) => tokio::task::spawn_blocking(move || read_spoken_lines(&folder)).await.map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    })
 }
 
 /// Hook over a "current recording" function: `Some((meeting folder, recording seconds))`
@@ -95,11 +112,9 @@ impl<F: Fn() -> Option<(PathBuf, f64)> + Send + Sync> MeetingHook for FolderMeet
         (self.current)().map(|(_, at)| at)
     }
 
-    fn save_spoken(&self, line: &SpokenLine) -> bool {
-        match (self.current)() {
-            Some((folder, at)) => save_spoken_line(&folder, line, at).is_ok(),
-            None => false,
-        }
+    fn save_spoken(&self, line: &SpokenLine) -> Option<f64> {
+        let (folder, at) = (self.current)()?;
+        save_spoken_line(&folder, line, at).ok()
     }
 }
 
@@ -122,19 +137,15 @@ impl MeetingHook for RecordingMeetingHook {
         crate::audio::recording_commands::speak_meeting_info(0).map(|i| i.now)
     }
 
-    fn save_spoken(&self, line: &SpokenLine) -> bool {
-        match crate::audio::recording_commands::speak_meeting_info(0) {
-            Some(info) => match info.folder {
-                Some(folder) => match save_spoken_line(&folder, line, info.now) {
-                    Ok(()) => true,
-                    Err(_) => {
-                        log::warn!("Could not save a spoken line with the meeting");
-                        false
-                    }
-                },
-                None => false,
-            },
-            None => false,
+    fn save_spoken(&self, line: &SpokenLine) -> Option<f64> {
+        let info = crate::audio::recording_commands::speak_meeting_info(0)?;
+        let folder = info.folder?;
+        match save_spoken_line(&folder, line, info.now) {
+            Ok(at) => Some(at),
+            Err(_) => {
+                log::warn!("Could not save a spoken line with the meeting");
+                None
+            }
         }
     }
 }

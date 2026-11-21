@@ -253,3 +253,39 @@ describe('M-7: level events', () => {
     expect(meter('Mic').props.style.width).toBe('0%');
   });
 });
+
+describe('B: live "Me (translated)" lines in the meeting transcript', () => {
+  test('spoken lines merge into the meeting lines by time, display only', async () => {
+    const { withSpokenLines } = await import('../../src/lib/speak');
+    const meeting = [
+      { id: 'a', timestamp: 1, text: 'hello' },
+      { id: 'b', timestamp: 5, text: 'later' },
+    ];
+    const merged = withSpokenLines(meeting as any, [
+      { session: 9, id: 2, arabic: 'ثاني', english: 'second', audio_start_time: 6 },
+      { session: 9, id: 1, arabic: 'أول', english: 'first', audio_start_time: 3 },
+    ]);
+    expect(merged.map(s => s.id)).toEqual(['a', 'spoken-9-1', 'b', 'spoken-9-2']);
+    expect(merged[1]).toMatchObject({ text: 'أول', spoken: true, translation: { text: 'first', status: 'ok' }, timestamp: 3 });
+    expect(withSpokenLines(meeting as any, [])).toBe(meeting as any);
+  });
+
+  test('lines come from the file on mount and from events, upserted by (session, id); a new recording starts empty', async () => {
+    const { useLiveSpokenLines } = await import('../../src/lib/speak');
+    const f = fakeApi({
+      get_live_spoken_lines: [{ session: 1, id: 1, arabic: 'من الملف', english: 'from file', audio_start_time: 2, timestamp: '' }],
+    });
+    let lines: any[] = [];
+    const Probe = ({ rec }: { rec: boolean }) => { lines = useLiveSpokenLines(rec, f.api); return null; };
+    await mount(<Probe rec={true} />);
+    expect(lines.map(l => l.english)).toEqual(['from file']);
+    f.fire('speak-spoken-line', { session: 1, id: 2, arabic: 'جديد', english: 'new', audio_start_time: 4 });
+    f.fire('speak-spoken-line', { session: 1, id: 2, arabic: 'جديد', english: 'new + addition', audio_start_time: 4 });
+    expect(lines.map(l => l.english)).toEqual(['from file', 'new + addition']);
+    await act(async () => { renderer!.update(<Probe rec={false} />); });
+    f.results.get_live_spoken_lines = [];
+    await act(async () => { renderer!.update(<Probe rec={true} />); });
+    await flush();
+    expect(lines).toEqual([]);
+  });
+});

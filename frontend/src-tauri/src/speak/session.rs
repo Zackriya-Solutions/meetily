@@ -43,6 +43,10 @@ pub const NOTICE_SENTENCE_FAILED: &str = "sentence-failed";
 /// An English voice sentence (maybe another participant on open speakers) nobody sent
 /// or edited is discarded after this long.
 pub const OTHER_VOICE_TIMEOUT: Duration = Duration::from_secs(60);
+/// A spoken line saved with the recording in progress, for the live meeting transcript
+/// (display only): `{ session, id, arabic, english, audio_start_time }`. A re-save (an
+/// accepted addition) carries the same `(session, id)`.
+pub const SPOKEN_LINE_EVENT: &str = "speak-spoken-line";
 /// Speaker of the spoken lines saved with a meeting.
 pub const SPEAKER_LABEL: &str = "Me (translated)";
 /// Shorter VAD segments are noise, not speech (same floor as the meeting pipeline: 50 ms).
@@ -292,8 +296,9 @@ pub trait MeetingHook: Send + Sync {
     fn context(&self) -> MeetingContext;
     /// Recording-relative seconds now; None without a recording.
     fn now(&self) -> Option<f64>;
-    /// Save (or update) a spoken line. False when no recording is active.
-    fn save_spoken(&self, line: &SpokenLine) -> bool;
+    /// Save (or update) a spoken line: the recording seconds it is saved at (an existing
+    /// line keeps its time). None when no recording is active or the save failed.
+    fn save_spoken(&self, line: &SpokenLine) -> Option<f64>;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1140,7 +1145,18 @@ impl Actor {
             english: enrich::render_line_for_export(heard, None, &spoken),
             at: self.started_at.get(&id).copied(),
         };
-        self.meeting.save_spoken(&line);
+        if let Some(at) = self.meeting.save_spoken(&line) {
+            self.events.emit_json(
+                SPOKEN_LINE_EVENT,
+                serde_json::json!({
+                    "session": line.session,
+                    "id": line.id,
+                    "arabic": line.arabic,
+                    "english": line.english,
+                    "audio_start_time": at,
+                }),
+            );
+        }
     }
 
     fn on_queue(&mut self, event: QueueEvent) {
@@ -1647,9 +1663,9 @@ mod tests {
         fn now(&self) -> Option<f64> {
             Some(1.0)
         }
-        fn save_spoken(&self, line: &SpokenLine) -> bool {
+        fn save_spoken(&self, line: &SpokenLine) -> Option<f64> {
             self.saved.lock().unwrap().push(line.clone());
-            true
+            Some(line.at.unwrap_or(1.0))
         }
     }
 
@@ -2360,6 +2376,35 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(row, ("a".into(), "EN:a".into(), "en".into(), SPEAKER_LABEL.into(), 12.5));
+    }
+
+    /// B: a spoken line reaches the live meeting transcript at once (display only), with
+    /// the time it was saved at; without a recording nothing is emitted.
+    #[tokio::test]
+    async fn spoken_line_event_after_a_successful_save() {
+        use crate::speak::meeting::FolderMeetingHook;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_path_buf();
+        let rec = Arc::new(FolderMeetingHook::new(move || Some((folder.clone(), 12.5))));
+        let h = harness_with(config("auto", "correct"), MockTranslator::default(), rec);
+        let id = h.session.type_text("a".into()).await.unwrap();
+        wait_status(&h, id, UtteranceStatus::Spoken).await;
+        settle().await;
+        let lines: Vec<serde_json::Value> = h.events.0.lock().unwrap().iter()
+            .filter(|(e, _)| e == SPOKEN_LINE_EVENT).map(|(_, p)| p.clone()).collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["id"], id);
+        assert_eq!(lines[0]["arabic"], "a");
+        assert_eq!(lines[0]["english"], "EN:a");
+        assert_eq!(lines[0]["audio_start_time"], 12.5);
+        assert!(lines[0]["session"].as_u64().unwrap() > 0);
+
+        let none = Arc::new(FolderMeetingHook::new(|| None));
+        let h = harness_with(config("auto", "correct"), MockTranslator::default(), none);
+        let id = h.session.type_text("a".into()).await.unwrap();
+        wait_status(&h, id, UtteranceStatus::Spoken).await;
+        settle().await;
+        assert!(!h.events.0.lock().unwrap().iter().any(|(e, _)| e == SPOKEN_LINE_EVENT));
     }
 
     #[tokio::test]
