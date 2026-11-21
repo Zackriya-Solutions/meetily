@@ -108,8 +108,8 @@ export const RecordingAttachmentButtons: React.FC<Props> = ({
   // runs the same flow as this ✨.
   const widgetRequest = useRef<() => void>(() => {});
   widgetRequest.current = () => {
-    if (!takeWidgetSummaryRequest()) return;
-    if (!isRecording) return;
+    // Not taken before the page knows it is recording; an unclaimed request expires.
+    if (!isRecording || !takeWidgetSummaryRequest()) return;
     const provider = String(modelConfig?.provider ?? '').toLowerCase();
     if (!CLOUD_SUMMARY_PROVIDERS.includes(provider)) {
       toast.info(LOCAL_PROVIDER_TIP);
@@ -121,10 +121,8 @@ export const RecordingAttachmentButtons: React.FC<Props> = ({
     }
     openSummary();
   };
-  useEffect(() => {
-    widgetRequest.current();
-    return subscribeWidgetSummaryRequest(() => widgetRequest.current());
-  }, []);
+  useEffect(() => subscribeWidgetSummaryRequest(() => widgetRequest.current()), []);
+  useEffect(() => { widgetRequest.current(); }, [isRecording]);
 
   if (!isRecording) return null;
 

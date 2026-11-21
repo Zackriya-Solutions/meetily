@@ -280,12 +280,18 @@ describe('widget summary request', () => {
     expect(takeWidgetSummaryRequest()).toBe(false);
   });
 
-  test('a request while not recording is dropped', async () => {
+  test('a request waits for the page to know it is recording, then runs once', async () => {
     const f = fakeSummary();
     requestWidgetSummary();
-    render(false, { summarize: f.summarize, readText: f.readText });
+    const { rerender } = render(false, { summarize: f.summarize, readText: f.readText });
     await flush();
     expect(f.summarize).not.toHaveBeenCalled();
-    expect(takeWidgetSummaryRequest()).toBe(false);
+    rerender(true);
+    await flush();
+    expect(f.summarize).toHaveBeenCalledTimes(1);
+    rerender(false);
+    rerender(true);
+    await flush();
+    expect(f.summarize).toHaveBeenCalledTimes(1);
   });
 });
