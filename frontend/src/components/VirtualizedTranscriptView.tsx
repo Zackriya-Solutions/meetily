@@ -9,6 +9,13 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { RecordingStatusBar } from "./RecordingStatusBar";
 import { motion, AnimatePresence } from "framer-motion";
 import { TranscriptSegmentData } from "@/types";
+import {
+    enrichmentSourceLabel,
+    lineBaseText,
+    placeEnrichments,
+    visibleEnrichments,
+    type Enrichment,
+} from "@/lib/enhancement";
 
 export interface VirtualizedTranscriptViewProps {
     /** Transcript segments to display */
@@ -44,6 +51,68 @@ export interface VirtualizedTranscriptViewProps {
     onRetryTranslation?: (sequenceId: number) => void;
     /** Words still being spoken (live partial), shown as a gray italic last line */
     partialText?: string;
+    /**
+     * Accept or reject an enrichment addition. Without it the additions are shown but cannot
+     * be decided (e.g. between stop and the meeting save).
+     */
+    onEnrichmentDecision?: (segmentId: string, sequenceId: number | undefined, id: string, accept: boolean) => void;
+    /** Tooltip on additions that cannot be decided right now. */
+    enrichmentDecisionHint?: string;
+}
+
+/** One addition: `[+ …]` in its own colour, ✓/✕ while pending; medium ones faint until clicked. */
+function EnrichmentChip({ item, onDecide, hint }: {
+    item: Enrichment;
+    onDecide?: (id: string, accept: boolean) => void;
+    hint?: string;
+}) {
+    const [open, setOpen] = useState(false);
+    const pending = item.status === 'pending';
+    const faint = pending && item.confidence !== 'high' && !open;
+    const source = enrichmentSourceLabel(item.source);
+    const stop = (e: { stopPropagation?: () => void }) => e?.stopPropagation?.();
+    const colour = item.status === 'accepted'
+        ? 'text-emerald-700'
+        : faint ? 'text-violet-500 opacity-60' : 'text-violet-700';
+    return (
+        <span
+            data-enrichment-id={item.id}
+            data-status={item.status}
+            title={!onDecide && pending && hint ? `${source} · ${hint}` : source}
+            className={`mx-0.5 inline-flex items-baseline gap-0.5 rounded px-0.5 ${colour}`}
+        >
+            {faint ? (
+                <button
+                    type="button"
+                    className="italic hover:underline"
+                    onClick={(e) => { stop(e); setOpen(true); }}
+                >
+                    {`[+ ${item.text}?]`}
+                </button>
+            ) : (
+                <span>{`[+ ${item.text}]`}</span>
+            )}
+            {item.status === 'accepted' && <span aria-label="Added" className="text-xs">✓</span>}
+            {pending && !faint && onDecide && (
+                <>
+                    <button
+                        type="button"
+                        aria-label="Accept addition"
+                        title="Add to the transcript"
+                        className="rounded px-1 text-xs text-emerald-700 hover:bg-emerald-50"
+                        onClick={(e) => { stop(e); onDecide(item.id, true); }}
+                    >✓</button>
+                    <button
+                        type="button"
+                        aria-label="Reject addition"
+                        title="Remove this suggestion"
+                        className="rounded px-1 text-xs text-gray-500 hover:bg-gray-100"
+                        onClick={(e) => { stop(e); onDecide(item.id, false); }}
+                    >✕</button>
+                </>
+            )}
+        </span>
+    );
 }
 
 /** The live partial: display-only, not a segment (no streaming effect, not virtualized). */
@@ -97,6 +166,11 @@ const TranscriptSegment = memo(function TranscriptSegment({
     sequenceId,
     translation,
     onRetryTranslation,
+    fullText,
+    originalText,
+    enrichments,
+    onEnrichmentDecision,
+    enrichmentDecisionHint,
 }: {
     id: string;
     timestamp: number;
@@ -110,6 +184,12 @@ const TranscriptSegment = memo(function TranscriptSegment({
     sequenceId?: number;
     translation?: { text: string; status: 'ok' | 'pending' | 'failed' };
     onRetryTranslation?: (sequenceId: number) => void;
+    /** The segment's whole text (`text` may be a typewriter prefix of it). */
+    fullText?: string;
+    originalText?: string;
+    enrichments?: Enrichment[];
+    onEnrichmentDecision?: (segmentId: string, sequenceId: number | undefined, id: string, accept: boolean) => void;
+    enrichmentDecisionHint?: string;
 }) {
     if (kind === 'gap') {
         return (
@@ -120,6 +200,24 @@ const TranscriptSegment = memo(function TranscriptSegment({
     }
 
     const displayText = cleanStopWords(text) || (text.trim() === '' ? '[Silence]' : text);
+    const shown = visibleEnrichments(enrichments);
+    // Additions sit after their anchor in the whole line (never in the filler-cleaned or typed-in text).
+    const decide = onEnrichmentDecision
+        ? (enrichmentId: string, accept: boolean) => onEnrichmentDecision(id, sequenceId, enrichmentId, accept)
+        : undefined;
+    const body = shown.length > 0
+        ? placeEnrichments(lineBaseText(fullText ?? text), shown).map((part, i) => part.kind === 'text'
+            ? <span key={`t${i}`}>{part.text}</span>
+            : <EnrichmentChip key={part.item.id} item={part.item} onDecide={decide} hint={enrichmentDecisionHint} />)
+        : displayText;
+    const marker = originalText !== undefined && originalText.trim() !== '' ? (
+        <span
+            data-testid="improved-marker"
+            title={`Original: ${originalText}`}
+            aria-label={`Improved line. Original: ${originalText}`}
+            className="ml-1 cursor-help select-none text-xs text-gray-400"
+        >✎</span>
+    ) : null;
 
     return (
         <div
@@ -143,10 +241,10 @@ const TranscriptSegment = memo(function TranscriptSegment({
                 <div className="flex-1">
                     {isStreaming ? (
                         <div className="bg-gray-100 border border-gray-200 rounded-lg px-3 py-2">
-                            <p dir="auto" className="text-base text-gray-800 leading-relaxed">{displayText}</p>
+                            <p dir="auto" className="text-base text-gray-800 leading-relaxed">{body}{marker}</p>
                         </div>
                     ) : (
-                        <p dir="auto" className="text-base text-gray-800 leading-relaxed">{displayText}</p>
+                        <p dir="auto" className="text-base text-gray-800 leading-relaxed">{body}{marker}</p>
                     )}
                     {translation?.status === 'ok' && translation.text.trim() !== '' && (
                         <p dir="rtl" lang="ar" className="mt-1 text-sm text-gray-500 leading-relaxed">{translation.text}</p>
@@ -193,6 +291,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     onSegmentClick,
     onRetryTranslation,
     partialText,
+    onEnrichmentDecision,
+    enrichmentDecisionHint,
 }) => {
     // Create scroll ref first - shared between virtualizer and auto-scroll hook
     const scrollRef = useRef<HTMLDivElement>(null);
@@ -409,6 +509,11 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         sequenceId={segment.sequenceId}
                                         translation={segment.translation}
                                         onRetryTranslation={onRetryTranslation}
+                                        fullText={segment.text}
+                                        originalText={segment.originalText}
+                                        enrichments={segment.enrichments}
+                                        onEnrichmentDecision={onEnrichmentDecision}
+                                        enrichmentDecisionHint={enrichmentDecisionHint}
                                     />
                                 </div>
                             );
@@ -472,6 +577,11 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         sequenceId={segment.sequenceId}
                                         translation={segment.translation}
                                         onRetryTranslation={onRetryTranslation}
+                                        fullText={segment.text}
+                                        originalText={segment.originalText}
+                                        enrichments={segment.enrichments}
+                                        onEnrichmentDecision={onEnrichmentDecision}
+                                        enrichmentDecisionHint={enrichmentDecisionHint}
                                     />
                                 </motion.div>
                             );

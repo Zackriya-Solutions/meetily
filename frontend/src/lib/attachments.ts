@@ -4,7 +4,8 @@ export type ScreenshotMode = 'auto' | 'meet_window' | 'region' | 'full_screen';
 
 export interface AttachmentItem {
   id: string;
-  kind: 'screenshot' | 'interim_summary';
+  /** `rolling_summary`: one item (`roll-0001`) overwritten at every update. */
+  kind: 'screenshot' | 'interim_summary' | 'rolling_summary';
   file: string;
   /** Seconds of recording (pauses excluded), set by the native side. */
   audio_time: number;

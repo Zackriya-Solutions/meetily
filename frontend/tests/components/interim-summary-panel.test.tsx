@@ -22,6 +22,7 @@ mock.module('sonner', () => ({ toast: { success: (m: string) => toasts.push(m), 
 mock.module('react-markdown', () => ({ default: ({ children }: any) => <div data-md>{children}</div> }));
 
 const { InterimSummaryPanel } = await import('../../src/components/InterimSummaryPanel');
+const { useRollingSummary } = await import('../../src/hooks/useRollingSummary');
 
 const item = (extra: any = {}) => ({ id: 'sum-0001', kind: 'interim_summary', file: 'sum-0001.md', audio_time: 1394, created_at: 'x', covers_until: 1394, ...extra });
 const idle = { running: false, item: null, markdown: '', error: null };
@@ -77,5 +78,47 @@ describe('interim summary panel', () => {
     const { btn } = render({ ...idle, item: item(), markdown: '## Key points\n- a' });
     await act(async () => { btn('Copy').props.onClick(); });
     expect(copied).toEqual(['## Key points\n- a']);
+  });
+});
+
+describe('rolling summary', () => {
+  function harness(stored: { text: string; covers_until: number } | null = null) {
+    let push: ((u: { text: string; covers_until: number }) => void) | null = null;
+    const subscribe = (cb: (u: { text: string; covers_until: number }) => void) => { push = cb; return () => { push = null; }; };
+    const loadStored = async () => stored;
+    const Harness = ({ isRecording }: { isRecording: boolean }) => {
+      const rolling = useRollingSummary(isRecording, { subscribe, loadStored });
+      return <InterimSummaryPanel state={idle} rolling={rolling} onRefresh={() => {}} onClose={() => {}} />;
+    };
+    return { Harness, emit: (u: { text: string; covers_until: number }) => push?.(u) };
+  }
+  const flush = () => act(async () => { await new Promise(r => setTimeout(r, 0)); });
+
+  test('rolling summary panel updates on event', async () => {
+    const h = harness();
+    let r: any;
+    await act(async () => { r = create(<h.Harness isRecording />); });
+    await flush();
+    expect(text(r)).not.toContain('Rolling summary');
+    await act(async () => { h.emit({ text: '## Key points\n- budget', covers_until: 300 }); });
+    expect(text(r)).toContain('Rolling summary');
+    expect(text(r)).toContain('Updated 5:00');
+    expect(text(r)).toContain('- budget');
+    await act(async () => { h.emit({ text: '## Key points\n- hiring', covers_until: 760 }); });
+    expect(text(r)).toContain('Updated 12:40');
+    expect(text(r)).toContain('- hiring');
+    expect(text(r)).not.toContain('- budget');
+    // Cleared when the recording ends.
+    await act(async () => { r.update(<h.Harness isRecording={false} />); });
+    expect(text(r)).not.toContain('Rolling summary');
+  });
+
+  test('the stored rolling summary shows when the page opens mid-recording', async () => {
+    const h = harness({ text: 'earlier summary', covers_until: 600 });
+    let r: any;
+    await act(async () => { r = create(<h.Harness isRecording />); });
+    await flush();
+    expect(text(r)).toContain('Updated 10:00');
+    expect(text(r)).toContain('earlier summary');
   });
 });

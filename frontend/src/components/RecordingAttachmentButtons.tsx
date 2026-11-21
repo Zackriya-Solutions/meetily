@@ -11,6 +11,7 @@ import {
   type AttachmentItem, type InterimLine, type ScreenshotMode,
 } from '@/lib/attachments';
 import { IDLE_INTERIM_SUMMARY, InterimSummaryPanel, type InterimSummaryState } from '@/components/InterimSummaryPanel';
+import { useRollingSummary } from '@/hooks/useRollingSummary';
 
 /** Same list as `is_cloud_provider` in Rust; anything else (local or unknown) is refused there. */
 export const CLOUD_SUMMARY_PROVIDERS = ['claude', 'openai', 'groq', 'openrouter', 'custom-openai'];
@@ -49,6 +50,8 @@ export const RecordingAttachmentButtons: React.FC<Props> = ({
   const generation = useRef(0);
   const panelOpenRef = useRef(false);
   panelOpenRef.current = panelOpen;
+  // Updated every 5 minutes while live transcription runs; the stored copy is read when the panel opens.
+  const rolling = useRollingSummary(isRecording, { readStored: panelOpen });
   /** A result that arrived while the panel was closed and has not been shown yet. */
   const unseen = useRef(false);
 
@@ -170,7 +173,7 @@ export const RecordingAttachmentButtons: React.FC<Props> = ({
           className={`${btnClass} disabled:pointer-events-none`}>✨</button>
       </span>
       {panelOpen && (
-        <InterimSummaryPanel state={summary} onRefresh={() => void runSummary()} onClose={() => setPanelOpen(false)} />
+        <InterimSummaryPanel state={summary} rolling={rolling} onRefresh={() => void runSummary()} onClose={() => setPanelOpen(false)} />
       )}
     </>
   );

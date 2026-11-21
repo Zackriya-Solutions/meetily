@@ -182,4 +182,18 @@ describe('translation helpers', () => {
     expect(a.translation).toEqual({ text: 'مرحبا', status: 'ok' });
     expect(b.translation).toBeUndefined();
   });
+
+  test('saved improved lines show the improved text over the original, with their additions', () => {
+    const items = [{ id: 'e1-0', text: 'x', anchor: '', confidence: 'high', source: { kind: 'general' }, status: 'accepted' }];
+    const [a, b] = convertTranscriptsToSegments([
+      { id: 'a', text: 'remove axis by beswård', timestamp: '', improved_text: 'remove access by password', enrichments: items } as any,
+      { id: 'b', text: 'plain line', timestamp: '', improved_text: null } as any,
+    ]);
+    expect(a.text).toBe('remove access by password');
+    expect(a.originalText).toBe('remove axis by beswård');
+    expect(a.enrichments).toEqual(items as any);
+    expect(b.text).toBe('plain line');
+    expect(b.originalText).toBeUndefined();
+    expect(b.enrichments).toBeUndefined();
+  });
 });

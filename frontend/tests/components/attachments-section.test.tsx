@@ -170,3 +170,15 @@ describe('attachments section', () => {
     });
   });
 });
+
+describe('rolling summary attachment', () => {
+  test('the rolling summary is one card with its last update time', async () => {
+    const roll = { id: 'roll-0001', kind: 'rolling_summary', file: 'roll-0001.md', audio_time: 900, covers_until: 900, created_at: 'x' };
+    const { r, btn } = setup([roll, shot('shot-0001', 65)]);
+    await flush();
+    expect(text(r)).toContain('Rolling summary · updated 15:00');
+    await act(async () => { btn('Rolling summary · updated 15:00').props.onClick(); });
+    await flush();
+    expect(text(r)).toContain('Key points');
+  });
+});

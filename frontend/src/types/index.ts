@@ -1,3 +1,4 @@
+import type { Enrichment } from '@/lib/enhancement';
 export interface Message {
   id: string;
   content: string;
@@ -19,6 +20,10 @@ export interface Transcript {
   // Arabic live translation, when the line was translated (saved with the meeting)
   translation?: string;
   translation_provider?: string;
+  // Live enhancement (saved meetings): `text` keeps the original line
+  improved_text?: string | null;
+  enhancement_level?: string | null;
+  enrichments?: Enrichment[] | null;
 }
 
 export interface TranscriptUpdate {
@@ -150,4 +155,8 @@ export interface TranscriptSegmentData {
   sequenceId?: number;
   /** Arabic translation shown under the English line. */
   translation?: { text: string; status: 'ok' | 'pending' | 'failed' };
+  /** Set when `text` is the improved line: the line as transcribed, shown in a tooltip. */
+  originalText?: string;
+  /** Enrichment proposals of the line (all statuses; the view hides rejected and low ones). */
+  enrichments?: Enrichment[];
 }

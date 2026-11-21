@@ -682,6 +682,21 @@ impl LiveTranslation {
     }
 }
 
+/// A fatal error while translation is off stopped only the transcript improvement:
+/// same `kind` (the UI and the session still treat it as fatal), `scope: "enhancement"`
+/// and a message that does not speak of translation.
+fn word_as_enhancement(payload: &mut serde_json::Value) {
+    let Some(obj) = payload.as_object_mut() else { return };
+    if let Some(message) = obj.get("message").and_then(|m| m.as_str()) {
+        let reworded = match message.strip_prefix("Translation stopped:") {
+            Some(rest) => format!("Transcript improvement stopped:{rest}"),
+            None => message.to_string(),
+        };
+        obj.insert("message".into(), serde_json::Value::String(reworded));
+    }
+    obj.insert("scope".into(), serde_json::Value::String("enhancement".into()));
+}
+
 /// Wraps the real sink: tracks final updates per line and turns the switch
 /// off after an auth failure (the worker has already stopped translating).
 struct TrackingSink {
@@ -690,7 +705,7 @@ struct TrackingSink {
 }
 
 impl TranslationSink for TrackingSink {
-    fn emit_json(&self, event: &str, payload: serde_json::Value) -> bool {
+    fn emit_json(&self, event: &str, mut payload: serde_json::Value) -> bool {
         let mut switched_off = false;
         if let Some(session) = self.session.upgrade() {
             match event {
@@ -700,6 +715,10 @@ impl TranslationSink for TrackingSink {
                 // and enhancement alike.
                 "translation-error" if payload.get("kind").and_then(|v| v.as_str()) == Some("auth") => {
                     switched_off = session.stop_all();
+                    if !switched_off {
+                        // Translation was off: only the transcript improvement stopped.
+                        word_as_enhancement(&mut payload);
+                    }
                 }
                 _ => {}
             }
@@ -964,6 +983,52 @@ mod tests {
         assert_eq!(s.changes().last(), Some(&TranslationChange { audio_time: 5.0, enabled: false }));
         s.finish(STOP_DRAIN_TIMEOUT).await;
         assert_eq!(rec.finals(), vec![(1, "failed".into())]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn enhancement_only_fatal_error_is_worded_as_enhancement() {
+        let s = session();
+        let rec = Recorder::default();
+        let bad: Arc<dyn Translator> = Arc::new(Fake { delay: Duration::ZERO, error: Some(TranslateError::Auth) });
+        s.set_level(Some(EnhanceLevel::Rephrase));
+        assert_eq!(s.start_enhancement(true, bad, rec.clone()), Ok(true));
+        assert!(s.forward(1, EN, 0.0));
+        for _ in 0..50 {
+            if !rec.events("translation-error").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let errors = rec.events("translation-error");
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["kind"], "auth", "the UI and session still treat it as fatal");
+        assert_eq!(errors[0]["scope"], "enhancement");
+        let message = errors[0]["message"].as_str().unwrap();
+        assert!(message.starts_with("Transcript improvement stopped:"), "{message}");
+        assert!(!message.contains("Translation"), "{message}");
+        // Translation was off: no switch-off event for it.
+        assert!(rec.events(LIVE_TRANSLATION_CHANGED_EVENT).is_empty());
+        s.finish(STOP_DRAIN_TIMEOUT).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn translation_fatal_error_keeps_its_wording() {
+        let s = session();
+        let rec = Recorder::default();
+        let bad: Arc<dyn Translator> = Arc::new(Fake { delay: Duration::ZERO, error: Some(TranslateError::Auth) });
+        s.enable(true, bad, rec.clone()).unwrap();
+        assert!(s.forward(1, EN, 0.0));
+        for _ in 0..50 {
+            if !rec.events("translation-error").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let errors = rec.events("translation-error");
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].get("scope").is_none());
+        assert!(errors[0]["message"].as_str().unwrap().starts_with("Translation stopped:"));
+        s.finish(STOP_DRAIN_TIMEOUT).await;
     }
 
     /// Fails the first `fail_calls` requests (transient), then echoes.

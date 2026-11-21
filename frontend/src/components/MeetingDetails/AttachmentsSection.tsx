@@ -138,7 +138,8 @@ export function AttachmentsSection({
 
   const sorted = useMemo(() => [...items].sort(byTime), [items]);
   const screenshots = sorted.filter(i => i.kind === 'screenshot');
-  const summaries = sorted.filter(i => i.kind === 'interim_summary');
+  // The rolling summary is one card (overwritten in place), listed with the summaries.
+  const summaries = sorted.filter(i => i.kind === 'interim_summary' || i.kind === 'rolling_summary');
   const open = screenshots.find(i => i.id === openId) ?? null;
 
   const toggleSummary = useCallback(async (item: AttachmentItem) => {
@@ -199,7 +200,9 @@ export function AttachmentsSection({
             <div key={s.id} className="rounded border border-gray-200">
               <button type="button" aria-expanded={expanded === s.id} onClick={() => void toggleSummary(s)}
                 className="w-full px-3 py-2 text-left text-sm font-medium hover:bg-gray-50">
-                {`Summary up to ${formatAudioTime(s.covers_until ?? s.audio_time)}`}
+                {s.kind === 'rolling_summary'
+                  ? `Rolling summary · updated ${formatAudioTime(s.covers_until ?? s.audio_time)}`
+                  : `Summary up to ${formatAudioTime(s.covers_until ?? s.audio_time)}`}
               </button>
               {expanded === s.id && (
                 <div className="border-t px-3 py-2">

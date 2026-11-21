@@ -8,7 +8,9 @@ import { transcriptService } from '@/services/transcriptService';
 import { recordingService } from '@/services/recordingService';
 import { indexedDBService } from '@/services/indexedDBService';
 import { useLiveTranslationEvents } from '@/hooks/useLiveTranslationEvents';
+import { useLiveEnhancementEvents } from '@/hooks/useLiveEnhancementEvents';
 import { formatTranscriptForCopy, type TranscriptGap, type TranslationMap } from '@/lib/translation';
+import { renderLineForExport, type EnrichmentMap, type ImprovementMap } from '@/lib/enhancement';
 
 interface TranscriptContextType {
   transcripts: Transcript[];
@@ -33,6 +35,12 @@ interface TranscriptContextType {
   retryTranslation: (sequenceId: number) => Promise<void>;
   /** Words still being spoken (live partial): shown only, never copied, saved or translated. */
   partialText: string;
+  /** Improved (corrected / rephrased) text by `sequence_id`; `transcripts` keep the original. */
+  improvements: ImprovementMap;
+  /** Enrichment proposals by `sequence_id`, with their status. */
+  enrichments: EnrichmentMap;
+  /** Accept or reject one addition of the recording in progress. */
+  decideEnrichment: (sequenceId: number, id: string, accept: boolean) => Promise<void>;
 }
 
 const TranscriptContext = createContext<TranscriptContextType | undefined>(undefined);
@@ -54,6 +62,16 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     retry: retryTranslation,
     reset: resetLiveTranslationState,
   } = useLiveTranslationEvents();
+
+  const {
+    improvements,
+    improvementsRef,
+    enrichments,
+    enrichmentsRef,
+    decide: decideEnrichment,
+    seed: seedEnhancements,
+    reset: resetEnhancements,
+  } = useLiveEnhancementEvents();
 
   // Refs for transcript management
   const transcriptsRef = useRef<Transcript[]>(transcripts);
@@ -427,6 +445,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
           }));
 
           setTranscripts(formattedTranscripts);
+          seedEnhancements(history);
           console.log('[Reload Sync] ✅ Transcript history synced successfully');
 
           // Fetch meeting name from backend
@@ -503,13 +522,20 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
       return;
     }
 
-    const fullTranscript = formatTranscriptForCopy(transcripts, translationsRef.current);
+    // Improved text and accepted additions only; pending or rejected additions never leave the app.
+    const lines = transcripts.map(t => {
+      if (t.sequence_id === undefined) return t;
+      const improved = improvementsRef.current[t.sequence_id]?.text;
+      const items = enrichmentsRef.current[t.sequence_id];
+      return improved || items ? { ...t, text: renderLineForExport(t.text, improved, items) } : t;
+    });
+    const fullTranscript = formatTranscriptForCopy(lines, translationsRef.current);
 
     navigator.clipboard.writeText(fullTranscript).then(
       () => toast.success(`Copied ${transcripts.length} lines up to now`),
       () => toast.error("Couldn't copy the transcript. Try again."),
     );
-  }, [transcripts, translationsRef]);
+  }, [transcripts, translationsRef, improvementsRef, enrichmentsRef]);
 
   // Force flush buffer (for final transcript processing)
   const flushBuffer = useCallback(() => {
@@ -524,8 +550,9 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     setTranscripts([]);
     setPartialText('');
     resetLiveTranslationState();
+    resetEnhancements();
     // Don't clear currentMeetingId here - it will be set by recording-started event
-  }, [resetLiveTranslationState]);
+  }, [resetLiveTranslationState, resetEnhancements]);
 
   // Mark current meeting as saved in IndexedDB
   const markMeetingAsSaved = useCallback(async () => {
@@ -568,6 +595,9 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     gaps,
     retryTranslation,
     partialText,
+    improvements,
+    enrichments,
+    decideEnrichment,
   };
 
   return (

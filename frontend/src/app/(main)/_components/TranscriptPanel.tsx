@@ -9,7 +9,7 @@ import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { usePermissionCheck } from '@/hooks/usePermissionCheck';
 import { ModalType } from '@/hooks/useModalState';
 import { useIsLinux } from '@/hooks/usePlatform';
-import { useMemo } from 'react';
+import { useCallback, useMemo } from 'react';
 import { formatGapMessage } from '@/lib/translation';
 import type { TranscriptSegmentData } from '@/types';
 
@@ -36,6 +36,7 @@ export function TranscriptPanel({
   const {
     transcripts, transcriptContainerRef, copyTranscript,
     translations, translationDelay, gaps, retryTranslation, partialText,
+    improvements, enrichments, decideEnrichment,
   } = useTranscripts();
   const { transcriptModelConfig } = useConfig();
   const { isRecording, isPaused } = useRecordingState();
@@ -45,15 +46,22 @@ export function TranscriptPanel({
   // Convert transcripts to segments for virtualized view. Gaps (stretches not transcribed live)
   // sit at their position in the timeline; each line carries its Arabic translation, if any.
   const segments = useMemo(() => {
-    const lines: TranscriptSegmentData[] = transcripts.map(t => ({
-      id: t.id,
-      timestamp: t.audio_start_time ?? 0,
-      endTime: t.audio_end_time,
-      text: t.text,
-      confidence: t.confidence,
-      sequenceId: t.sequence_id,
-      translation: t.sequence_id !== undefined ? translations[t.sequence_id] : undefined,
-    }));
+    // An improved line shows its improved text; the original stays in `transcripts` (saved as is).
+    const lines: TranscriptSegmentData[] = transcripts.map(t => {
+      const improved = t.sequence_id !== undefined ? improvements[t.sequence_id]?.text : undefined;
+      const proposals = t.sequence_id !== undefined ? enrichments[t.sequence_id] : undefined;
+      return {
+        id: t.id,
+        timestamp: t.audio_start_time ?? 0,
+        endTime: t.audio_end_time,
+        text: improved ?? t.text,
+        confidence: t.confidence,
+        sequenceId: t.sequence_id,
+        translation: t.sequence_id !== undefined ? translations[t.sequence_id] : undefined,
+        ...(improved !== undefined ? { originalText: t.text } : {}),
+        ...(proposals ? { enrichments: proposals } : {}),
+      };
+    });
     if (gaps.length === 0) return lines;
     const gapLines: TranscriptSegmentData[] = gaps.map(g => ({
       id: `gap-${g.audio_start_time}-${g.audio_end_time}`,
@@ -72,7 +80,12 @@ export function TranscriptPanel({
     }
     while (g < sortedGaps.length) merged.push(sortedGaps[g++]);
     return merged;
-  }, [transcripts, translations, gaps]);
+  }, [transcripts, translations, gaps, improvements, enrichments]);
+
+  // Stable, so the memoized lines do not re-render on every transcript update.
+  const onEnrichmentDecision = useCallback((_segmentId: string, sequenceId: number | undefined, id: string, accept: boolean) => {
+    if (sequenceId !== undefined) void decideEnrichment(sequenceId, id, accept);
+  }, [decideEnrichment]);
 
   return (
     <div ref={transcriptContainerRef} className="w-full border-r border-gray-200 bg-white flex flex-col overflow-y-auto">
@@ -149,6 +162,8 @@ export function TranscriptPanel({
               showConfidence={true}
               onRetryTranslation={retryTranslation}
               partialText={isRecording ? partialText : ''}
+              onEnrichmentDecision={isRecording ? onEnrichmentDecision : undefined}
+              enrichmentDecisionHint="You can accept or reject it once the meeting is saved"
             />
           </div>
         </div>

@@ -110,7 +110,8 @@ export function useTranscriptStreaming(
    * Get the display text for a segment, with streaming effect if applicable
    */
   const getDisplayText = (segment: TranscriptSegmentData): string => {
-    if (streamingSegment && segment.id === streamingSegment.id) {
+    // A line whose text changed since (its improved text arrived) shows the new text.
+    if (streamingSegment && segment.id === streamingSegment.id && streamingSegment.fullText === segment.text) {
       return streamingSegment.visibleText;
     }
     return segment.text;

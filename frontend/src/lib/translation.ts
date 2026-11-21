@@ -23,6 +23,8 @@ export type TranslationMap = Record<number, TranslationEntry>;
 export interface TranslationErrorPayload {
   kind: string;
   message: string;
+  /** "enhancement": translation was off, only the transcript improvement stopped. */
+  scope?: string;
 }
 
 /** Payload of the `transcript-gap` event. */
@@ -190,8 +192,8 @@ export function writeShowTranslation(show: boolean): void {
 }
 
 /** Toast copy for a `translation-error`; the message comes from the native side. */
-export function translationErrorTitle(kind: string): string {
-  if (kind === 'auth') return 'Translation turned off';
+export function translationErrorTitle(kind: string, scope?: string): string {
+  if (kind === 'auth') return scope === 'enhancement' ? 'Transcript improvement turned off' : 'Translation turned off';
   if (kind === 'startup') return 'Translation did not start';
   return 'Translation problem';
 }

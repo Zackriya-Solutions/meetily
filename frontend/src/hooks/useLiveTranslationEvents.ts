@@ -56,7 +56,7 @@ export function useLiveTranslationEvents() {
     on<TranslationErrorPayload & { meeting_id?: string }>('translation-error', (payload) => {
       // A post-meeting job's error carries its meeting_id: useMeetingTranslation reports it.
       if (payload?.meeting_id) return;
-      toast.error(translationErrorTitle(payload?.kind), { description: payload?.message });
+      toast.error(translationErrorTitle(payload?.kind, payload?.scope), { description: payload?.message });
     });
     on<FallbackWarning>('transcription-warning', (payload) => {
       if (!payload?.message) return;

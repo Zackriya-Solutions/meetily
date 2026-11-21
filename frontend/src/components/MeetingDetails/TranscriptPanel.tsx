@@ -4,7 +4,9 @@ import { Transcript, TranscriptSegmentData } from '@/types';
 import { TranscriptView } from '@/components/TranscriptView';
 import { VirtualizedTranscriptView } from '@/components/VirtualizedTranscriptView';
 import { TranscriptButtonGroup } from './TranscriptButtonGroup';
-import { useMemo } from 'react';
+import { useCallback, useMemo, useState } from 'react';
+import { toast } from 'sonner';
+import { decideEnrichment, savedLineDisplay, type Enrichment } from '@/lib/enhancement';
 
 interface TranscriptPanelProps {
   transcripts: Transcript[];
@@ -59,23 +61,36 @@ export function TranscriptPanel({
   onSegmentClick,
   showTranslation = true,
 }: TranscriptPanelProps) {
+  // Accept/reject decisions made on this page, by segment id (the native side returns the line's list).
+  const [decided, setDecided] = useState<Record<string, Enrichment[]>>({});
+  const onEnrichmentDecision = useCallback((segmentId: string, sequenceId: number | undefined, id: string, accept: boolean) => {
+    if (!meetingId) return;
+    decideEnrichment(accept, sequenceId ?? 0, id, meetingId)
+      .then(items => setDecided(prev => ({ ...prev, [segmentId]: items })))
+      .catch(error => toast.error(accept ? 'Could not add the suggestion' : 'Could not remove the suggestion', {
+        description: error instanceof Error ? error.message : String(error),
+      }));
+  }, [meetingId]);
+
   // Convert transcripts to segments if pagination is not used but we want virtualization
   const convertedSegments = useMemo(() => {
+    const withDecisions = (list: TranscriptSegmentData[]) =>
+      Object.keys(decided).length === 0 ? list : list.map(s => (decided[s.id] ? { ...s, enrichments: decided[s.id] } : s));
     if (usePagination && segments) {
-      return showTranslation ? segments : segments.map(s => (s.translation ? { ...s, translation: undefined } : s));
+      return withDecisions(showTranslation ? segments : segments.map(s => (s.translation ? { ...s, translation: undefined } : s)));
     }
     // Convert transcripts to segments for virtualization
-    return transcripts.map(t => ({
+    return withDecisions(transcripts.map(t => ({
       id: t.id,
       timestamp: t.audio_start_time ?? 0,
       endTime: t.audio_end_time,
-      text: t.text,
       confidence: t.confidence,
       translation: showTranslation && t.translation?.trim()
         ? { text: t.translation, status: 'ok' as const }
         : undefined,
-    }));
-  }, [transcripts, usePagination, segments, showTranslation]);
+      ...savedLineDisplay(t),
+    })));
+  }, [transcripts, usePagination, segments, showTranslation, decided]);
 
   return (
     <div className="flex h-full min-w-0 w-full bg-white flex-col relative @container">
@@ -109,6 +124,7 @@ export function TranscriptPanel({
           onLoadMore={onLoadMore}
           activeIndex={activeIndex}
           onSegmentClick={onSegmentClick}
+          onEnrichmentDecision={meetingId ? onEnrichmentDecision : undefined}
         />
       </div>
 

@@ -5,6 +5,8 @@ import { listen } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
 import { Switch } from '@/components/ui/switch';
 import { ConsentDialog } from '@/components/ConsentDialog';
+import { EnhancementLevelPicker } from '@/components/EnhancementLevelPicker';
+import { MeetingGlossaryField } from '@/components/MeetingGlossaryField';
 import { useTranscriptionModels } from '@/hooks/useTranscriptionModels';
 import {
   CLAUDE_TRANSLATION_CONSENT_TEXT,
@@ -377,6 +379,13 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
         />
         <span>Translate</span>
       </label>
+      <EnhancementLevelPicker
+        isRecording={isRecording}
+        translateOn={translateOn}
+        enabled={enabled}
+        disabled={disabled}
+      />
+      {isRecording && <MeetingGlossaryField disabled={disabled} />}
       <ConsentDialog
         open={pendingCloud !== null}
         title={`Send audio to ${pendingCloud ? providerDisplayName(pendingCloud.provider, customStt?.baseUrl) : ''}?`}

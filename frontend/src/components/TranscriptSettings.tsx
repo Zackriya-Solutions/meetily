@@ -8,6 +8,7 @@ import { Switch } from './ui/switch';
 import { ConsentDialog } from './ConsentDialog';
 import { ModelManager } from './WhisperModelManager';
 import { ParakeetModelManager } from './ParakeetModelManager';
+import { EnhancementSettingsSection } from './EnhancementSettingsSection';
 import { useTranscriptionModels } from '@/hooks/useTranscriptionModels';
 import {
     ARABIC_FALLBACK_WARNING,
@@ -302,6 +303,8 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
             ) : (
                 <p className="text-sm text-gray-500">Loading transcription settings…</p>
             )}
+
+            <EnhancementSettingsSection />
 
             <section className="space-y-3">
                 <div>

@@ -18,6 +18,7 @@ import {
   readCachedDetectedSummaryLanguage,
 } from '@/lib/summary-language-preferences';
 import { parseSummaryContent, readSummaryMetadata } from '@/lib/summary-content';
+import { exportLineText } from '@/lib/enhancement';
 
 async function resolveSummaryLanguage(
   meetingId: string,
@@ -444,9 +445,10 @@ export function useSummaryGeneration({
 
     return {
       transcriptText: allTranscripts
-        .map((transcript) => `${formatTime(transcript.audio_start_time, transcript.timestamp)} ${transcript.text}`)
+        // Improved text and accepted additions only: a pending or rejected addition never reaches the summary.
+        .map((transcript) => `${formatTime(transcript.audio_start_time, transcript.timestamp)} ${exportLineText(transcript)}`)
         .join('\n'),
-      transcriptTexts: allTranscripts.map((transcript) => transcript.text),
+      transcriptTexts: allTranscripts.map((transcript) => exportLineText(transcript)),
     };
   }, []);
 

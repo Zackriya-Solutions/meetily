@@ -1,6 +1,7 @@
 import { useState, useCallback, useRef, useEffect, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Transcript, MeetingMetadata, PaginatedTranscriptsResponse, TranscriptSegmentData } from "@/types";
+import { savedLineDisplay } from "@/lib/enhancement";
 
 const DEFAULT_PAGE_SIZE = 100;
 
@@ -35,9 +36,9 @@ export function convertTranscriptsToSegments(transcripts: Transcript[]): Transcr
         id: t.id,
         timestamp: t.audio_start_time ?? 0,
         endTime: t.audio_end_time,
-        text: t.text,
         confidence: t.confidence,
         translation: t.translation?.trim() ? { text: t.translation, status: 'ok' as const } : undefined,
+        ...savedLineDisplay(t),
     }));
 }
 

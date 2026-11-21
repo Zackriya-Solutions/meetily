@@ -4,6 +4,7 @@ import React from 'react';
 import ReactMarkdown from 'react-markdown';
 import { toast } from 'sonner';
 import { formatAudioTime, type AttachmentItem } from '@/lib/attachments';
+import type { RollingSummary } from '@/hooks/useRollingSummary';
 
 /** The latest "summary so far" request of the running recording. */
 export interface InterimSummaryState {
@@ -18,12 +19,14 @@ export const IDLE_INTERIM_SUMMARY: InterimSummaryState = { running: false, item:
 interface Props {
   /** Owned by the recording buttons, so a request survives closing the panel. */
   state: InterimSummaryState;
+  /** The rolling summary of the recording (updated every 5 minutes), if any. */
+  rolling?: RollingSummary | null;
   onRefresh: () => void;
   onClose: () => void;
 }
 
 /** Large overlay over the transcript area showing "the summary so far" of the running recording. */
-export const InterimSummaryPanel: React.FC<Props> = ({ state, onRefresh, onClose }) => {
+export const InterimSummaryPanel: React.FC<Props> = ({ state, rolling = null, onRefresh, onClose }) => {
   const { running, item, markdown, error } = state;
 
   const copy = async () => {
@@ -51,6 +54,14 @@ export const InterimSummaryPanel: React.FC<Props> = ({ state, onRefresh, onClose
         </div>
       </div>
       <div className="flex-1 overflow-y-auto px-4 py-3">
+        {rolling && (
+          <section aria-label="Rolling summary" className="mb-4 rounded border border-gray-200 bg-gray-50 px-3 py-2">
+            <h3 className="mb-1 text-sm font-semibold text-gray-700">
+              Rolling summary <span className="font-normal text-gray-500">{`· Updated ${formatAudioTime(rolling.coversUntil)}`}</span>
+            </h3>
+            <div dir="auto" className="prose prose-sm max-w-none"><ReactMarkdown>{rolling.text}</ReactMarkdown></div>
+          </section>
+        )}
         {gap > 0 && (
           <p className="mb-3 rounded bg-amber-50 px-3 py-2 text-sm text-amber-800">
             {`Does not include ${formatAudioTime(gap)} not transcribed live`}
