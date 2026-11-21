@@ -56,6 +56,7 @@ pub mod openrouter;
 pub mod parakeet_engine;
 pub mod state;
 pub mod summary;
+pub mod speak;
 pub mod translation;
 pub mod tray;
 pub mod utils;
@@ -956,6 +957,9 @@ pub fn run() {
             audio::transcription::cloud::commands::save_custom_stt_settings,
             translation::settings::commands::get_translation_settings,
             translation::settings::commands::save_translation_settings,
+            speak::commands::get_speak_settings,
+            speak::commands::save_speak_settings,
+            speak::commands::list_speak_devices,
             translation::enhancement::commands::get_enhancement_settings,
             translation::enhancement::commands::save_enhancement_settings,
             translation::enhancement::commands::set_meeting_glossary,
