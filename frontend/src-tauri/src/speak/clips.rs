@@ -272,8 +272,8 @@ pub fn resolve_clip(path: &str, folder: Option<&str>, app_data: Option<&Path>) -
 
 /// The default output must not be the meeting device, a loopback such as BlackHole, or
 /// an aggregate / Multi-Output or virtual device (it can include BlackHole): the clip
-/// would play into the meeting. `Unknown` transport (no CoreAudio answer, or not macOS)
-/// falls back to the name rules.
+/// would play into the meeting. `Unknown` transport is refused on macOS (CoreAudio did
+/// not answer); on other platforms the name rules decide.
 pub fn check_listen_device(
     default_output: Option<&str>,
     transport: OutputTransport,
@@ -291,7 +291,11 @@ pub fn check_listen_device(
     }
     let lower = name.to_lowercase();
     let by_name = ["blackhole", "loopback", "multi-output", "aggregate"].iter().any(|k| lower.contains(k));
-    let by_transport = matches!(transport, OutputTransport::Aggregate | OutputTransport::Virtual);
+    // On macOS CoreAudio always answers for a real device; no answer is treated as
+    // unsafe rather than guessed from the name.
+    let unknown_on_mac = cfg!(target_os = "macos") && matches!(transport, OutputTransport::Unknown);
+    let by_transport =
+        unknown_on_mac || matches!(transport, OutputTransport::Aggregate | OutputTransport::Virtual);
     if by_name || by_transport {
         return Err(ERR_CHOOSE_SPEAKERS.to_string());
     }
@@ -571,8 +575,16 @@ mod tests {
             let err = check_listen_device(Some(name), transport, Some("Meet Out")).unwrap_err();
             assert_eq!(err, ERR_CHOOSE_SPEAKERS, "{name}");
         }
-        for (name, transport) in [("MacBook Pro Speakers", Hardware), ("AirPods Pro", Unknown)] {
+        for (name, transport) in [("MacBook Pro Speakers", Hardware), ("AirPods Pro", Hardware)] {
             assert!(check_listen_device(Some(name), transport, Some("BlackHole 2ch")).is_ok(), "{name}");
+        }
+        // On macOS an unanswered CoreAudio query is refused (safer); elsewhere the
+        // name rules decide.
+        let unknown = check_listen_device(Some("AirPods Pro"), Unknown, Some("BlackHole 2ch"));
+        if cfg!(target_os = "macos") {
+            assert_eq!(unknown.unwrap_err(), ERR_CHOOSE_SPEAKERS);
+        } else {
+            assert!(unknown.is_ok());
         }
         assert!(check_listen_device(Some("Meet Out"), Hardware, Some("Meet Out")).is_err(), "the meeting device");
 
