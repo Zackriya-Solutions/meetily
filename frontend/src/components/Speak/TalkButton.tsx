@@ -17,21 +17,22 @@ type PointerLike = {
   currentTarget?: { setPointerCapture?(id: number): void; releasePointerCapture?(id: number): void } | null;
 };
 // Presses must never move focus away from the meeting app (the widget is never key).
-const keepFocus = (e: { preventDefault(): void }) => e.preventDefault();
+export const keepFocus = (e: { preventDefault(): void }) => e.preventDefault();
 
 function mmss(ms: number) {
   const s = Math.max(0, Math.floor(ms / 1000));
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 }
 
-/** Running time of the hold (re-renders only itself). */
-function HoldTimer({ since }: { since: number }) {
+/** Running time since `since` (re-renders only itself): a hold, or the open mic. */
+export function HoldTimer({ since, mic = false }: { since: number; mic?: boolean }) {
   const [now, setNow] = useState(() => speakClock.now());
   useEffect(() => {
     const id = setInterval(() => setNow(speakClock.now()), 250);
     return () => clearInterval(id);
   }, []);
-  return <span data-hold-timer="" className="tabular-nums text-gray-800">{mmss(now - since)}</span>;
+  const data = mic ? { 'data-mic-timer': '' } : { 'data-hold-timer': '' };
+  return <span {...data} className="tabular-nums">{mmss(now - since)}</span>;
 }
 
 /** Live waveform of the microphone level (the last few level events). */
@@ -55,10 +56,10 @@ interface Props {
 }
 
 /**
- * Push to talk, like a voice message: press and hold the microphone (red dot, timer,
+ * The voice message (separate from the mic toggle): press and hold (red dot, timer,
  * waveform), release to send what you said to translation at once; slide left to
  * cancel (nothing is sent); slide up to lock (hands-free until Send or Cancel). ⌥Space
- * does the same from any app (Esc cancels). Shown only in push to talk mode.
+ * does the same from any app (Esc cancels). Starting one closes an open mic first.
  */
 export function TalkButton({ speak, compact = false }: Props) {
   const size = compact ? 'compact' : 'column';
@@ -114,8 +115,6 @@ export function TalkButton({ speak, compact = false }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [speak]);
 
-  if (speak.settings?.listenMode !== 'ptt') return null;
-
   const onPointerDown = (e: PointerLike) => {
     e.preventDefault();
     if (!enabled || phaseRef.current !== 'idle') return;
@@ -152,7 +151,7 @@ export function TalkButton({ speak, compact = false }: Props) {
       {active && (
         <div className={`flex min-w-0 flex-1 items-center gap-2 ${compact ? 'text-xs' : 'text-sm'}`}>
           <span aria-hidden className="h-2.5 w-2.5 shrink-0 animate-pulse rounded-full bg-red-500" />
-          <HoldTimer since={since} />
+          <span className="text-gray-800"><HoldTimer since={since} /></span>
           <Waveform store={speak.levelStore} />
           {phase === 'holding' && (
             <span className="shrink-0 text-gray-500" style={{ transform: `translateX(${dragX / 2}px)` }}>‹ Slide to cancel</span>
@@ -170,7 +169,7 @@ export function TalkButton({ speak, compact = false }: Props) {
       )}
       {!active && (
         <span className={`flex-1 ${compact ? 'text-xs' : 'text-sm'} text-gray-500`}>
-          {enabled ? 'Hold to talk · ⌥Space' : 'Start Speak translated to talk'}
+          {enabled ? (compact ? 'Voice message · hold' : 'Voice message · hold ⌥Space') : compact ? '' : 'Start Speak translated to talk'}
         </span>
       )}
       {phase === 'holding' && <span aria-hidden title="Slide up to lock" className="shrink-0 text-gray-400">🔒︎ ↑</span>}
@@ -178,7 +177,7 @@ export function TalkButton({ speak, compact = false }: Props) {
       <button
         type="button"
         aria-label="Hold to talk"
-        title={phase === 'locked' ? 'Locked: Send or Cancel' : 'Hold to talk · slide left to cancel · slide up to lock'}
+        title={phase === 'locked' ? 'Locked: Send or Cancel' : 'Hold for a voice message (⌥Space) · slide left to cancel · slide up to lock'}
         disabled={!enabled}
         onMouseDown={keepFocus}
         onPointerDown={onPointerDown}

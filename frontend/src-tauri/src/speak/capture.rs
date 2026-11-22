@@ -54,12 +54,16 @@ pub trait SpeechDetector: Send {
     }
 }
 
-/// Push to talk as the capture reads it (see `session::TalkFlags`).
+/// The mic toggle and the voice message as the capture reads them (see
+/// `session::TalkFlags`). The microphone reaches voice detection only while the mic is
+/// open or during a hold (a hold wins when both are seen).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TalkState {
-    /// Push to talk mode: the microphone reaches voice detection only during a hold.
-    pub ptt: bool,
-    /// A hold is in progress.
+    /// The mic toggle is open: voice detection splits sentences on silence.
+    pub mic_open: bool,
+    /// Number of the current (or last) opening of the mic.
+    pub mic_gen: u64,
+    /// A voice message hold is in progress.
     pub holding: bool,
     /// Number of the current (or last) hold.
     pub gen: u64,
@@ -121,8 +125,26 @@ impl SpeechDetector for VadDetector {
     }
 }
 
-/// Routes captured audio: to the detector (and on to STT) while active, to the output
-/// as passthrough while paused.
+/// What the detector is being fed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fed {
+    /// The open mic (its opening number). Its events carry hold 0.
+    Mic(u64),
+    /// A voice message hold (its number).
+    Hold(u64),
+}
+
+impl Fed {
+    fn hold(self) -> u64 {
+        match self {
+            Fed::Mic(_) => 0,
+            Fed::Hold(gen) => gen,
+        }
+    }
+}
+
+/// Routes captured audio: to the detector (and on to STT) while the mic is open or a
+/// hold is in progress, to the output as passthrough while paused.
 pub struct CaptureProcessor<D: SpeechDetector> {
     detector: D,
     rate: u32,
@@ -130,13 +152,13 @@ pub struct CaptureProcessor<D: SpeechDetector> {
     seen_gen: u64,
     /// The "Mic" meter, fed here (processing thread), never in the audio callback.
     meter: Option<Arc<MicMeter>>,
-    /// Push to talk: the hold whose audio the detector is being fed.
-    fed_hold: Option<u64>,
+    /// The open mic or the hold whose audio the detector is being fed.
+    fed: Option<Fed>,
 }
 
 impl<D: SpeechDetector> CaptureProcessor<D> {
     pub fn new(detector: D, rate: u32) -> Self {
-        Self { detector, rate, seen_gen: 0, meter: None, fed_hold: None }
+        Self { detector, rate, seen_gen: 0, meter: None, fed: None }
     }
 
     pub fn with_meter(mut self, meter: Arc<MicMeter>) -> Self {
@@ -144,8 +166,8 @@ impl<D: SpeechDetector> CaptureProcessor<D> {
         self
     }
 
-    /// Always listening (no push to talk). `pause_gen` moves at every pause: the
-    /// detector is reset once per pause, even one too short to be seen as `paused` here.
+    /// With the mic open (and no hold). `pause_gen` moves at every pause: the detector is
+    /// reset once per pause, even one too short to be seen as `paused` here.
     pub fn process(
         &mut self,
         samples: &[f32],
@@ -155,13 +177,15 @@ impl<D: SpeechDetector> CaptureProcessor<D> {
         output: &dyn SpeakOutput,
         emit: &mut dyn FnMut(CaptureEvent, u64),
     ) {
-        self.process_with_talk(samples, TalkState::default(), paused, pause_gen, pass_through, output, emit)
+        let open = TalkState { mic_open: true, mic_gen: 1, ..TalkState::default() };
+        self.process_with_talk(samples, open, paused, pause_gen, pass_through, output, emit)
     }
 
-    /// Like `process`, with push to talk: outside a hold nothing reaches the detector
-    /// (so nothing reaches STT); at the release what was said comes out at once; a
-    /// cancelled hold comes out as nothing. `emit` gets each event with the number of
-    /// the hold it belongs to (0 when always listening).
+    /// Like `process`, with the mic toggle and the voice message: with the mic closed
+    /// and no hold nothing reaches the detector (so nothing reaches STT). Closing the mic,
+    /// releasing a hold or moving from one to the other sends what was said at once
+    /// (the open mic's sentence first); a cancelled hold comes out as nothing. `emit`
+    /// gets each event with the number of the hold it belongs to (0: the open mic).
     #[allow(clippy::too_many_arguments)]
     pub fn process_with_talk(
         &mut self,
@@ -181,7 +205,9 @@ impl<D: SpeechDetector> CaptureProcessor<D> {
             meter.record(samples);
         }
         if paused {
-            if self.fed_hold.take().is_some() {
+            // The open mic's speech is dropped by the reset at resume (`pause_gen`): no
+            // VAD is built here, it would delay the passthrough.
+            if let Some(Fed::Hold(_)) = self.fed.take() {
                 self.detector.reset();
             }
             // The VAD is not fed: nothing of this reaches STT. The sink drops it unless
@@ -196,35 +222,31 @@ impl<D: SpeechDetector> CaptureProcessor<D> {
         if pause_gen != self.seen_gen {
             self.seen_gen = pause_gen;
             self.detector.reset();
-            self.fed_hold = None;
+            self.fed = None;
         }
-        if !talk.ptt {
-            // Always listening (a switch from push to talk mid-hold just goes on).
-            self.fed_hold = None;
-            self.feed(samples, 0, emit);
-            return;
-        }
-        if let Some(hold) = self.fed_hold {
-            if !talk.holding || talk.gen != hold {
-                self.fed_hold = None;
-                if talk.cancelled_gen == hold {
-                    self.detector.reset();
-                } else {
-                    // Released: this buffer was said before the release reached us.
-                    if !talk.holding {
-                        self.feed(samples, hold, emit);
-                    }
-                    let (frames, segments) = self.detector.finish();
-                    Self::emit_all(frames, segments, hold, emit);
+        let want = if talk.holding {
+            Some(Fed::Hold(talk.gen))
+        } else if talk.mic_open {
+            Some(Fed::Mic(talk.mic_gen))
+        } else {
+            None
+        };
+        if let Some(fed) = self.fed.filter(|f| Some(*f) != want) {
+            self.fed = None;
+            if fed == Fed::Hold(talk.cancelled_gen) {
+                self.detector.reset();
+            } else {
+                // Ended (released, closed): this buffer was said before the end reached us.
+                if want.is_none() {
+                    self.feed(samples, fed.hold(), emit);
                 }
-                if !talk.holding {
-                    return;
-                }
+                let (frames, segments) = self.detector.finish();
+                Self::emit_all(frames, segments, fed.hold(), emit);
             }
         }
-        if talk.holding {
-            self.fed_hold = Some(talk.gen);
-            self.feed(samples, talk.gen, emit);
+        if let Some(want) = want {
+            self.fed = Some(want);
+            self.feed(samples, want.hold(), emit);
         }
     }
 
@@ -505,7 +527,12 @@ mod tests {
     }
 
     fn talk(holding: bool, gen: u64, cancelled_gen: u64) -> TalkState {
-        TalkState { ptt: true, holding, gen, cancelled_gen }
+        TalkState { holding, gen, cancelled_gen, ..TalkState::default() }
+    }
+
+    /// The mic toggle: open (opening number `mic_gen`) or closed, no hold.
+    fn mic(open: bool, mic_gen: u64) -> TalkState {
+        TalkState { mic_open: open, mic_gen, ..TalkState::default() }
     }
 
     /// Push to talk: `(segments with their talk generation, frames)` of one buffer.
@@ -557,6 +584,46 @@ mod tests {
         assert_eq!(ptt_events(&mut p, &[0.9; 100], talk(true, 4, 0)), vec![(300, 3)]);
         assert_eq!(p.detector.current.len(), 100);
         assert_eq!(ptt_events(&mut p, &[0.1; 1], talk(true, 4, 0)), vec![(100, 4)], "speech segments inside a hold carry its number");
+    }
+
+    /// Mic toggle: closed feeds nothing; open, the VAD splits sentences on silence (hold
+    /// 0); closing sends the sentence in progress at once, then nothing is fed.
+    #[test]
+    fn open_mic_splits_on_silence_and_closing_sends_the_rest() {
+        let meter = Arc::new(MicMeter::default());
+        let mut p = CaptureProcessor::new(Detector::default(), 16_000).with_meter(meter.clone());
+        assert!(ptt_events(&mut p, &[0.9; 300], mic(false, 0)).is_empty());
+        assert!(p.detector.current.is_empty(), "a closed mic reaches no voice detection");
+        assert!(meter.take() > 0.0, "the meter still moves while muted");
+        let mut s = vec![0.9f32; 200];
+        s.push(0.1);
+        s.extend(vec![0.9f32; 50]);
+        assert_eq!(ptt_events(&mut p, &s, mic(true, 1)), vec![(200, 0)], "split on silence, open mic = hold 0");
+        assert_eq!(p.detector.current.len(), 50);
+        assert_eq!(ptt_events(&mut p, &[0.9; 10], mic(false, 1)), vec![(60, 0)], "closing flushes like a release");
+        assert!(ptt_events(&mut p, &[0.9; 300], mic(false, 1)).is_empty());
+        assert!(p.detector.current.is_empty());
+    }
+
+    #[test]
+    fn closed_and_reopened_between_buffers_still_sends_the_first() {
+        let mut p = CaptureProcessor::new(Detector::default(), 16_000);
+        assert!(ptt_events(&mut p, &[0.9; 300], mic(true, 1)).is_empty());
+        assert_eq!(ptt_events(&mut p, &[0.9; 100], mic(true, 2)), vec![(300, 0)]);
+        assert_eq!(p.detector.current.len(), 100);
+    }
+
+    /// A voice message started while the mic is open: the open mic's sentence is sent
+    /// first (hold 0), then the hold is fed on its own.
+    #[test]
+    fn a_voice_message_flushes_the_open_mic_first() {
+        let mut p = CaptureProcessor::new(Detector::default(), 16_000);
+        assert!(ptt_events(&mut p, &[0.9; 300], mic(true, 1)).is_empty());
+        // Even if the read still shows the mic open, the hold wins.
+        let both = TalkState { mic_open: true, mic_gen: 1, holding: true, gen: 5, cancelled_gen: 0 };
+        assert_eq!(ptt_events(&mut p, &[0.9; 100], both), vec![(300, 0)]);
+        assert_eq!(p.detector.current.len(), 100, "the hold starts afresh");
+        assert_eq!(ptt_events(&mut p, &[0.9; 10], talk(false, 5, 0)), vec![(110, 5)]);
     }
 
     #[test]

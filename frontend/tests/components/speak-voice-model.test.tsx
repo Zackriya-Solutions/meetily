@@ -18,7 +18,7 @@ const SETTINGS: SpeakSettingsData = {
   enabled: true, mode: 'review', level: 'correct', inputDevice: null, outputDevice: 'BlackHole 2ch',
   sttProvider: 'elevenlabs', sttModel: 'scribe_v3_live', translationModel: 'claude-opus-5-5',
   ttsProvider: 'elevenlabs', ttsModel: 'eleven_flash_v2_5', voiceId: 'voice1',
-  passThroughWhenPaused: true, monitor: false, listenMode: 'ptt', alsoSpeakEnglish: false, sttLanguage: 'ar',
+  passThroughWhenPaused: true, monitor: false, micOpenAtStart: false, alsoSpeakEnglish: false, sttLanguage: 'ar',
 };
 
 function fakeApi(over: Record<string, unknown> = {}) {

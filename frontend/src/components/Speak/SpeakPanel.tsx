@@ -25,7 +25,7 @@ import {
 import { UtteranceCard } from './UtteranceCard';
 import { SpeakTypeBox } from './SpeakTypeBox';
 import { SpeakShortcuts } from './Shortcuts';
-import { TalkButton } from './TalkButton';
+import { SpeakButtons } from './MicToggle';
 import { VoiceModelSelect } from './VoiceModelSelect';
 
 const btn = 'rounded-md border border-gray-300 bg-white px-3 py-1 text-sm hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50';
@@ -116,9 +116,9 @@ export function SpeakPanel({ api = defaultSpeakApi, variant = 'page', onCollapse
             onLanguage={speak.setSttLanguage} />
         )}
         <div className="mt-3 space-y-2">
-          {/* Push to talk: outside a hold the microphone reaches nobody (grey). */}
+          {/* Mic closed and no voice message: the microphone reaches nobody (grey). */}
           <Meter label="Mic" store={levelStore} pick="mic" color="bg-green-500"
-            dim={settings?.listenMode === 'ptt' && !speak.holding} />
+            dim={!speak.micOpen && !speak.holding} />
           <Meter label="To Meet" store={levelStore} pick="out" color="bg-blue-500" />
         </div>
         {partial && <p dir="rtl" className="mt-3 text-sm text-gray-500">يسمع: {partial}…</p>}
@@ -140,7 +140,7 @@ export function SpeakPanel({ api = defaultSpeakApi, variant = 'page', onCollapse
         className="min-h-0 flex-1 space-y-2 overflow-y-auto px-5 py-4" aria-live="polite">
         {utterances.length === 0 ? (
           <p className="text-sm text-gray-500">
-            {state === 'off' ? 'Press Start, then speak Arabic. Your sentences appear here.' : 'Listening… speak Arabic or type below.'}
+            {state === 'off' ? 'Press Start, then speak Arabic. Your sentences appear here.' : (speak.micOpen ? 'Mic on… speak Arabic or type below.' : 'Open the mic, hold for a voice message, or type below.')}
           </p>
         ) : (
           utterances.map(u => (
@@ -158,7 +158,7 @@ export function SpeakPanel({ api = defaultSpeakApi, variant = 'page', onCollapse
       </div>
 
       <div className="space-y-2 border-t border-gray-100 px-5 pb-4 pt-2">
-        <TalkButton speak={speak} />
+        <SpeakButtons speak={speak} />
         <SpeakTypeBox ref={typeRef} disabled={state === 'off'} onSend={text => speak.type(text)} />
         <div className="flex flex-wrap items-center gap-2">
           {state === 'off' && <button type="button" className={btn} disabled={blocked !== null} onClick={() => void speak.start()}>Start</button>}

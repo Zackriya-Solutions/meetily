@@ -17,7 +17,7 @@ import {
   type SpeakController,
 } from '@/lib/speak';
 import { UtteranceCard } from './UtteranceCard';
-import { TalkButton } from './TalkButton';
+import { SpeakButtons } from './MicToggle';
 
 const iconBtn =
   'flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[15px] leading-none transition hover:bg-gray-100 disabled:opacity-40';
@@ -86,14 +86,14 @@ export function SpeakWidgetBody({ speak, showMain, emit }: BodyProps) {
       <div className="flex items-center gap-2 text-xs text-gray-500">
         <span aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${DOT[speak.state]}`} />
         <span role="status" aria-label="Speak state" className={`shrink-0 truncate ${TONE[status.tone]}`}>{status.text}</span>
-        <WidgetMeter store={speak.levelStore} dim={speak.settings?.listenMode === 'ptt' && !speak.holding} />
+        <WidgetMeter store={speak.levelStore} dim={!speak.micOpen && !speak.holding} />
         <button type="button" aria-label="Type to speak" title="Type to speak (opens nidal meet)"
           onMouseDown={keepFocus} onClick={openTypeBox} className={`${iconBtn} h-5 w-5 text-[12px]`}>⌨</button>
       </div>
       {meetIsSilent(speak.state, speak.settings) && (
         <p role="note" className="pt-0.5 text-xs text-amber-700">{MEET_SILENT_HINT}</p>
       )}
-      <div className="mt-2"><TalkButton speak={speak} compact /></div>
+      <div className="mt-2"><SpeakButtons speak={speak} compact /></div>
       {card && (
         <div className="mt-2" data-speak-pending="">
           {/* Keyed by id: a press that began on one sentence never completes on the next (C-1). */}

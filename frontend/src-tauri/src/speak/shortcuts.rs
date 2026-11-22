@@ -5,8 +5,9 @@
 //   ⌥⇧S  start / pause / resume — while the feature is enabled
 //   ⌥⏎   send the oldest sentence waiting for review   — only while one waits
 //   ⌥⌫   discard the oldest sentence waiting for review — only while one waits
-//   ⌥Space  push to talk: held = the microphone is heard, released = send — while a
-//           session runs (listening or paused) in push to talk mode
+//   ⌥Space  voice message: held = the microphone is heard, released = send — while a
+//           session runs (listening or paused)
+//   ⌥M      mic on / off (the mic toggle) — while a session runs
 //   Esc     cancel the hold — only while a hold is in progress (also ⌥Esc / ⌥⇧Esc:
 //           during an ⌥Space hold Option is down)
 // ⌥Space presses, releases and Esc go through one ordered driver (`spawn_talk_driver`):
@@ -30,6 +31,7 @@ pub enum Action {
     TalkStart,
     TalkEnd,
     TalkCancel,
+    MicToggle,
 }
 
 /// Shortcuts already reported as taken by another app in this session: the review
@@ -55,10 +57,10 @@ pub fn reset_taken_reports() {
 /// The labels of the Esc shortcuts registered during a hold.
 pub const ESCAPE_LABELS: [&str; 3] = ["Esc", "⌥Esc", "⌥⇧Esc"];
 
-/// ⌥Space is registered only while a session runs in push to talk mode (it would
-/// otherwise take ⌥Space from every app for nothing).
-pub fn talk_key_wanted(enabled: bool, push_to_talk: bool, session_running: bool) -> bool {
-    enabled && push_to_talk && session_running
+/// ⌥Space and ⌥M are registered only while a session runs (they would otherwise take
+/// them from every app for nothing).
+pub fn talk_key_wanted(enabled: bool, session_running: bool) -> bool {
+    enabled && session_running
 }
 
 /// What the ⌥Space driver needs from the session.
@@ -154,6 +156,9 @@ async fn run<R: Runtime>(app: AppHandle<R>, action: Action) {
             let _ = super::commands::with_session(&app, |s| async move { s.talk_cancel(None).await }).await;
             Ok(())
         }
+        Action::MicToggle => {
+            super::commands::with_session(&app, |s| async move { s.mic_toggle().await.map(|_| ()) }).await
+        }
     };
     if let Err(message) = result {
         notice(&app, &message);
@@ -176,6 +181,18 @@ mod imp {
             (Shortcut::new(Some(Modifiers::ALT), Code::Enter), Action::SendOldest, "⌥⏎"),
             (Shortcut::new(Some(Modifiers::ALT), Code::Backspace), Action::DiscardOldest, "⌥⌫"),
         ]
+    }
+
+    pub(super) fn mic_key() -> [Entry; 1] {
+        [(Shortcut::new(Some(Modifiers::ALT), Code::KeyM), Action::MicToggle, "⌥M")]
+    }
+
+    pub fn set_mic_key<R: Runtime>(app: &AppHandle<R>, on: bool) {
+        if on {
+            register_entries(app, &mic_key());
+        } else {
+            unregister_entries(app, &mic_key());
+        }
     }
 
     fn talk_key() -> Shortcut {
@@ -212,7 +229,7 @@ mod imp {
         });
         if registered.is_err() && first_taken_report("⌥Space") {
             log::warn!("A speak shortcut could not be registered (taken by another app)");
-            notice(app, "The shortcut ⌥Space is used by another app. Hold the microphone button in the panel or the widget instead.");
+            notice(app, "The shortcut ⌥Space is used by another app. Hold the voice message button in the panel or the widget instead.");
         }
     }
 
@@ -276,6 +293,7 @@ mod imp {
         unregister_entries(app, &review());
         unregister_entries(app, &escape());
         set_talk_key(app, false);
+        set_mic_key(app, false);
     }
 }
 
@@ -287,6 +305,7 @@ mod imp {
     pub fn unregister<R: Runtime>(_app: &AppHandle<R>) {}
     pub fn set_talk_key<R: Runtime>(_app: &AppHandle<R>, _on: bool) {}
     pub fn set_escape<R: Runtime>(_app: &AppHandle<R>, _on: bool) {}
+    pub fn set_mic_key<R: Runtime>(_app: &AppHandle<R>, _on: bool) {}
 }
 
 /// ⌥⇧S, registered while the feature is enabled (left alone when already registered).
@@ -300,9 +319,15 @@ pub fn set_review<R: Runtime>(app: &AppHandle<R>, on: bool) {
     imp::set_review(app, on)
 }
 
-/// ⌥Space (push to talk), registered while a session runs in push to talk mode.
+/// ⌥Space (voice message), registered while a session runs.
 pub fn set_talk_key<R: Runtime>(app: &AppHandle<R>, on: bool) {
     imp::set_talk_key(app, on)
+}
+
+/// ⌥Space and ⌥M together: both follow "a session runs" (`talk_key_wanted`).
+pub fn set_session_keys<R: Runtime>(app: &AppHandle<R>, on: bool) {
+    imp::set_talk_key(app, on);
+    imp::set_mic_key(app, on);
 }
 
 /// Esc cancels a hold: registered only while one is in progress (it would otherwise
@@ -405,12 +430,24 @@ mod tests {
         assert!(entries.iter().all(|e| e.1 == Action::TalkCancel));
     }
 
+    /// ⌥Space (voice message) and ⌥M (mic) only while a session runs, whatever the mic
+    /// setting.
     #[test]
-    fn talk_key_only_while_a_session_runs() {
-        assert!(talk_key_wanted(true, true, true));
-        assert!(!talk_key_wanted(true, true, false), "enabled but no session: ⌥Space is left to other apps");
-        assert!(!talk_key_wanted(true, false, true));
-        assert!(!talk_key_wanted(false, true, true));
+    fn session_keys_only_while_a_session_runs() {
+        assert!(talk_key_wanted(true, true));
+        assert!(!talk_key_wanted(true, false), "enabled but no session: ⌥Space and ⌥M are left to other apps");
+        assert!(!talk_key_wanted(false, true));
+    }
+
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+    #[test]
+    fn option_m_toggles_the_mic() {
+        use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
+        let entries = imp::mic_key();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, Shortcut::new(Some(Modifiers::ALT), Code::KeyM));
+        assert_eq!(entries[0].1, Action::MicToggle);
+        assert_eq!(entries[0].2, "⌥M");
     }
 
     #[test]

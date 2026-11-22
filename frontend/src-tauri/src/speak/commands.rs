@@ -57,7 +57,7 @@ pub async fn save_speak_settings<R: Runtime>(
     if settings.enabled {
         shortcuts::register_toggle(&app);
         let session = current_session(&app).await;
-        shortcuts::set_talk_key(&app, shortcuts::talk_key_wanted(true, settings.push_to_talk(), session.is_some()));
+        shortcuts::set_session_keys(&app, shortcuts::talk_key_wanted(true, session.is_some()));
         if let Some(session) = session {
             let _ = session.configure(session_config(&settings)).await;
             if let Some(m) = previous.as_ref().and_then(|p| voice_language_notice(p, &settings, true)) {
@@ -218,10 +218,11 @@ pub fn session_config(s: &SpeakSettings) -> SessionConfig {
         level: s.level.clone(),
         pass_through_when_paused: s.pass_through_when_paused,
         other_voice_timeout: super::session::OTHER_VOICE_TIMEOUT,
-        push_to_talk: s.push_to_talk(),
+        mic_open_at_start: s.mic_open_at_start,
         also_speak_english: s.also_speak_english,
         hold_timeout: super::session::HOLD_TIMEOUT,
         locked_hold_timeout: super::session::LOCKED_HOLD_TIMEOUT,
+        mic_idle_timeout: super::session::MIC_IDLE_TIMEOUT,
     }
 }
 
@@ -262,7 +263,7 @@ async fn build_running<R: Runtime>(
     })
     .await
     .map_err(|e| e.to_string())?;
-    // Always listening: on headphones the microphone does not hear the others.
+    // Open mic: on headphones the microphone does not hear the others.
     let headphones = default_output.as_deref().is_some_and(super::activity::looks_like_headphones);
     check_start(&s, &devs.outputs, default_input.as_deref())?;
     super::activity::system().clear();
@@ -389,7 +390,7 @@ pub async fn start_enabling<R: Runtime>(app: &AppHandle<R>, enable: bool) -> Res
             }
             shortcuts::reset_taken_reports();
             shortcuts::register_toggle(app);
-            refresh_talk_key(app).await;
+            refresh_session_keys(app).await;
             follow_review_shortcuts(app, review);
             follow_hold_escape(app, holding);
             follow_device_faults(app, session, fault_rx);
@@ -418,12 +419,12 @@ fn follow_hold_escape<R: Runtime>(app: &AppHandle<R>, mut holding: tokio::sync::
     });
 }
 
-/// ⌥Space follows the saved listening mode while a session runs.
-async fn refresh_talk_key<R: Runtime>(app: &AppHandle<R>) {
+/// ⌥Space (voice message) and ⌥M (mic) while a session runs.
+async fn refresh_session_keys<R: Runtime>(app: &AppHandle<R>) {
     let Some(state) = app.try_state::<crate::state::AppState>() else { return };
     let running = current_session(app).await.is_some();
     if let Ok(s) = settings::load_speak_settings(state.db_manager.pool()).await {
-        shortcuts::set_talk_key(app, shortcuts::talk_key_wanted(s.enabled, s.push_to_talk(), running));
+        shortcuts::set_session_keys(app, shortcuts::talk_key_wanted(s.enabled, running));
     }
 }
 
@@ -456,7 +457,7 @@ fn follow_device_faults<R: Runtime>(
         drop(running);
         shortcuts::set_review(&app, false);
         shortcuts::set_escape(&app, false);
-        shortcuts::set_talk_key(&app, false);
+        shortcuts::set_session_keys(&app, false);
         crate::widget::on_speak_ended(&app);
     });
 }
@@ -472,7 +473,7 @@ pub async fn stop<R: Runtime>(app: &AppHandle<R>) {
     }
     shortcuts::set_review(app, false);
     shortcuts::set_escape(app, false);
-    shortcuts::set_talk_key(app, false);
+    shortcuts::set_session_keys(app, false);
 }
 
 /// ⌥⇧S: off -> start, listening -> pause, paused -> resume.
@@ -521,6 +522,13 @@ pub async fn speak_talk_end<R: Runtime>(app: AppHandle<R>, gen: Option<u64>) -> 
 #[tauri::command]
 pub async fn speak_talk_cancel<R: Runtime>(app: AppHandle<R>, gen: Option<u64>) -> Result<(), String> {
     with_session(&app, |s| async move { s.talk_cancel(gen).await }).await
+}
+
+/// Mic toggle (the buttons): open or close the mic; returns whether it is open now
+/// (opening during a voice message is ignored: false).
+#[tauri::command]
+pub async fn speak_mic_set<R: Runtime>(app: AppHandle<R>, open: bool) -> Result<bool, String> {
+    with_session(&app, |s| async move { s.mic_set(open).await }).await
 }
 
 /// Hold `gen` was locked (hands-free): its safety timeout becomes the longer one.
@@ -635,7 +643,13 @@ pub async fn speak_reject_enrichment<R: Runtime>(app: AppHandle<R>, id: u64, enr
 pub async fn get_speak_state<R: Runtime>(app: AppHandle<R>) -> Result<SpeakSnapshot, String> {
     match current_session(&app).await {
         Some(s) => s.snapshot().await,
-        None => Ok(SpeakSnapshot { state: RunState::Off, utterances: Vec::new(), cost: Default::default() }),
+        None => Ok(SpeakSnapshot {
+            state: RunState::Off,
+            utterances: Vec::new(),
+            cost: Default::default(),
+            mic_open: false,
+            mic_since: None,
+        }),
     }
 }
 

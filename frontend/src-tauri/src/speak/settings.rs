@@ -11,11 +11,6 @@ use crate::translation::enhancement::{LEVEL_CORRECT, LEVEL_ENRICH, LEVEL_OFF, LE
 pub const MODE_REVIEW: &str = "review";
 pub const MODE_AUTO: &str = "auto";
 const KNOWN_MODES: &[&str] = &[MODE_REVIEW, MODE_AUTO];
-/// The microphone is heard only while the talk button (or ⌥Space) is held.
-pub const LISTEN_PTT: &str = "ptt";
-/// The microphone is always heard (voice detection decides what is a sentence).
-pub const LISTEN_ALWAYS: &str = "always";
-const KNOWN_LISTEN_MODES: &[&str] = &[LISTEN_PTT, LISTEN_ALWAYS];
 const KNOWN_LEVELS: &[&str] = &[LEVEL_OFF, LEVEL_CORRECT, LEVEL_REPHRASE, LEVEL_ENRICH];
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -35,10 +30,11 @@ pub struct SpeakSettings {
     pub voice_id: String,
     pub pass_through_when_paused: bool,
     pub monitor: bool,
-    /// "ptt" (default) | "always"
-    pub listen_mode: String,
-    /// Always listening only: keep English voice sentences (off: they are dropped, the
-    /// user speaks Arabic and English is most likely another participant).
+    /// "Start with the mic": open at the start of every session (off by default: muted
+    /// until the mic button or ⌥M opens it).
+    pub mic_open_at_start: bool,
+    /// Open mic only: keep English voice sentences (off: they are dropped, the user
+    /// speaks Arabic and English is most likely another participant).
     pub also_speak_english: bool,
     /// Language of the user's own voice: "ar" (default) | "ar-en" | "en".
     pub stt_language: String,
@@ -65,7 +61,7 @@ impl SpeakSettings {
             voice_id: String::new(),
             pass_through_when_paused: true,
             monitor: false,
-            listen_mode: LISTEN_PTT.to_string(),
+            mic_open_at_start: false,
             also_speak_english: false,
             stt_language: STT_AR.to_string(),
         }
@@ -81,10 +77,6 @@ impl SpeakSettings {
         }
     }
 
-    pub fn push_to_talk(&self) -> bool {
-        self.listen_mode == LISTEN_PTT
-    }
-
     /// Shape checks that need no hardware (used when saving).
     fn validate_shape(&self) -> Result<(), String> {
         if !KNOWN_MODES.contains(&self.mode.as_str()) {
@@ -92,9 +84,6 @@ impl SpeakSettings {
         }
         if !KNOWN_LEVELS.contains(&self.level.as_str()) {
             return Err(format!("Unknown enhancement level: {}", self.level));
-        }
-        if !KNOWN_LISTEN_MODES.contains(&self.listen_mode.as_str()) {
-            return Err(format!("Unknown listening mode: {}", self.listen_mode));
         }
         if !KNOWN_STT_LANGUAGES.contains(&self.stt_language.as_str()) {
             return Err(format!("Unknown voice language: {}", self.stt_language));
@@ -134,7 +123,7 @@ pub async fn load_speak_settings(pool: &SqlitePool) -> Result<SpeakSettings, Str
     let row = sqlx::query(
         "SELECT enabled, mode, level, inputDevice, outputDevice, sttProvider, sttModel, \
          translationModel, ttsProvider, ttsModel, voiceId, passThroughWhenPaused, monitor, \
-         listenMode, alsoSpeakEnglish, sttLanguage \
+         micOpenAtStart, alsoSpeakEnglish, sttLanguage \
          FROM speak_settings WHERE id = 1",
     )
     .fetch_optional(pool)
@@ -147,7 +136,6 @@ pub async fn load_speak_settings(pool: &SqlitePool) -> Result<SpeakSettings, Str
     let d = SpeakSettings::defaults();
     let mode: String = r.try_get("mode").map_err(e)?;
     let level: String = r.try_get("level").map_err(e)?;
-    let listen_mode: String = r.try_get("listenMode").map_err(e)?;
     let stt_language: String = r.try_get("sttLanguage").map_err(e)?;
     let non_empty = |v: String, fallback: String| if v.is_empty() { fallback } else { v };
     Ok(SpeakSettings {
@@ -164,7 +152,7 @@ pub async fn load_speak_settings(pool: &SqlitePool) -> Result<SpeakSettings, Str
         voice_id: r.try_get("voiceId").map_err(e)?,
         pass_through_when_paused: r.try_get::<i64, _>("passThroughWhenPaused").map_err(e)? != 0,
         monitor: r.try_get::<i64, _>("monitor").map_err(e)? != 0,
-        listen_mode: if KNOWN_LISTEN_MODES.contains(&listen_mode.as_str()) { listen_mode } else { d.listen_mode },
+        mic_open_at_start: r.try_get::<i64, _>("micOpenAtStart").map_err(e)? != 0,
         also_speak_english: r.try_get::<i64, _>("alsoSpeakEnglish").map_err(e)? != 0,
         stt_language: if KNOWN_STT_LANGUAGES.contains(&stt_language.as_str()) { stt_language } else { d.stt_language },
     })
@@ -179,7 +167,7 @@ pub async fn save_speak_settings(pool: &SqlitePool, s: &SpeakSettings) -> Result
         INSERT INTO speak_settings
             (id, enabled, mode, level, inputDevice, outputDevice, sttProvider, sttModel,
              translationModel, ttsProvider, ttsModel, voiceId, passThroughWhenPaused, monitor,
-             listenMode, alsoSpeakEnglish, sttLanguage)
+             micOpenAtStart, alsoSpeakEnglish, sttLanguage)
         VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
         ON CONFLICT(id) DO UPDATE SET
             enabled = excluded.enabled, mode = excluded.mode, level = excluded.level,
@@ -188,7 +176,7 @@ pub async fn save_speak_settings(pool: &SqlitePool, s: &SpeakSettings) -> Result
             translationModel = excluded.translationModel, ttsProvider = excluded.ttsProvider,
             ttsModel = excluded.ttsModel, voiceId = excluded.voiceId,
             passThroughWhenPaused = excluded.passThroughWhenPaused, monitor = excluded.monitor,
-            listenMode = excluded.listenMode, alsoSpeakEnglish = excluded.alsoSpeakEnglish,
+            micOpenAtStart = excluded.micOpenAtStart, alsoSpeakEnglish = excluded.alsoSpeakEnglish,
             sttLanguage = excluded.sttLanguage
         "#,
     )
@@ -205,7 +193,7 @@ pub async fn save_speak_settings(pool: &SqlitePool, s: &SpeakSettings) -> Result
     .bind(&s.voice_id)
     .bind(s.pass_through_when_paused as i64)
     .bind(s.monitor as i64)
-    .bind(&s.listen_mode)
+    .bind(s.mic_open_at_start as i64)
     .bind(s.also_speak_english as i64)
     .bind(&s.stt_language)
     .execute(pool)
@@ -307,19 +295,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn listen_mode_defaults_to_push_to_talk_and_round_trips() {
+    async fn mic_muted_at_start_by_default_and_round_trips() {
         let pool = pool().await;
         let d = load_speak_settings(&pool).await.unwrap();
-        assert_eq!(d.listen_mode, "ptt");
+        assert!(!d.mic_open_at_start, "muted at every start by default");
         assert!(!d.also_speak_english);
-        let s = SpeakSettings { listen_mode: "always".into(), also_speak_english: true, ..SpeakSettings::defaults() };
+        let s = SpeakSettings { mic_open_at_start: true, also_speak_english: true, ..SpeakSettings::defaults() };
         save_speak_settings(&pool, &s).await.unwrap();
         assert_eq!(load_speak_settings(&pool).await.unwrap(), s);
-        let bad = SpeakSettings { listen_mode: "telepathy".into(), ..SpeakSettings::defaults() };
-        assert!(save_speak_settings(&pool, &bad).await.is_err());
         let v = serde_json::to_value(SpeakSettings::defaults()).unwrap();
-        assert_eq!(v["listenMode"], "ptt");
+        assert_eq!(v["micOpenAtStart"], false);
         assert_eq!(v["alsoSpeakEnglish"], false);
+        assert!(v.get("listenMode").is_none(), "the listening mode is replaced by the mic toggle");
+    }
+
+    /// Migration: "Always listening" becomes "Start with the mic: Open"; push to talk
+    /// becomes muted.
+    #[tokio::test]
+    async fn always_listening_becomes_mic_open_at_start() {
+        for (listen_mode, open) in [("always", 1i64), ("ptt", 0i64)] {
+            let pool = pool().await;
+            sqlx::query("ALTER TABLE speak_settings DROP COLUMN micOpenAtStart").execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO speak_settings (id, listenMode) VALUES (1, ?)")
+                .bind(listen_mode)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::raw_sql(include_str!("../../migrations/20261123000000_speak_mic_at_start.sql"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            let got: i64 = sqlx::query_scalar("SELECT micOpenAtStart FROM speak_settings WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(got, open, "{listen_mode}");
+        }
     }
 
     #[test]

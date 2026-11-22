@@ -52,9 +52,14 @@ pub const LOCKED_HOLD_TIMEOUT: Duration = Duration::from_secs(300);
 /// (display only): `{ session, id, arabic, english, audio_start_time }`. A re-save (an
 /// accepted addition) carries the same `(session, id)`.
 pub const SPOKEN_LINE_EVENT: &str = "speak-spoken-line";
-/// Push to talk: `{ holding, gen }` whenever a hold starts or ends (button or ⌥Space).
+/// Voice message: `{ holding, gen }` whenever a hold starts or ends (button or ⌥Space).
 pub const TALK_EVENT: &str = "speak-talk";
-const ERR_NOT_PTT: &str = "Push to talk is off: Speak translated is always listening.";
+/// Mic toggle: `{ open, since }` whenever the mic opens or closes (`since`: wall-clock ms
+/// when it opened, null when closed).
+pub const MIC_EVENT: &str = "speak-mic";
+/// An open mic that heard no sentence for this long is muted (with a notice).
+pub const MIC_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const NOTICE_MIC_IDLE: &str = "The mic was muted after 5 minutes without speech. Tap the mic (or ⌥M) to open it again.";
 /// Speaker of the spoken lines saved with a meeting.
 pub const SPEAKER_LABEL: &str = "Me (translated)";
 /// Shorter VAD segments are noise, not speech (same floor as the meeting pipeline: 50 ms).
@@ -150,12 +155,14 @@ impl PauseFlags {
     }
 }
 
-/// Push to talk as the capture thread reads it. A hold stores its number before
-/// `holding`, a cancel stores `cancelled_gen` before clearing `holding`; a reader loads
-/// `holding` first, so it always sees the number (or the cancel) that goes with it.
+/// The mic toggle and the voice message as the capture thread reads them. A hold stores
+/// its number before `holding`, a cancel stores `cancelled_gen` before clearing
+/// `holding`, an opening stores `mic_gen` before `mic_open`; a reader loads the flag
+/// first, so it always sees the number (or the cancel) that goes with it.
 #[derive(Default)]
 pub struct TalkFlags {
-    ptt: AtomicBool,
+    mic_open: AtomicBool,
+    mic_gen: AtomicU64,
     holding: AtomicBool,
     gen: AtomicU64,
     cancelled_gen: AtomicU64,
@@ -172,6 +179,16 @@ impl TalkFlags {
 
     fn end(&self) {
         self.holding.store(false, Ordering::SeqCst);
+    }
+
+    fn open_mic(&self) -> u64 {
+        let gen = self.mic_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.mic_open.store(true, Ordering::SeqCst);
+        gen
+    }
+
+    fn close_mic(&self) {
+        self.mic_open.store(false, Ordering::SeqCst);
     }
 
     fn cancel(&self, gen: u64) {
@@ -192,8 +209,10 @@ impl TalkFlags {
 
     pub fn read(&self) -> TalkState {
         let holding = self.holding.load(Ordering::SeqCst);
+        let mic_open = self.mic_open.load(Ordering::SeqCst);
         TalkState {
-            ptt: self.ptt.load(Ordering::SeqCst),
+            mic_open,
+            mic_gen: self.mic_gen.load(Ordering::SeqCst),
             holding,
             gen: self.gen.load(Ordering::SeqCst),
             cancelled_gen: self.cancelled_gen.load(Ordering::SeqCst),
@@ -263,6 +282,9 @@ pub struct SpeakSnapshot {
     pub state: RunState,
     pub utterances: Vec<Utterance>,
     pub cost: SpeakCost,
+    /// The mic toggle is open, and since when (wall-clock ms).
+    pub mic_open: bool,
+    pub mic_since: Option<u64>,
 }
 
 /// Speech-to-text for the user's speech (Scribe in production).
@@ -382,14 +404,17 @@ pub struct SessionConfig {
     pub pass_through_when_paused: bool,
     /// See `OTHER_VOICE_TIMEOUT` (shorter in tests).
     pub other_voice_timeout: Duration,
-    /// The microphone is heard only during a hold (button or ⌥Space).
-    pub push_to_talk: bool,
-    /// Always listening: keep English voice sentences (flagged "maybe another
-    /// participant"); off, they are dropped.
+    /// The mic toggle is open when the session starts (else muted until opened). A
+    /// change mid-session applies at the next start.
+    pub mic_open_at_start: bool,
+    /// Open mic: keep English voice sentences (flagged "maybe another participant");
+    /// off, they are dropped.
     pub also_speak_english: bool,
     /// See `HOLD_TIMEOUT` / `LOCKED_HOLD_TIMEOUT` (shorter in tests).
     pub hold_timeout: Duration,
     pub locked_hold_timeout: Duration,
+    /// See `MIC_IDLE_TIMEOUT` (shorter in tests).
+    pub mic_idle_timeout: Duration,
 }
 
 pub struct SessionDeps {
@@ -402,7 +427,7 @@ pub struct SessionDeps {
     pub cost: Arc<CostCounter>,
     /// Device faults (a stalled output) go here; the owner stops the session.
     pub faults: Option<FaultSender>,
-    /// Always listening: ignores sentences said over the others on the speakers.
+    /// Open mic: ignores sentences said over the others on the speakers.
     pub others: Option<Arc<dyn OthersGate>>,
 }
 
@@ -446,12 +471,15 @@ enum Command {
     TalkEnd(Option<u64>),
     TalkCancel(Option<u64>),
     TalkLock(u64),
+    /// Open (true) or close the mic toggle; None: toggle.
+    Mic(Option<bool>),
     Shutdown(Option<String>),
 }
 
 enum Reply {
     Unit,
     Id(u64),
+    Flag(bool),
     Target(Option<u64>),
     Snapshot(SpeakSnapshot),
 }
@@ -459,7 +487,7 @@ enum Reply {
 enum Msg {
     Cmd(Command, oneshot::Sender<Result<Reply, String>>),
     /// A new voice sentence; the pause generation it was captured in, and its hold (0:
-    /// always listening).
+    /// the open mic).
     VoiceSegment(oneshot::Sender<u64>, u64, u64),
     Transcribed { id: u64, result: Result<String, String>, pcm: Vec<f32> },
     Delta { id: u64, epoch: u64, delta: SpeakDelta },
@@ -469,6 +497,8 @@ enum Msg {
     ExpireOther { id: u64, since: Instant },
     /// A hold's safety timer fired.
     HoldTimeout(u64),
+    /// The open mic's idle timer fired (its opening number).
+    MicIdle(u64),
 }
 
 const ERR_NOT_RUNNING: &str = "Speak translated is not running.";
@@ -499,7 +529,6 @@ impl SpeakSession {
         let pause = Arc::new(PauseFlags::default());
         let pass_through = Arc::new(AtomicBool::new(config.pass_through_when_paused));
         let talk = Arc::new(TalkFlags::default());
-        talk.ptt.store(config.push_to_talk, Ordering::SeqCst);
         let (review_tx, review) = watch::channel(false);
         let (holding_tx, holding) = watch::channel(false);
         let mic = Arc::new(MicMeter::default());
@@ -564,24 +593,30 @@ impl SpeakSession {
             hold: None,
             hold_deadline: None,
             holding_tx,
+            mic: None,
         };
+        let mut actor = actor;
         actor.output.set_source(OutputSource::Silence);
         actor.emit_state(None);
+        if actor.config.mic_open_at_start {
+            let _ = actor.set_mic(true);
+        }
         tokio::spawn(actor.run(rx));
         SpeakSession { tx, stt_tx, talk, others: deps.others, pause, pass_through, review, mic, holding }
     }
 
-    /// From the capture thread (always listening): never blocks.
+    /// From the capture thread (open mic): never blocks.
     pub fn capture_event(&self, event: CaptureEvent) {
         self.capture_event_in_hold(event, 0)
     }
 
-    /// From the capture thread, with the hold the audio belongs to (0: none). Always
-    /// listening: a sentence said while the others were loud on the speakers is ignored
-    /// here, before STT (no cost, no card).
+    /// From the capture thread, with the hold the audio belongs to (0: the open mic).
+    /// Open mic: a sentence said while the others were loud on the speakers is ignored
+    /// here, before STT (no cost, no card). Keyed on the sentence, not on the mic now: the
+    /// sentence sent by closing the mic arrives after it closed.
     pub fn capture_event_in_hold(&self, event: CaptureEvent, hold: u64) {
         if let (CaptureEvent::Segment(pcm), Some(gate)) = (&event, &self.others) {
-            if !self.talk.read().ptt {
+            if hold == 0 {
                 let to = Instant::now();
                 let from = to.checked_sub(Duration::from_secs_f64(pcm.len() as f64 / STT_RATE)).unwrap_or(to);
                 if gate.others_were_talking(from, to) {
@@ -598,13 +633,13 @@ impl SpeakSession {
         self.holding.clone()
     }
 
-    /// Push to talk state for the capture thread.
+    /// Mic toggle and voice message state for the capture thread.
     pub fn talk_state(&self) -> TalkState {
         self.talk.read()
     }
 
-    /// Push to talk: starts a hold (a second start during a hold is the same hold).
-    /// Returns its number.
+    /// Voice message: starts a hold (a second start during a hold is the same hold); an
+    /// open mic is closed first (its sentence in progress is sent). Returns its number.
     pub async fn talk_start(&self) -> Result<u64, String> {
         match self.call(Command::TalkStart).await? {
             Reply::Id(gen) => Ok(gen),
@@ -623,6 +658,25 @@ impl SpeakSession {
     /// Hold `gen` was locked (hands-free): the longer safety timeout applies.
     pub async fn talk_lock(&self, gen: u64) -> Result<(), String> {
         self.unit(Command::TalkLock(gen)).await
+    }
+
+    /// Mic toggle: open or close it; returns whether it is open now. Opening is refused
+    /// while paused and ignored (stays closed) during a voice message; closing sends the
+    /// sentence in progress.
+    pub async fn mic_set(&self, open: bool) -> Result<bool, String> {
+        self.mic(Some(open)).await
+    }
+
+    /// ⌥M: opens a closed mic, closes an open one.
+    pub async fn mic_toggle(&self) -> Result<bool, String> {
+        self.mic(None).await
+    }
+
+    async fn mic(&self, open: Option<bool>) -> Result<bool, String> {
+        match self.call(Command::Mic(open)).await? {
+            Reply::Flag(open) => Ok(open),
+            _ => Err(ERR_NOT_RUNNING.to_string()),
+        }
     }
 
     pub fn is_paused(&self) -> bool {
@@ -869,6 +923,15 @@ struct Actor {
     /// When the hold in progress is cancelled if nobody ended it.
     hold_deadline: Option<Instant>,
     holding_tx: watch::Sender<bool>,
+    /// The open mic: its opening number, when it opened (wall-clock ms) and when it is
+    /// muted if it hears no sentence before.
+    mic: Option<OpenMic>,
+}
+
+struct OpenMic {
+    gen: u64,
+    since_ms: u64,
+    deadline: Instant,
 }
 
 impl Actor {
@@ -885,6 +948,13 @@ impl Actor {
                     let _ = reply.send(r);
                 }
                 Msg::VoiceSegment(reply, gen, hold) => {
+                    if hold == 0 {
+                        // The open mic heard a sentence: its idle wait starts again.
+                        let idle = self.config.mic_idle_timeout;
+                        if let Some(mic) = self.mic.as_mut() {
+                            mic.deadline = Instant::now() + idle;
+                        }
+                    }
                     let id = self.new_utt(UtteranceSource::Voice, String::new(), UtteranceStatus::Transcribing);
                     if let Some(u) = self.utts.get_mut(&id) {
                         u.hold = hold;
@@ -912,6 +982,7 @@ impl Actor {
                 Msg::Queue(e) => self.on_queue(e),
                 Msg::ExpireOther { id, since } => self.expire_other(id, since),
                 Msg::HoldTimeout(gen) => self.hold_timeout(gen),
+                Msg::MicIdle(gen) => self.mic_idle(gen),
             }
         }
     }
@@ -1146,18 +1217,20 @@ impl Actor {
             Ok(text) => match non_empty(text) {
                 Some(text) => {
                     let english = crate::translation::detect::needs_translation(&text);
-                    let (ptt, keep_english) = (self.config.push_to_talk, self.config.also_speak_english);
-                    if english && !ptt && !keep_english {
-                        // Always listening, and the user speaks Arabic: English heard by
-                        // the microphone is another participant. Dropped, never shown.
+                    // Said to the open mic (hold 0), not as a voice message.
+                    let open_mic = self.utts.get(&id).is_some_and(|u| u.hold == 0);
+                    let keep_english = self.config.also_speak_english;
+                    if english && open_mic && !keep_english {
+                        // Open mic, and the user speaks Arabic: English heard by the
+                        // microphone is another participant. Dropped, never shown.
                         self.set_status(id, UtteranceStatus::Discarded);
                         self.release_auto();
                         return;
                     }
                     if let Some(u) = self.utts.get_mut(&id) {
-                        // English heard by an always-on microphone: maybe another
-                        // participant. In a hold it is the user's own.
-                        u.u.maybe_other = english && !ptt;
+                        // English heard by the open mic: maybe another participant. In
+                        // a voice message it is the user's own.
+                        u.u.maybe_other = english && open_mic;
                         u.u.said = text;
                     }
                     self.start_translation(id);
@@ -1486,10 +1559,69 @@ impl Actor {
         self.state = RunState::Off;
         self.hold = None;
         self.talk.end();
+        self.close_mic();
         self.holding_tx.send_if_modified(|v| std::mem::replace(v, false));
         self.pause.resume();
         self.review_tx.send_if_modified(|v| std::mem::replace(v, false));
         self.emit_state(error);
+    }
+
+    fn emit_mic(&self) {
+        let since = self.mic.as_ref().map(|m| m.since_ms);
+        self.events.emit_json(MIC_EVENT, serde_json::json!({ "open": since.is_some(), "since": since }));
+    }
+
+    /// Opens (refused while not listening, ignored during a hold) or closes the mic.
+    /// Returns whether it is open.
+    fn set_mic(&mut self, open: bool) -> Result<bool, String> {
+        if !open {
+            self.close_mic();
+            return Ok(false);
+        }
+        if self.mic.is_some() {
+            return Ok(true);
+        }
+        if self.state != RunState::Listening {
+            return Err("Resume speaking first.".to_string());
+        }
+        if self.hold.is_some() {
+            return Ok(false); // a voice message is going on: the mic waits
+        }
+        let gen = self.talk.open_mic();
+        let idle = self.config.mic_idle_timeout;
+        self.mic = Some(OpenMic { gen, since_ms: now_ms(), deadline: Instant::now() + idle });
+        self.arm_mic_timer(gen, idle);
+        self.emit_mic();
+        Ok(true)
+    }
+
+    /// Closing: the capture sends the sentence in progress (like a release).
+    fn close_mic(&mut self) {
+        if self.mic.take().is_some() {
+            self.talk.close_mic();
+            self.emit_mic();
+        }
+    }
+
+    fn arm_mic_timer(&self, gen: u64, after: Duration) {
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            let _ = tx.send(Msg::MicIdle(gen));
+        });
+    }
+
+    /// The idle timer of opening `gen` fired: mute when no sentence moved the deadline,
+    /// else wait for the new one.
+    fn mic_idle(&mut self, gen: u64) {
+        let Some(mic) = self.mic.as_ref().filter(|m| m.gen == gen) else { return };
+        let now = Instant::now();
+        if now < mic.deadline {
+            self.arm_mic_timer(gen, mic.deadline - now);
+            return;
+        }
+        self.close_mic();
+        self.notice(NOTICE_MIC_IDLE);
     }
 
     fn emit_talk(&self) {
@@ -1612,6 +1744,8 @@ impl Actor {
                     }
                     self.state = RunState::Paused;
                     self.pause.pause();
+                    // After the pause flag: the capture discards the speech in progress.
+                    self.close_mic();
                     self.update_source();
                     self.clear_partial();
                     self.emit_state(None);
@@ -1734,18 +1868,20 @@ impl Actor {
                     state: self.state,
                     utterances: self.utts.values().map(|u| u.u.clone()).collect(),
                     cost: self.cost.snapshot(),
+                    mic_open: self.mic.is_some(),
+                    mic_since: self.mic.as_ref().map(|m| m.since_ms),
                 }));
             }
             Command::TalkStart => {
-                if !self.config.push_to_talk {
-                    return Err(ERR_NOT_PTT.to_string());
-                }
                 if self.state != RunState::Listening {
                     return Err("Resume speaking first.".to_string());
                 }
                 if let Some(gen) = self.hold {
                     return Ok(Reply::Id(gen));
                 }
+                // The two are exclusive: the open mic closes first (its sentence is sent)
+                // and stays closed after the voice message.
+                self.close_mic();
                 let gen = self.talk.start();
                 self.hold = Some(gen);
                 self.arm_hold_timer(gen, self.config.hold_timeout);
@@ -1771,14 +1907,12 @@ impl Actor {
                     self.arm_hold_timer(gen, self.config.locked_hold_timeout);
                 }
             }
+            Command::Mic(open) => {
+                let open = open.unwrap_or(self.mic.is_none());
+                return self.set_mic(open).map(Reply::Flag);
+            }
             Command::Configure(config) => {
-                self.talk.ptt.store(config.push_to_talk, Ordering::SeqCst);
-                if !config.push_to_talk && self.hold.take().is_some() {
-                    self.hold_deadline = None;
-                    // Always listening from now on: the hold simply ends.
-                    self.talk.end();
-                    self.emit_talk();
-                }
+                // "Start with the mic" applies at the next start: the mic is left as it is.
                 self.pass_through.store(config.pass_through_when_paused, Ordering::SeqCst);
                 let leaving_auto = self.is_auto() && config.mode != MODE_AUTO;
                 self.config = config;
@@ -1991,12 +2125,13 @@ mod tests {
             level: level.into(),
             pass_through_when_paused: true,
             other_voice_timeout: OTHER_VOICE_TIMEOUT,
-            // Always listening, keeping English voice (the "maybe another participant"
-            // fallback); the push to talk and English-drop tests set their own.
-            push_to_talk: false,
+            // Mic open from the start, keeping English voice (the "maybe another
+            // participant" fallback); the voice message and English-drop tests set their own.
+            mic_open_at_start: true,
             also_speak_english: true,
             hold_timeout: HOLD_TIMEOUT,
             locked_hold_timeout: LOCKED_HOLD_TIMEOUT,
+            mic_idle_timeout: MIC_IDLE_TIMEOUT,
         }
     }
 
@@ -2908,8 +3043,9 @@ mod tests {
         wait_status(&h, 4, UtteranceStatus::Spoken).await;
     }
 
-    fn ptt(mode: &str) -> SessionConfig {
-        SessionConfig { push_to_talk: true, ..config(mode, "correct") }
+    /// Mic muted at start (the default setting).
+    fn muted(mode: &str) -> SessionConfig {
+        SessionConfig { mic_open_at_start: false, ..config(mode, "correct") }
     }
 
     fn talk_events(h: &Harness) -> Vec<bool> {
@@ -2921,8 +3057,8 @@ mod tests {
     #[tokio::test]
     async fn push_to_talk_hold_release_and_cancel() {
         let meeting = Arc::new(MockMeeting::default());
-        let h = harness_with(ptt("auto"), MockTranslator::default(), meeting);
-        assert_eq!(h.session.talk_state(), TalkState { ptt: true, holding: false, gen: 0, cancelled_gen: 0 });
+        let h = harness_with(muted("auto"), MockTranslator::default(), meeting);
+        assert_eq!(h.session.talk_state(), TalkState::default());
         h.session.talk_start().await.unwrap();
         let g = h.session.talk_state().gen;
         assert!(h.session.talk_state().holding);
@@ -2956,12 +3092,14 @@ mod tests {
         assert_eq!(talk_events(&h), vec![true, false, true, false]);
     }
 
+    /// A voice message works whatever the mic setting; it needs a listening session.
     #[tokio::test]
-    async fn talk_needs_push_to_talk_and_listening() {
+    async fn talk_needs_listening() {
         let h = harness("review", "correct");
-        assert!(h.session.talk_start().await.is_err(), "always listening: no hold");
+        h.session.talk_start().await.expect("a voice message with the mic open at start");
+        h.session.talk_cancel(None).await.unwrap();
         let meeting = Arc::new(MockMeeting::default());
-        let h = harness_with(ptt("review"), MockTranslator::default(), meeting);
+        let h = harness_with(muted("review"), MockTranslator::default(), meeting);
         h.session.pause().await.unwrap();
         assert!(h.session.talk_start().await.is_err());
         h.session.resume().await.unwrap();
@@ -2981,7 +3119,7 @@ mod tests {
     #[tokio::test]
     async fn talk_end_and_cancel_are_bound_to_their_hold() {
         let meeting = Arc::new(MockMeeting::default());
-        let h = harness_with(ptt("review"), MockTranslator::default(), meeting);
+        let h = harness_with(muted("review"), MockTranslator::default(), meeting);
         let g1 = h.session.talk_start().await.unwrap();
         h.session.talk_end(Some(g1)).await.unwrap();
         let g2 = h.session.talk_start().await.unwrap();
@@ -3009,7 +3147,7 @@ mod tests {
         let cfg = SessionConfig {
             hold_timeout: Duration::from_millis(150),
             locked_hold_timeout: Duration::from_millis(600),
-            ..ptt("auto")
+            ..muted("auto")
         };
         let h = harness_with(cfg, MockTranslator::default(), meeting);
         let g = h.session.talk_start().await.unwrap();
@@ -3034,10 +3172,12 @@ mod tests {
         assert_eq!(h.session.talk_state().cancelled_gen, g);
     }
 
-    /// D: always listening drops English voice sentences (the user speaks Arabic) unless
-    /// "I also speak English" is on; typed English and push to talk are unaffected.
+    /// D: the open mic drops English voice sentences (the user speaks Arabic) unless
+    /// "I also speak English" is on; typed English and voice messages are unaffected.
+    /// Keyed on where the sentence came from (hold 0 = open mic), not on the mic's state
+    /// now: the sentence flushed by closing the mic is transcribed after it closed.
     #[tokio::test]
-    async fn always_listening_drops_english_voice_unless_also_english() {
+    async fn open_mic_drops_english_voice_unless_also_english() {
         let meeting = Arc::new(MockMeeting::default());
         let cfg = SessionConfig { also_speak_english: false, ..config("review", "correct") };
         let h = harness_with(cfg, MockTranslator::default(), meeting.clone());
@@ -3046,31 +3186,36 @@ mod tests {
         wait_status(&h, 1, UtteranceStatus::Discarded).await;
         settle().await;
         assert!(h.translator.calls.lock().unwrap().is_empty(), "never translated");
+        // Mic closed by now, the flushed open-mic sentence still counts as open mic.
+        h.session.mic_set(false).await.unwrap();
+        h.session.capture_event(CaptureEvent::Segment(vec![0.2; 1600]));
+        wait_status(&h, 2, UtteranceStatus::Discarded).await;
         let typed = h.session.type_text("thanks for joining everyone".into()).await.unwrap();
         wait_status(&h, typed, UtteranceStatus::PendingReview).await;
 
-        let h = harness_with(ptt("review"), MockTranslator::default(), meeting);
+        let h = harness_with(muted("review"), MockTranslator::default(), meeting);
         *h.stt.reply.lock().unwrap() = Some("could you share the screen please".into());
         h.session.talk_start().await.unwrap();
         let g = h.session.talk_state().gen;
         h.session.capture_event_in_hold(CaptureEvent::Segment(vec![0.2; 1600]), g);
         h.session.talk_end(None).await.unwrap();
         let u = wait_status(&h, 1, UtteranceStatus::PendingReview).await;
-        assert!(!u.maybe_other, "held by the user: their own English");
+        assert!(!u.maybe_other, "a voice message: the user's own English");
     }
 
-    /// D: always listening ignores a sentence that overlaps the others playing on the
-    /// speakers (before STT: no cost, no card); push to talk is never gated.
+    /// D: the open mic ignores a sentence that overlaps the others playing on the
+    /// speakers (before STT: no cost, no card); a voice message is never gated. Keyed on
+    /// the sentence (hold 0), so a mic muted at start changes nothing for it.
     #[tokio::test]
-    async fn half_duplex_gate_in_always_listening_only() {
-        let h = harness_gated(config("review", "correct"), true);
+    async fn half_duplex_gate_for_the_open_mic_only() {
+        let h = harness_gated(muted("review"), true);
         h.session.capture_event(CaptureEvent::Segment(vec![0.2; 1600]));
         settle().await;
         assert!(h.stt.segments.lock().unwrap().is_empty());
         assert!(h.session.snapshot().await.unwrap().utterances.is_empty());
         assert_eq!(h.session.snapshot().await.unwrap().cost.stt_seconds, 0.0);
 
-        let h = harness_gated(ptt("review"), true);
+        let h = harness_gated(muted("review"), true);
         h.session.talk_start().await.unwrap();
         let g = h.session.talk_state().gen;
         h.session.capture_event_in_hold(CaptureEvent::Segment(vec![0.2; 1600]), g);
@@ -3080,6 +3225,90 @@ mod tests {
         let h = harness_gated(config("review", "correct"), false);
         h.session.capture_event(CaptureEvent::Segment(vec![0.2; 1600]));
         wait_status(&h, 1, UtteranceStatus::PendingReview).await;
+    }
+
+    fn mic_events(h: &Harness) -> Vec<bool> {
+        h.events.0.lock().unwrap().iter().filter(|(e, _)| e == MIC_EVENT).map(|(_, p)| p["open"] == true).collect()
+    }
+
+    fn notices(h: &Harness) -> Vec<String> {
+        h.events.0.lock().unwrap().iter()
+            .filter(|(e, _)| e == NOTICE_EVENT).map(|(_, p)| p["message"].as_str().unwrap_or("").to_string()).collect()
+    }
+
+    /// Mic toggle: muted at every start by default, opened and closed on request (an
+    /// event each time, and in the snapshot); not opened while paused; a pause mutes it.
+    #[tokio::test]
+    async fn mic_is_muted_at_start_and_toggles() {
+        let h = harness_with(muted("review"), MockTranslator::default(), Arc::new(MockMeeting::default()));
+        assert!(!h.session.talk_state().mic_open);
+        assert!(!h.session.snapshot().await.unwrap().mic_open);
+        assert!(mic_events(&h).is_empty());
+        assert!(h.session.mic_set(true).await.unwrap());
+        assert!(h.session.talk_state().mic_open);
+        assert!(h.session.snapshot().await.unwrap().mic_open);
+        assert!(h.session.mic_set(true).await.unwrap(), "already open: stays open");
+        assert!(!h.session.mic_toggle().await.unwrap());
+        assert!(!h.session.talk_state().mic_open);
+        assert!(h.session.mic_toggle().await.unwrap());
+        assert_eq!(mic_events(&h), vec![true, false, true]);
+        let g = h.session.talk_state().mic_gen;
+        h.session.pause().await.unwrap();
+        assert!(!h.session.talk_state().mic_open, "a pause mutes the mic");
+        assert!(h.session.mic_set(true).await.is_err(), "not while paused");
+        h.session.resume().await.unwrap();
+        assert!(!h.session.talk_state().mic_open, "still muted after resume");
+        assert!(h.session.mic_set(true).await.unwrap());
+        assert!(h.session.talk_state().mic_gen > g, "every opening has its own number");
+
+        // "Start with the mic: Open".
+        let h = harness("review", "correct");
+        assert!(h.session.talk_state().mic_open);
+        assert!(h.session.snapshot().await.unwrap().mic_open);
+        assert_eq!(mic_events(&h), vec![true]);
+        // A settings change mid-session leaves the mic as it is.
+        h.session.configure(muted("review")).await.unwrap();
+        assert!(h.session.talk_state().mic_open);
+        h.session.shutdown().await;
+        assert!(!h.session.talk_state().mic_open);
+    }
+
+    /// The two are exclusive: a voice message closes the open mic first (its sentence is
+    /// sent by the capture), the mic stays closed after it; opening the mic during a hold
+    /// is ignored.
+    #[tokio::test]
+    async fn a_voice_message_closes_the_mic_and_the_mic_waits_for_the_hold() {
+        let h = harness("review", "correct");
+        assert!(h.session.talk_state().mic_open);
+        let g = h.session.talk_start().await.unwrap();
+        let st = h.session.talk_state();
+        assert!(st.holding && !st.mic_open);
+        assert!(!h.session.mic_set(true).await.unwrap(), "ignored during a hold");
+        assert!(!h.session.mic_toggle().await.unwrap());
+        assert!(!h.session.talk_state().mic_open);
+        h.session.talk_end(Some(g)).await.unwrap();
+        assert!(!h.session.talk_state().mic_open, "not reopened after the voice message");
+        assert_eq!(mic_events(&h), vec![true, false]);
+    }
+
+    /// Safety: the mic is muted after `mic_idle_timeout` open without speech, with a
+    /// notice; a sentence heard by the open mic restarts the wait.
+    #[tokio::test]
+    async fn an_idle_open_mic_is_muted_with_a_notice() {
+        let cfg = SessionConfig { mic_idle_timeout: Duration::from_millis(300), ..muted("review") };
+        let h = harness_with(cfg, MockTranslator::default(), Arc::new(MockMeeting::default()));
+        h.session.mic_set(true).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        h.session.capture_event(CaptureEvent::Segment(vec![0.2; 1600]));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(h.session.talk_state().mic_open, "speech 200 ms ago: still open");
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(!h.session.talk_state().mic_open, "muted after the idle time");
+        assert!(notices(&h).iter().any(|m| m.contains("muted")), "{:?}", notices(&h));
+        assert_eq!(mic_events(&h), vec![true, false]);
+        h.session.mic_set(true).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert!(!h.session.talk_state().mic_open, "a new opening waits the full time again, then mutes");
     }
 
     #[tokio::test]

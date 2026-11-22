@@ -27,7 +27,7 @@ export const SETTINGS: SpeakSettingsData = {
   enabled: true, mode: 'review', level: 'correct', inputDevice: null, outputDevice: 'BlackHole 2ch',
   sttProvider: 'elevenlabs', sttModel: 'scribe_v3', translationModel: 'claude-opus-5-5',
   ttsProvider: 'elevenlabs', ttsModel: 'eleven_flash_v2_5', voiceId: 'voice1',
-  passThroughWhenPaused: true, monitor: false, listenMode: 'ptt', alsoSpeakEnglish: false, sttLanguage: 'ar',
+  passThroughWhenPaused: true, monitor: false, micOpenAtStart: false, alsoSpeakEnglish: false, sttLanguage: 'ar',
 };
 const LISTENING = { state: 'listening', utterances: [], cost: { sttSeconds: 0, ttsChars: 0 } };
 
@@ -400,7 +400,7 @@ describe('C: push to talk like voice messages', () => {
     expect(all()).not.toContain('Release ⌥Space to send');
   });
 
-  test('the widget has the same button (no focus taken); always listening has none', async () => {
+  test('the widget has the same button (no focus taken)', async () => {
     const f = fakeApi({ get_speak_state: LISTENING });
     await mount(<RecordingWidget deps={widgetDeps(f)} />);
     let prevented = 0;
@@ -410,11 +410,7 @@ describe('C: push to talk like voice messages', () => {
     await act(async () => { mic().props.onPointerUp(ev(50, 50)); });
     expect(f.called('speak_talk_start').length).toBe(1);
     expect(f.called('speak_talk_end').length).toBe(1);
-    renderer!.unmount(); renderer = undefined;
-
-    const g = fakeApi({ get_speak_state: LISTENING, get_speak_settings: { ...SETTINGS, listenMode: 'always' } });
-    await mount(<SpeakPanel api={g.api} variant="column" />);
-    expect(mic()).toBeUndefined();
+    // Batch 4: the voice message is always there, beside the mic toggle (see speak-batch-4).
   });
 
   test('the button is disabled unless listening', async () => {
@@ -426,24 +422,7 @@ describe('C: push to talk like voice messages', () => {
   });
 });
 
-describe('listening settings', () => {
-  test('Listening: Push to talk | Always listening, and "I also speak English" (always listening only)', async () => {
-    const f = fakeApi({ list_speak_devices: { inputs: [], outputs: ['BlackHole 2ch'], blackhole: 'BlackHole 2ch' } });
-    await mount(<SpeakSettings api={f.api} />);
-    const listening = () => byAria('Listening');
-    expect(listening().props.value).toBe('ptt');
-    const options = listening().findAll((n: any) => n.type === 'option').map((o: any) => textOf(o));
-    expect(options).toEqual(['Push to talk', 'Always listening']);
-    expect(root().findAllByType(Switch).find(s => s.props['aria-label'] === 'I also speak English')).toBeUndefined();
-    await act(async () => { listening().props.onChange({ target: { value: 'always' } }); });
-    const english = root().findAllByType(Switch).find(s => s.props['aria-label'] === 'I also speak English')!;
-    expect(english.props.checked).toBe(false);
-    await act(async () => { english.props.onCheckedChange(true); });
-    await act(async () => { button('Save').props.onClick(); });
-    await flush();
-    expect(f.called('save_speak_settings')[0][1].settings).toMatchObject({ listenMode: 'always', alsoSpeakEnglish: true });
-  });
-});
+// The listening setting is replaced by "Start with the mic" (batch 4, speak-batch-4.test.tsx).
 
 describe('E: the voice ID error opens the settings', () => {
   test('voice ID errors are recognised (all the native wordings)', async () => {

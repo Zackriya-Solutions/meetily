@@ -23,9 +23,9 @@ export interface SpeakSettingsData {
   voiceId: string;
   passThroughWhenPaused: boolean;
   monitor: boolean;
-  /** "ptt": the microphone is heard only while the talk button (or ⌥Space) is held. */
-  listenMode: ListenMode;
-  /** Always listening only: keep English voice sentences (else they are dropped). */
+  /** "Start with the mic": open at every session start (default false: muted). */
+  micOpenAtStart: boolean;
+  /** Open mic only: keep English voice sentences (else they are dropped). */
   alsoSpeakEnglish: boolean;
   /** Language of the user's own voice (independent of the meeting's): Arabic by default. */
   sttLanguage: SttLanguage;
@@ -38,8 +38,6 @@ export const STT_LANGUAGE_LABELS: Record<SttLanguage, string> = {
 export const STT_LANGUAGES: SttLanguage[] = ['ar', 'ar-en', 'en'];
 export const VOICE_MODEL_LABEL = 'ElevenLabs Scribe v3 Live';
 export const APPLIES_NEXT_START = 'Applies the next time you start';
-
-export type ListenMode = 'ptt' | 'always';
 
 /** `list_speak_devices`. */
 export interface SpeakDevices {
@@ -85,7 +83,14 @@ export interface SpeakLevels { mic: number; out: number }
 
 export interface SpeakCost { sttSeconds: number; ttsChars: number }
 
-export interface SpeakSnapshot { state: SpeakStateName; utterances: Utterance[]; cost: SpeakCost }
+export interface SpeakSnapshot {
+  state: SpeakStateName;
+  utterances: Utterance[];
+  cost: SpeakCost;
+  /** The mic toggle is open, and since when (wall-clock ms). */
+  micOpen?: boolean;
+  micSince?: number | null;
+}
 
 export type Unlisten = () => void;
 
@@ -110,8 +115,10 @@ export const SPEAK_FOCUS_EVENT = 'speak-focus-type';
 export const SPEAK_EDIT_EVENT = 'speak-edit-card';
 export const SPEAK_LEVELS_EVENT = 'speak-levels';
 export const SPEAK_PARTIAL_EVENT = 'speak-partial';
-/** Push to talk: `{ holding, gen }` when a hold starts or ends (button or ⌥Space). */
+/** Voice message: `{ holding, gen }` when a hold starts or ends (button or ⌥Space). */
 export const SPEAK_TALK_EVENT = 'speak-talk';
+/** Mic toggle: `{ open, since }` when the mic opens or closes (button, ⌥M, idle mute, voice message). */
+export const SPEAK_MIC_EVENT = 'speak-mic';
 /** `kind` of a `speak-notice` about one failed sentence (the card shows it). */
 export const NOTICE_SENTENCE_FAILED = 'sentence-failed';
 /** Rust broadcast `{ visible, recording, speak }` (same as `WIDGET_VISIBILITY_EVENT`). */
@@ -120,7 +127,8 @@ export const SPEAK_SHORTCUTS = [
   { keys: '⌥⇧S', action: 'start / pause' },
   { keys: '⌥⏎', action: 'send' },
   { keys: '⌥⌫', action: 'discard' },
-  { keys: '⌥Space', action: 'hold to talk (Esc cancels)' },
+  { keys: '⌥M', action: 'mic on / off' },
+  { keys: '⌥Space', action: 'hold for a voice message (Esc cancels)' },
 ] as const;
 /** The review shortcuts are registered only while a sentence waits. */
 export const SHORTCUTS_WAIT_NOTE = '⌥⏎ / ⌥⌫ work only while a sentence waits for review.';
@@ -416,8 +424,13 @@ export interface SpeakController {
   levelStore: LevelStore;
   /** Scribe's partial text of the speech in progress ('' when none). */
   partial: string;
-  /** Push to talk: a hold is in progress (from the button or ⌥Space). */
+  /** Voice message: a hold is in progress (from the button or ⌥Space). */
   holding: boolean;
+  /** The mic toggle is open (VAD splits sentences), and since when (speakClock ms). */
+  micOpen: boolean;
+  micSince: number | null;
+  /** Open or close the mic toggle. */
+  setMic(open: boolean): Promise<void>;
   /** The last hold the session ended (Esc, ⌥Space, a pause, the safety timeout). */
   talkEnded: { gen: number; n: number } | null;
   /** Push to talk: press (resolves to the hold's number, null when refused). */
@@ -461,10 +474,12 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
   const levelStore = levelStoreRef.current;
   const [partial, setPartial] = useState('');
   const [holding, setHolding] = useState(false);
+  const [mic, setMicState] = useState<{ open: boolean; since: number | null }>({ open: false, since: null });
   const [talkEnded, setTalkEnded] = useState<{ gen: number; n: number } | null>(null);
   const stateRef = useRef<SpeakStateName>('off');
   // A state event already received is newer than the snapshot read after subscribing.
   const stateEventSeen = useRef(false);
+  const micEventSeen = useRef(false);
   const seen = useRef(new Set<number>());
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
@@ -489,6 +504,7 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
       if (next !== 'listening') {
         setPartial('');
         setHolding(false);
+        setMicState({ open: false, since: null });
         if (next === 'off') levelStore.set(ZERO_LEVELS);
       }
     };
@@ -518,6 +534,10 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
         const gen = p?.gen;
         if (p?.holding !== true && typeof gen === 'number') setTalkEnded(e => ({ gen, n: (e?.n ?? 0) + 1 }));
       }),
+      on<{ open?: boolean; since?: number | null }>(SPEAK_MIC_EVENT, p => {
+        micEventSeen.current = true;
+        setMicState(p?.open === true ? { open: true, since: typeof p.since === 'number' ? p.since : speakClock.now() } : { open: false, since: null });
+      }),
       on<{ text?: string }>(SPEAK_PARTIAL_EVENT, p => {
         if (stateRef.current === 'listening' || !p?.text) setPartial((p?.text ?? '').trim());
       }),
@@ -527,6 +547,9 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
         if (!stateEventSeen.current) {
           stateRef.current = snap.state;
           setState(snap.state);
+        }
+        if (!micEventSeen.current && snap.micOpen === true) {
+          setMicState({ open: true, since: typeof snap.micSince === 'number' ? snap.micSince : speakClock.now() });
         }
         setUtterances(list => {
           let next = list;
@@ -573,6 +596,8 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
 
   return {
     settings, state, utterances, cost, error, levelStore, partial, holding, talkEnded,
+    micOpen: mic.open, micSince: mic.since,
+    setMic: open => act('speak_mic_set', { open }),
     talkStart: async () => {
       try {
         const gen = await api.invoke<number>('speak_talk_start');

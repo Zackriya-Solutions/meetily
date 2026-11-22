@@ -139,11 +139,11 @@ export function SpeakSettings({ api = defaultSpeakApi }: { api?: SpeakApi }) {
           </select>
         </label>
         <label className="space-y-1 text-sm font-medium text-gray-700">
-          <span>Listening</span>
-          <select aria-label="Listening" className={`${SELECT} block w-full`} value={draft.listenMode ?? 'ptt'}
-            onChange={e => patch({ listenMode: e.target.value as SpeakSettingsData['listenMode'] })}>
-            <option value="ptt">Push to talk</option>
-            <option value="always">Always listening</option>
+          <span>Start with the mic</span>
+          <select aria-label="Start with the mic" className={`${SELECT} block w-full`} value={draft.micOpenAtStart ? 'open' : 'muted'}
+            onChange={e => patch({ micOpenAtStart: e.target.value === 'open' })}>
+            <option value="muted">Muted (default)</option>
+            <option value="open">Open</option>
           </select>
         </label>
         <label className="space-y-1 text-sm font-medium text-gray-700">
@@ -191,17 +191,15 @@ export function SpeakSettings({ api = defaultSpeakApi }: { api?: SpeakApi }) {
         <p className="text-xs text-gray-500">Try voice uses the saved settings.</p>
       </div>
 
-      {draft.listenMode === 'always' && (
-        <Row title="I also speak English"
-          hint="Off: English heard by the microphone is taken for another participant and dropped. Typed English always works.">
-          <Switch aria-label="I also speak English" checked={draft.alsoSpeakEnglish === true}
-            onCheckedChange={v => patch({ alsoSpeakEnglish: v })} />
-        </Row>
-      )}
+      <Row title="I also speak English"
+        hint="Off: English heard by the open mic is taken for another participant and dropped. Voice messages and typed English always work.">
+        <Switch aria-label="I also speak English" checked={draft.alsoSpeakEnglish === true}
+          onCheckedChange={v => patch({ alsoSpeakEnglish: v })} />
+      </Row>
       <p className="text-xs text-gray-500">
-        {draft.listenMode === 'always'
-          ? 'Always listening ignores what you say while the others are loud on your speakers (not on headphones).'
-          : 'Push to talk: hold the microphone button (or ⌥Space) while you speak; release to send, slide left to cancel, slide up to lock.'}
+        Two buttons: 🎙 the mic (tap on/off, ⌥M) splits your sentences on silence while open, and ignores what you say
+        while the others are loud on your speakers (not on headphones); it mutes itself after 5 minutes without speech.
+        🎤 the voice message: hold it (or ⌥Space) while you speak, release to send, slide left to cancel, slide up to lock.
       </p>
       <Row title="Pass my voice through while paused" hint="While paused, your microphone goes to the meeting as you speak it.">
         <Switch aria-label="Pass my voice through while paused" checked={draft.passThroughWhenPaused}
