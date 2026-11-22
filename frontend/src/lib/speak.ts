@@ -194,7 +194,8 @@ export function stageLine(u: Pick<Utterance, 'status' | 'stages'>): { text: stri
 
 /** A `speak-notice` worth a toast in the main window (a sentence failure is on its card). */
 export function shouldToastNotice(p: { message?: string; kind?: string } | null | undefined): boolean {
-  return !!p?.message && p.kind !== NOTICE_SENTENCE_FAILED;
+  // "Applies the next time you start" is shown next to the voice language selector.
+  return !!p?.message && p.kind !== NOTICE_SENTENCE_FAILED && p.message !== APPLIES_NEXT_START;
 }
 
 /**
@@ -249,7 +250,23 @@ export interface SpeakWidgetStatus { text: string; tone: 'muted' | 'active' | 'e
  * The widget's one-line state: a failure of the newest sentence first, then speaking,
  * waiting for review, translating, a stopped sentence, then the session state.
  */
-export function speakWidgetStatus(state: SpeakStateName, list: Utterance[]): SpeakWidgetStatus {
+/** The mic as the state line shows it: open, or a voice message being recorded. */
+export interface MicView { micOpen: boolean; holding: boolean }
+
+/**
+ * The session state as the header and the widget show it. While listening it says
+ * whether the microphone reaches anyone: "Mic off" (grey) when it is closed and no voice
+ * message is going on.
+ */
+export function speakStateView(state: SpeakStateName, mic: MicView): { label: string; dot: string } {
+  if (state === 'off') return { label: 'Off', dot: 'bg-gray-400' };
+  if (state === 'paused') return { label: 'Paused', dot: 'bg-amber-500' };
+  if (mic.holding) return { label: 'Recording voice message', dot: 'bg-red-500' };
+  if (mic.micOpen) return { label: 'Mic on', dot: 'bg-green-500' };
+  return { label: 'Mic off', dot: 'bg-gray-400' };
+}
+
+export function speakWidgetStatus(state: SpeakStateName, list: Utterance[], mic: MicView = { micOpen: false, holding: false }): SpeakWidgetStatus {
   if (state === 'off') return { text: 'Speak translated: off', tone: 'muted' };
   const latest = [...list].sort((a, b) => b.id - a.id)[0];
   if (latest?.status === 'failed') return { text: 'Failed — open nidal meet', tone: 'error' };
@@ -258,7 +275,8 @@ export function speakWidgetStatus(state: SpeakStateName, list: Utterance[]): Spe
   if (has('pending_review')) return { text: 'Waiting for review', tone: 'active' };
   if (has('translating')) return { text: 'Translating…', tone: 'active' };
   if (latest?.status === 'interrupted') return { text: 'Stopped — send again or discard', tone: 'muted' };
-  return { text: state === 'listening' ? 'Listening' : 'Paused', tone: 'muted' };
+  if (state === 'listening' && (mic.micOpen || mic.holding)) return { text: speakStateView(state, mic).label, tone: 'active' };
+  return { text: speakStateView(state, mic).label, tone: 'muted' };
 }
 
 // A "focus the type box" request made while the panel is not mounted (the widget's ⌨).
@@ -456,7 +474,8 @@ export interface SpeakController {
   rejectEnrichment(id: number, enrichmentId: string): Promise<void>;
   setMode(mode: SpeakMode): Promise<void>;
   /** Saves the language of the user's voice (a running session applies it at the next start). */
-  setSttLanguage(language: SttLanguage): Promise<void>;
+  /** Resolves true when the change was saved. */
+  setSttLanguage(language: SttLanguage): Promise<boolean>;
 }
 
 /**
@@ -578,20 +597,23 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
   }, [api]);
   const act = (command: string, args?: Record<string, unknown>) => run(command, args).then(() => undefined);
 
-  const saveField = useCallback(async (patch: Partial<SpeakSettingsData>) => {
-    if (!settings) return;
+  /** True when the change was saved. */
+  const saveField = useCallback(async (patch: Partial<SpeakSettingsData>): Promise<boolean> => {
+    if (!settings) return false;
     const next = { ...settings, ...patch };
     try {
       await api.invoke('save_speak_settings', { settings: next });
       setSettings(next);
       setError(null);
+      return true;
     } catch (e) {
       const message = errorText(e);
       setError(message);
       onErrorRef.current?.(message);
+      return false;
     }
   }, [api, settings]);
-  const setMode = useCallback((mode: SpeakMode) => saveField({ mode }), [saveField]);
+  const setMode = useCallback(async (mode: SpeakMode) => { await saveField({ mode }); }, [saveField]);
   const setSttLanguage = useCallback((sttLanguage: SttLanguage) => saveField({ sttLanguage }), [saveField]);
 
   return {

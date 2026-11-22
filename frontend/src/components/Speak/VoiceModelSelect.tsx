@@ -19,7 +19,8 @@ interface Props {
   language: SttLanguage;
   /** The speak session is running: a change applies at the next start. */
   running: boolean;
-  onLanguage: (language: SttLanguage) => Promise<void>;
+  /** Resolves true when the change was saved. */
+  onLanguage: (language: SttLanguage) => Promise<boolean>;
 }
 
 /**
@@ -66,7 +67,7 @@ export function VoiceModelSelect({ api, language, running, onLanguage }: Props) 
         <select aria-label="Your voice language" className={select} value={language}
           onChange={e => {
             const next = e.target.value as SttLanguage;
-            void onLanguage(next).then(() => { if (running) setAppliesNext(true); });
+            void onLanguage(next).then(saved => { if (saved && running) setAppliesNext(true); });
           }}>
           {STT_LANGUAGES.map(l => <option key={l} value={l}>{STT_LANGUAGE_LABELS[l]}</option>)}
         </select>

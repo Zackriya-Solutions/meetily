@@ -8,6 +8,7 @@ import {
   oldestPending,
   SPEAK_EDIT_EVENT,
   SPEAK_FOCUS_EVENT,
+  speakStateView,
   speakWidgetStatus,
   useLevels,
   useSpeak,
@@ -21,7 +22,6 @@ import { SpeakButtons } from './MicToggle';
 
 const iconBtn =
   'flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[15px] leading-none transition hover:bg-gray-100 disabled:opacity-40';
-const DOT = { off: 'bg-gray-400', listening: 'bg-green-500', paused: 'bg-amber-500' } as const;
 const NEXT_TIP = { off: 'Start speaking translated', listening: 'Pause', paused: 'Resume' } as const;
 const TONE = { muted: 'text-gray-500', active: 'text-emerald-700', error: 'text-red-600' } as const;
 // Clicks must never move focus away from the meeting app.
@@ -33,11 +33,12 @@ export function SpeakWidgetToggle({ speak }: { speak: SpeakController }) {
     if (speak.state === 'listening') void speak.pause();
     else void speak.start();
   };
+  const dot = speakStateView(speak.state, { micOpen: speak.micOpen, holding: speak.holding }).dot;
   return (
     <button type="button" aria-label="Speak translated" title={NEXT_TIP[speak.state]} data-state={speak.state}
       onMouseDown={keepFocus} onClick={toggle} className={`${iconBtn} w-auto gap-1 px-1`}>
       <span aria-hidden>🗣</span>
-      <span aria-hidden className={`inline-block h-1.5 w-1.5 rounded-full ${DOT[speak.state]}`} />
+      <span aria-hidden className={`inline-block h-1.5 w-1.5 rounded-full ${dot}`} />
     </button>
   );
 }
@@ -70,7 +71,9 @@ interface BodyProps {
 export function SpeakWidgetBody({ speak, showMain, emit }: BodyProps) {
   const pending = oldestPending(speak.utterances);
   const card = pending ?? latestInterrupted(speak.utterances);
-  const status = speakWidgetStatus(speak.state, speak.utterances);
+  const mic = { micOpen: speak.micOpen, holding: speak.holding };
+  const status = speakWidgetStatus(speak.state, speak.utterances, mic);
+  const dot = speakStateView(speak.state, mic).dot;
 
   const openTypeBox = () => {
     void showMain().catch(() => {});
@@ -84,7 +87,7 @@ export function SpeakWidgetBody({ speak, showMain, emit }: BodyProps) {
   return (
     <div className="px-3 pb-2" data-speak-controls="">
       <div className="flex items-center gap-2 text-xs text-gray-500">
-        <span aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${DOT[speak.state]}`} />
+        <span aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${dot}`} />
         <span role="status" aria-label="Speak state" className={`shrink-0 truncate ${TONE[status.tone]}`}>{status.text}</span>
         <WidgetMeter store={speak.levelStore} dim={!speak.micOpen && !speak.holding} />
         <button type="button" aria-label="Type to speak" title="Type to speak (opens nidal meet)"

@@ -77,9 +77,17 @@ export function TalkButton({ speak, compact = false }: Props) {
   // lock wait for it, so they always reach that hold, in order, never another (N-2).
   const holdRef = useRef<Promise<number | null> | null>(null);
   const myGen = useRef<number | null>(null);
+  // Everything this button sent (start, lock, end, cancel), in order. A new press starts
+  // only once the previous press's end or cancel reached the session, so it is never
+  // handed the hold being ended, whose end its own cancel could not stop (m-1).
+  const sentRef = useRef<Promise<unknown>>(Promise.resolve());
   const withHold = (fn: (gen: number) => Promise<void>) => {
     const hold = holdRef.current;
-    void hold?.then(gen => { if (gen !== null) void fn(gen); });
+    if (!hold) return;
+    sentRef.current = sentRef.current
+      .then(() => hold)
+      .then(gen => (gen !== null ? fn(gen) : undefined))
+      .catch(() => {});
   };
   const finish = (fn: (gen: number) => Promise<void>) => {
     if (phaseRef.current === 'idle') return;
@@ -124,7 +132,7 @@ export function TalkButton({ speak, compact = false }: Props) {
     setDragX(0);
     setPhase('holding');
     myGen.current = null;
-    const hold = speak.talkStart();
+    const hold = sentRef.current.then(() => speak.talkStart());
     holdRef.current = hold;
     void hold.then(gen => { if (holdRef.current === hold) myGen.current = gen; });
   };

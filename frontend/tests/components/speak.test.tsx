@@ -430,14 +430,14 @@ describe('speak widget controls', () => {
   test('status line follows the sentences', () => {
     const s = (state: any, list: any[]) => speakWidgetStatus(state, list);
     expect(s('off', [])).toEqual({ text: 'Speak translated: off', tone: 'muted' });
-    expect(s('listening', [])).toEqual({ text: 'Listening', tone: 'muted' });
+    expect(s('listening', [])).toEqual({ text: 'Mic off', tone: 'muted' });
     expect(s('paused', [])).toEqual({ text: 'Paused', tone: 'muted' });
     expect(s('listening', [utt(1, { status: 'translating' })]).text).toBe('Translating…');
     expect(s('listening', [utt(1, { status: 'translating' }), utt(2)]).text).toBe('Waiting for review');
     expect(s('listening', [utt(1), utt(2, { status: 'speaking' })]).text).toBe('Speaking');
     expect(s('listening', [utt(1, { status: 'speaking' }), utt(2, { status: 'failed' })])).toEqual({ text: 'Failed — open nidal meet', tone: 'error' });
     // An older failure no longer dominates once newer sentences came.
-    expect(s('listening', [utt(1, { status: 'failed' }), utt(2, { status: 'spoken' })]).text).toBe('Listening');
+    expect(s('listening', [utt(1, { status: 'failed' }), utt(2, { status: 'spoken' })]).text).toBe('Mic off');
     expect(s('listening', [utt(1, { status: 'interrupted' })]).text).toBe('Stopped — send again or discard');
   });
 

@@ -15,6 +15,7 @@ import {
   onTypeBoxFocusRequest,
   wantsHeadphonesHint,
   startBlockedReason,
+  speakStateView,
   useLevels,
   useSpeak,
   useStickToBottom,
@@ -29,8 +30,6 @@ import { SpeakButtons } from './MicToggle';
 import { VoiceModelSelect } from './VoiceModelSelect';
 
 const btn = 'rounded-md border border-gray-300 bg-white px-3 py-1 text-sm hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50';
-const STATE_LABEL = { off: 'Off', listening: 'Listening', paused: 'Paused' } as const;
-const DOT = { off: 'bg-gray-400', listening: 'bg-green-500', paused: 'bg-amber-500' } as const;
 
 interface Props {
   api?: SpeakApi;
@@ -87,6 +86,7 @@ export function SpeakPanel({ api = defaultSpeakApi, variant = 'page', onCollapse
   }, []);
 
   const blocked = state === 'off' ? startBlockedReason(settings) : null;
+  const view = speakStateView(state, { micOpen: speak.micOpen, holding: speak.holding });
 
   return (
     <div className={column ? 'flex h-full min-h-0 flex-col bg-white' : 'mx-auto flex h-full w-full max-w-3xl flex-col bg-white'}>
@@ -94,8 +94,8 @@ export function SpeakPanel({ api = defaultSpeakApi, variant = 'page', onCollapse
         <div className="flex items-center gap-3">
           <h2 className="text-xl font-semibold">Speak translated</h2>
           <span role="status" aria-label="Speak state" className="flex items-center gap-1.5 text-sm text-gray-600">
-            <span aria-hidden className={`inline-block h-2 w-2 rounded-full ${DOT[state]}`} />
-            {STATE_LABEL[state]}
+            <span aria-hidden className={`inline-block h-2 w-2 rounded-full ${view.dot}`} />
+            {view.label}
           </span>
           <div className="ml-auto flex items-center gap-2">
             {settings && (
