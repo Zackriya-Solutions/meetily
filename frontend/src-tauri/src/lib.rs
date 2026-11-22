@@ -989,6 +989,7 @@ pub fn run() {
             speak::commands::speak_discard,
             speak::commands::speak_edit,
             speak::commands::speak_type,
+            speak::suggest::speak_suggest,
             speak::commands::speak_retry,
             speak::commands::speak_accept_enrichment,
             speak::commands::speak_reject_enrichment,

@@ -17,5 +17,6 @@ pub mod realtime;
 pub mod session;
 pub mod settings;
 pub mod shortcuts;
+pub mod suggest;
 pub mod translate;
 pub mod tts;

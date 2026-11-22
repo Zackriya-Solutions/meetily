@@ -184,7 +184,7 @@ fn ascii_digit(c: char) -> char {
 }
 
 /// Lowercased word tokens (letters and digits of any script; digits in ASCII form).
-fn tokens(text: &str) -> Vec<String> {
+pub(crate) fn tokens(text: &str) -> Vec<String> {
     let normalized: String = text.chars().map(ascii_digit).collect();
     normalized
         .split(|c: char| !c.is_alphanumeric())
@@ -194,7 +194,7 @@ fn tokens(text: &str) -> Vec<String> {
 }
 
 /// Digit runs (ASCII form), so "40,000" gives "40" and "000".
-fn numbers(text: &str) -> Vec<String> {
+pub(crate) fn numbers(text: &str) -> Vec<String> {
     let normalized: String = text.chars().map(ascii_digit).collect();
     normalized
         .split(|c: char| !c.is_ascii_digit())
@@ -238,7 +238,7 @@ const SENTENCE_STARTERS: &[&str] = &[
 /// Latin words written with a capital (or all caps) that are not sentence-initial
 /// common words: candidate proper names. A run of capitalized words whose initials
 /// spell an all-caps word of `line` is an acronym expansion, not a name.
-fn name_candidates(addition: &str, line: &str) -> Vec<String> {
+pub(crate) fn name_candidates(addition: &str, line: &str) -> Vec<String> {
     let acronyms: HashSet<String> = line
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.chars().count() >= 2 && w.chars().all(|c| c.is_ascii_uppercase()))

@@ -105,6 +105,12 @@ export const defaultSpeakApi: SpeakApi = {
   listen: (event, handler) => listen<any>(event, e => handler(e.payload)),
 };
 
+/** One "Suggest" rewrite of the typed text (`speak_suggest`): Arabic with its English preview. */
+export interface SpeakSuggestion {
+  arabic: string;
+  english: string;
+}
+
 /** Saved meeting lines written by "Speak translated" carry this `translation_provider`. */
 export const SPOKEN_LINE_PROVIDER = 'speak';
 export const SPOKEN_LINE_LABEL = 'Me (translated)';

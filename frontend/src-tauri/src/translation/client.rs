@@ -319,7 +319,7 @@ impl ClaudeTranslator {
     }
 
     /// POST one Messages request; the concatenated text blocks, or the classified error.
-    async fn send(&self, body: &serde_json::Value) -> Result<String, TranslateError> {
+    pub(crate) async fn send(&self, body: &serde_json::Value) -> Result<String, TranslateError> {
         let response = self.post(body).await?;
         let parsed: ApiResponse = response
             .json()

@@ -22,6 +22,7 @@ import {
   useWidgetHidden,
   type LevelStore,
   type SpeakApi,
+  type SpeakSuggestion,
 } from '@/lib/speak';
 import { UtteranceCard } from './UtteranceCard';
 import { SpeakTypeBox } from './SpeakTypeBox';
@@ -159,7 +160,8 @@ export function SpeakPanel({ api = defaultSpeakApi, variant = 'page', onCollapse
 
       <div className="space-y-2 border-t border-gray-100 px-5 pb-4 pt-2">
         <SpeakButtons speak={speak} />
-        <SpeakTypeBox ref={typeRef} disabled={state === 'off'} onSend={text => speak.type(text)} />
+        <SpeakTypeBox ref={typeRef} disabled={state === 'off'} onSend={text => speak.type(text)}
+          onSuggest={text => api.invoke<SpeakSuggestion[]>('speak_suggest', { text })} />
         <div className="flex flex-wrap items-center gap-2">
           {state === 'off' && <button type="button" className={btn} disabled={blocked !== null} onClick={() => void speak.start()}>Start</button>}
           {state === 'listening' && <button type="button" className={btn} onClick={() => void speak.pause()}>Pause</button>}
