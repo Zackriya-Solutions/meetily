@@ -408,13 +408,16 @@ pub struct SessionConfig {
     /// change mid-session applies at the next start.
     pub mic_open_at_start: bool,
     /// Open mic: keep English voice sentences (flagged "maybe another participant");
-    /// off, they are dropped.
+    /// off, they are dropped, unless "Your voice" (`stt_language`) includes English.
     pub also_speak_english: bool,
     /// See `HOLD_TIMEOUT` / `LOCKED_HOLD_TIMEOUT` (shorter in tests).
     pub hold_timeout: Duration,
     pub locked_hold_timeout: Duration,
     /// See `MIC_IDLE_TIMEOUT` (shorter in tests).
     pub mic_idle_timeout: Duration,
+    /// "Your voice" language ("ar" | "ar-en" | "en"). The session keeps the one it
+    /// started with, like the Scribe session it opened.
+    pub stt_language: String,
 }
 
 pub struct SessionDeps {
@@ -877,6 +880,8 @@ struct Utt {
     pending_since: Option<Instant>,
     /// The push to talk hold it was said in (0: none).
     hold: u64,
+    /// The mic opening it was heard in (open mic only, while the mic was open).
+    mic_gen: Option<u64>,
 }
 
 fn non_empty(s: String) -> Option<String> {
@@ -948,16 +953,11 @@ impl Actor {
                     let _ = reply.send(r);
                 }
                 Msg::VoiceSegment(reply, gen, hold) => {
-                    if hold == 0 {
-                        // The open mic heard a sentence: its idle wait starts again.
-                        let idle = self.config.mic_idle_timeout;
-                        if let Some(mic) = self.mic.as_mut() {
-                            mic.deadline = Instant::now() + idle;
-                        }
-                    }
                     let id = self.new_utt(UtteranceSource::Voice, String::new(), UtteranceStatus::Transcribing);
+                    let mic_gen = if hold == 0 { self.mic.as_ref().map(|m| m.gen) } else { None };
                     if let Some(u) = self.utts.get_mut(&id) {
                         u.hold = hold;
+                        u.mic_gen = mic_gen;
                     }
                     if self.talk.is_cancelled(hold) {
                         // Its hold was cancelled after the STT worker checked: nothing of
@@ -1039,7 +1039,7 @@ impl Actor {
         };
         self.utts.insert(
             id,
-            Utt { u, epoch: 0, english_input: false, ready: false, pcm: None, manual: false, pending_since: None, hold: 0 },
+            Utt { u, epoch: 0, english_input: false, ready: false, pcm: None, manual: false, pending_since: None, hold: 0, mic_gen: None },
         );
         id
     }
@@ -1219,13 +1219,22 @@ impl Actor {
                     let english = crate::translation::detect::needs_translation(&text);
                     // Said to the open mic (hold 0), not as a voice message.
                     let open_mic = self.utts.get(&id).is_some_and(|u| u.hold == 0);
-                    let keep_english = self.config.also_speak_english;
+                    // "Your voice" includes English: English is the user's own too.
+                    let keep_english =
+                        self.config.also_speak_english || self.config.stt_language != super::settings::STT_AR;
                     if english && open_mic && !keep_english {
                         // Open mic, and the user speaks Arabic: English heard by the
                         // microphone is another participant. Dropped, never shown.
                         self.set_status(id, UtteranceStatus::Discarded);
                         self.release_auto();
                         return;
+                    }
+                    // A kept open-mic sentence: the idle wait of the opening it was heard
+                    // in starts again (dropped or empty ones never extend it).
+                    let mic_gen = self.utts.get(&id).and_then(|u| u.mic_gen);
+                    let idle = self.config.mic_idle_timeout;
+                    if let Some(mic) = self.mic.as_mut().filter(|m| open_mic && Some(m.gen) == mic_gen) {
+                        mic.deadline = Instant::now() + idle;
                     }
                     if let Some(u) = self.utts.get_mut(&id) {
                         // English heard by the open mic: maybe another participant. In
@@ -1915,7 +1924,10 @@ impl Actor {
                 // "Start with the mic" applies at the next start: the mic is left as it is.
                 self.pass_through.store(config.pass_through_when_paused, Ordering::SeqCst);
                 let leaving_auto = self.is_auto() && config.mode != MODE_AUTO;
+                // The voice language too: the Scribe session keeps the one it opened with.
+                let stt_language = std::mem::take(&mut self.config.stt_language);
                 self.config = config;
+                self.config.stt_language = stt_language;
                 if leaving_auto {
                     self.hold_ready_for_review();
                 }
@@ -2132,6 +2144,7 @@ mod tests {
             hold_timeout: HOLD_TIMEOUT,
             locked_hold_timeout: LOCKED_HOLD_TIMEOUT,
             mic_idle_timeout: MIC_IDLE_TIMEOUT,
+            stt_language: "ar".into(),
         }
     }
 
@@ -3309,6 +3322,50 @@ mod tests {
         h.session.mic_set(true).await.unwrap();
         tokio::time::sleep(Duration::from_millis(450)).await;
         assert!(!h.session.talk_state().mic_open, "a new opening waits the full time again, then mutes");
+    }
+
+    /// K-2: only a sentence that is kept restarts the idle wait. English dropped by the
+    /// open mic and empty transcriptions (other people, noise) do not keep a forgotten
+    /// mic open.
+    #[tokio::test]
+    async fn only_kept_sentences_restart_the_idle_wait() {
+        for (reply, kept) in [("could you share the screen please", false), ("   ", false), ("مرحبا بالجميع", true)] {
+            let cfg = SessionConfig {
+                mic_idle_timeout: Duration::from_millis(300),
+                also_speak_english: false,
+                ..muted("review")
+            };
+            let h = harness_with(cfg, MockTranslator::default(), Arc::new(MockMeeting::default()));
+            *h.stt.reply.lock().unwrap() = Some(reply.into());
+            h.session.mic_set(true).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            h.session.capture_event(CaptureEvent::Segment(vec![0.2; 1600]));
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert_eq!(h.session.talk_state().mic_open, kept, "{reply:?}");
+        }
+    }
+
+    /// I-3: the open mic drops English only when "Your voice" is Arabic. With English or
+    /// Arabic + English the sentence is kept, flagged "maybe another participant"
+    /// (review first). The session keeps the language it started with.
+    #[tokio::test]
+    async fn open_mic_keeps_english_when_your_voice_includes_english() {
+        for lang in ["en", "ar-en"] {
+            let cfg = SessionConfig { also_speak_english: false, stt_language: lang.into(), ..config("auto", "correct") };
+            let h = harness_with(cfg, MockTranslator::default(), Arc::new(MockMeeting::default()));
+            *h.stt.reply.lock().unwrap() = Some("could you share the screen please".into());
+            h.session.capture_event(CaptureEvent::Segment(vec![0.2; 1600]));
+            let u = wait_status(&h, 1, UtteranceStatus::PendingReview).await;
+            assert!(u.maybe_other, "{lang}: maybe another participant, waits for review");
+        }
+
+        // Started with Arabic: a change to English mid-session applies at the next start.
+        let cfg = SessionConfig { also_speak_english: false, ..config("review", "correct") };
+        let h = harness_with(cfg.clone(), MockTranslator::default(), Arc::new(MockMeeting::default()));
+        h.session.configure(SessionConfig { stt_language: "en".into(), ..cfg }).await.unwrap();
+        *h.stt.reply.lock().unwrap() = Some("could you share the screen please".into());
+        h.session.capture_event(CaptureEvent::Segment(vec![0.2; 1600]));
+        wait_status(&h, 1, UtteranceStatus::Discarded).await;
     }
 
     #[tokio::test]

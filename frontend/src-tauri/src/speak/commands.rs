@@ -223,6 +223,7 @@ pub fn session_config(s: &SpeakSettings) -> SessionConfig {
         hold_timeout: super::session::HOLD_TIMEOUT,
         locked_hold_timeout: super::session::LOCKED_HOLD_TIMEOUT,
         mic_idle_timeout: super::session::MIC_IDLE_TIMEOUT,
+        stt_language: s.stt_language.clone(),
     }
 }
 
