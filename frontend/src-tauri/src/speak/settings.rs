@@ -309,11 +309,11 @@ mod tests {
         assert!(v.get("listenMode").is_none(), "the listening mode is replaced by the mic toggle");
     }
 
-    /// Migration: "Always listening" becomes "Start with the mic: Open"; push to talk
-    /// becomes muted.
+    /// Migration: every saved setting, "Always listening" included, ends muted at
+    /// start (I-1); the user opts in again with "Start with the mic: Open".
     #[tokio::test]
-    async fn always_listening_becomes_mic_open_at_start() {
-        for (listen_mode, open) in [("always", 1i64), ("ptt", 0i64)] {
+    async fn every_saved_setting_starts_muted_after_the_migrations() {
+        for (listen_mode, open) in [("always", 0i64), ("ptt", 0i64)] {
             let pool = pool().await;
             sqlx::query("ALTER TABLE speak_settings DROP COLUMN micOpenAtStart").execute(&pool).await.unwrap();
             sqlx::query("INSERT INTO speak_settings (id, listenMode) VALUES (1, ?)")
@@ -322,6 +322,10 @@ mod tests {
                 .await
                 .unwrap();
             sqlx::raw_sql(include_str!("../../migrations/20261123000000_speak_mic_at_start.sql"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::raw_sql(include_str!("../../migrations/20261123010000_speak_mic_muted_for_all.sql"))
                 .execute(&pool)
                 .await
                 .unwrap();
