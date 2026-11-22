@@ -19,7 +19,10 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::output::{DeviceBuffer, LinearResampler, OutputBackend};
+use super::output::{DeviceBuffer, LinearResampler, OutputBackend, OutputTransport};
+
+/// A clip is refused on an output that could reach the meeting.
+pub const ERR_CHOOSE_SPEAKERS: &str = "Choose your speakers or headphones as the Mac's output to play clips.";
 
 pub const CLIP_DIR: &str = "speak_audio";
 pub const SESSIONS_DIR: &str = "speak_sessions";
@@ -267,19 +270,30 @@ pub fn resolve_clip(path: &str, folder: Option<&str>, app_data: Option<&Path>) -
     }
 }
 
-/// The default output must not be the meeting device (or a loopback such as BlackHole):
-/// the clip would play into the meeting.
-pub fn check_listen_device(default_output: Option<&str>, meeting_output: Option<&str>) -> Result<(), String> {
+/// The default output must not be the meeting device, a loopback such as BlackHole, or
+/// an aggregate / Multi-Output or virtual device (it can include BlackHole): the clip
+/// would play into the meeting. `Unknown` transport (no CoreAudio answer, or not macOS)
+/// falls back to the name rules.
+pub fn check_listen_device(
+    default_output: Option<&str>,
+    transport: OutputTransport,
+    meeting_output: Option<&str>,
+) -> Result<(), String> {
     let Some(name) = default_output else {
         return Err("No default output device is available.".to_string());
     };
-    let lower = name.to_lowercase();
     let is_meeting = meeting_output.is_some_and(|m| !m.trim().is_empty() && m == name);
-    if is_meeting || lower.contains("blackhole") || lower.contains("loopback") {
+    if is_meeting {
         return Err(
             "Your system output is the meeting device, so the clip would play into the meeting. Choose your speakers or headphones as the system output to listen."
                 .to_string(),
         );
+    }
+    let lower = name.to_lowercase();
+    let by_name = ["blackhole", "loopback", "multi-output", "aggregate"].iter().any(|k| lower.contains(k));
+    let by_transport = matches!(transport, OutputTransport::Aggregate | OutputTransport::Virtual);
+    if by_name || by_transport {
+        return Err(ERR_CHOOSE_SPEAKERS.to_string());
     }
     Ok(())
 }
@@ -306,10 +320,14 @@ impl ClipPlayer {
         rate: u32,
         meeting_output: Option<&str>,
     ) -> Result<(u64, Arc<DeviceBuffer>), String> {
-        check_listen_device(backend.default_device_name().as_deref(), meeting_output)?;
+        // Name, transport and the device opened are the same one: no second lookup of
+        // the default in between.
+        let name = backend.default_device_name();
+        let transport = name.as_deref().map_or(OutputTransport::Unknown, |n| backend.device_transport(n));
+        check_listen_device(name.as_deref(), transport, meeting_output)?;
         self.stop();
         let buffer = Arc::new(DeviceBuffer::new());
-        let (device_rate, guard) = backend.open(None, buffer.clone())?;
+        let (device_rate, guard) = backend.open(name.as_deref(), buffer.clone())?;
         let converted = LinearResampler::new(rate, device_rate).process(samples);
         buffer.extend(&converted);
         let gen = self.next_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -471,6 +489,7 @@ mod tests {
 
     struct Backend {
         default: Option<String>,
+        transport: OutputTransport,
         opened: Mutex<Vec<Option<String>>>,
         alive: Arc<AtomicU64>,
     }
@@ -491,10 +510,18 @@ mod tests {
         fn default_device_name(&self) -> Option<String> {
             self.default.clone()
         }
+        fn device_transport(&self, _name: &str) -> OutputTransport {
+            self.transport
+        }
     }
 
     fn backend(default: &str) -> Backend {
-        Backend { default: Some(default.into()), opened: Mutex::new(vec![]), alive: Arc::new(AtomicU64::new(0)) }
+        Backend {
+            default: Some(default.into()),
+            transport: OutputTransport::Hardware,
+            opened: Mutex::new(vec![]),
+            alive: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     #[test]
@@ -502,7 +529,11 @@ mod tests {
         let b = backend("MacBook Pro Speakers");
         let p = ClipPlayer::default();
         let (g1, buf1) = p.play(&b, &[0.5; 240], 24_000, Some("BlackHole 2ch")).unwrap();
-        assert_eq!(*b.opened.lock().unwrap(), vec![None], "the system default output, never by name");
+        assert_eq!(
+            *b.opened.lock().unwrap(),
+            vec![Some("MacBook Pro Speakers".to_string())],
+            "the system default output, opened by the name that was checked"
+        );
         assert_eq!(buf1.len(), 480, "resampled to the device rate");
         let (g2, _) = p.play(&b, &[0.5; 240], 24_000, Some("BlackHole 2ch")).unwrap();
         assert_ne!(g1, g2);
@@ -522,5 +553,32 @@ mod tests {
             assert!(p.play(&b, &[0.5; 10], 24_000, Some("Meet Out")).is_err(), "{default}");
             assert!(b.opened.lock().unwrap().is_empty());
         }
+    }
+
+    /// I-2: an aggregate / Multi-Output or virtual default output (it can include
+    /// BlackHole) is refused, by transport type or by name, with the notice.
+    #[test]
+    fn never_plays_through_an_aggregate_or_virtual_output() {
+        use OutputTransport::*;
+        let refused = [
+            ("Multi-Output Device", Unknown),
+            ("Aggregate Device", Unknown),
+            ("BlackHole 16ch", Hardware),
+            ("Speakers + Meet", Aggregate),
+            ("Some Driver", Virtual),
+        ];
+        for (name, transport) in refused {
+            let err = check_listen_device(Some(name), transport, Some("Meet Out")).unwrap_err();
+            assert_eq!(err, ERR_CHOOSE_SPEAKERS, "{name}");
+        }
+        for (name, transport) in [("MacBook Pro Speakers", Hardware), ("AirPods Pro", Unknown)] {
+            assert!(check_listen_device(Some(name), transport, Some("BlackHole 2ch")).is_ok(), "{name}");
+        }
+        assert!(check_listen_device(Some("Meet Out"), Hardware, Some("Meet Out")).is_err(), "the meeting device");
+
+        let p = ClipPlayer::default();
+        let b = Backend { transport: Aggregate, ..backend("Speakers + Meet") };
+        assert_eq!(p.play(&b, &[0.5; 10], 24_000, Some("BlackHole 2ch")).err().as_deref(), Some(ERR_CHOOSE_SPEAKERS));
+        assert!(b.opened.lock().unwrap().is_empty(), "nothing opened");
     }
 }

@@ -135,11 +135,28 @@ impl DeviceBuffer {
 }
 
 /// Opens an output stream that plays what is put into the given buffer.
+/// What an output device is, from its CoreAudio transport type (macOS). `Unknown`
+/// elsewhere, or when the device could not be queried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputTransport {
+    /// Real hardware (built-in, USB, Bluetooth, HDMI…).
+    Hardware,
+    /// An aggregate or Multi-Output device (it can include BlackHole).
+    Aggregate,
+    /// Not real hardware (BlackHole, loopback drivers).
+    Virtual,
+    Unknown,
+}
+
 pub trait OutputBackend {
     /// `device = None` means the system default output. Returns the device sample rate and
     /// a guard that stops the stream when dropped.
     fn open(&self, device: Option<&str>, buffer: Arc<DeviceBuffer>) -> Result<(u32, Box<dyn Send>), String>;
     fn default_device_name(&self) -> Option<String>;
+    /// The transport of the output device named `name`.
+    fn device_transport(&self, _name: &str) -> OutputTransport {
+        OutputTransport::Unknown
+    }
 }
 
 /// Streaming linear resampler (carries position and last sample across chunks, so chunk
@@ -399,6 +416,46 @@ impl OutputBackend for CpalBackend {
         use cpal::traits::{DeviceTrait, HostTrait};
         cpal::default_host().default_output_device().and_then(|d| d.name().ok())
     }
+
+    fn device_transport(&self, name: &str) -> OutputTransport {
+        #[cfg(target_os = "macos")]
+        {
+            macos_transport(name)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = name;
+            OutputTransport::Unknown
+        }
+    }
+}
+
+/// The CoreAudio transport type of the device(s) named `name`. When several devices
+/// share the name, the most restrictive answer wins.
+#[cfg(target_os = "macos")]
+fn macos_transport(name: &str) -> OutputTransport {
+    use cidre::core_audio::hardware::System;
+    use cidre::core_audio::DeviceTransportType as T;
+    // kAudioDeviceTransportTypeAutoAggregate (deprecated header, not named by cidre).
+    const AUTO_AGGREGATE: T = T(u32::from_be_bytes(*b"fgrp"));
+    let Ok(devices) = System::devices() else { return OutputTransport::Unknown };
+    let mut found = OutputTransport::Unknown;
+    for d in devices.iter().filter(|d| d.name().ok().map(|n| n.to_string()).as_deref() == Some(name)) {
+        let kind = match d.transport_type() {
+            Ok(t) if t == T::AGGREGATE || t == AUTO_AGGREGATE => OutputTransport::Aggregate,
+            Ok(t) if t == T::VIRTUAL => OutputTransport::Virtual,
+            Ok(t) if t == T::UNKNOWN => OutputTransport::Unknown,
+            Ok(_) => OutputTransport::Hardware,
+            Err(_) => OutputTransport::Unknown,
+        };
+        found = match (found, kind) {
+            (OutputTransport::Aggregate, _) | (_, OutputTransport::Aggregate) => OutputTransport::Aggregate,
+            (OutputTransport::Virtual, _) | (_, OutputTransport::Virtual) => OutputTransport::Virtual,
+            (OutputTransport::Hardware, _) | (_, OutputTransport::Hardware) => OutputTransport::Hardware,
+            _ => OutputTransport::Unknown,
+        };
+    }
+    found
 }
 
 #[cfg(test)]
