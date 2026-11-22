@@ -227,6 +227,34 @@ impl Translator for ClaudeTranslator {
     }
 }
 
+/// A 400 is `UsageLimit` when the API's error message says the account's usage limit was
+/// reached (carrying only the date phrase after "regain access on"), otherwise `Rejected`.
+async fn classify_bad_request(mut response: reqwest::Response) -> TranslateError {
+    const MAX_BODY: usize = 4096;
+    let mut buf: Vec<u8> = Vec::new();
+    while buf.len() < MAX_BODY {
+        match response.chunk().await {
+            Ok(Some(c)) => buf.extend_from_slice(&c[..c.len().min(MAX_BODY - buf.len())]),
+            _ => break,
+        }
+    }
+    let message = serde_json::from_slice::<serde_json::Value>(&buf)
+        .ok()
+        .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    if !message.to_lowercase().contains("usage limit") {
+        return TranslateError::Rejected;
+    }
+    const MARK: &str = "regain access on";
+    let until = message
+        .to_lowercase()
+        .find(MARK)
+        .and_then(|i| message.get(i + MARK.len()..))
+        .map(|t| t.trim().trim_end_matches('.').trim().to_string())
+        .filter(|t| !t.is_empty() && t.chars().count() <= 64);
+    TranslateError::UsageLimit { until }
+}
+
 impl ClaudeTranslator {
     /// POST one Messages request and return the response once its status is a success;
     /// a failing status is classified into a `TranslateError`.
@@ -256,7 +284,11 @@ impl ClaudeTranslator {
             return Err(TranslateError::Forbidden);
         }
         // Model not found / parameter not accepted: retrying cannot help.
-        if status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::NOT_FOUND {
+        if status == reqwest::StatusCode::BAD_REQUEST {
+            // Only the error message is read (bounded); nothing else of the body is kept.
+            return Err(classify_bad_request(response).await);
+        }
+        if status == reqwest::StatusCode::NOT_FOUND {
             return Err(TranslateError::Rejected);
         }
         if !status.is_success() {

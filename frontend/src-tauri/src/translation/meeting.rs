@@ -199,9 +199,10 @@ pub async fn run_meeting_translation(
             serde_json::json!({
                 "kind": "auth",
                 "message": match fatal_error.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
-                    Some(TranslateError::Forbidden) => "The API key lacks access to this model. Choose another model in Settings.",
-                    Some(TranslateError::Rejected) => "Anthropic rejected the request for this model. Choose another model in Settings.",
-                    _ => "Anthropic rejected the API key. Check it in Settings.",
+                    Some(TranslateError::Forbidden) => "The API key lacks access to this model. Choose another model in Settings.".to_string(),
+                    Some(TranslateError::Rejected) => "Anthropic rejected the request for this model. Choose another model in Settings.".to_string(),
+                    Some(TranslateError::UsageLimit { until }) => super::worker::usage_limit_text(until.as_deref()),
+                    _ => "Anthropic rejected the API key. Check it in Settings.".to_string(),
                 },
                 "meeting_id": meeting_id,
             }),

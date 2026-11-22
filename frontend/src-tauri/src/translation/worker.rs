@@ -107,6 +107,9 @@ pub enum TranslateError {
     /// The request was rejected for this model (HTTP 400/404): e.g. a model id
     /// the account cannot use or a parameter it does not accept.
     Rejected,
+    /// The account reached its spend/usage limit (HTTP 400); `until` is the date text
+    /// the API gave for when access returns, if any.
+    UsageLimit { until: Option<String> },
     /// The model refused the request.
     Refusal,
     /// Network, 429 or 5xx: worth one retry.
@@ -118,16 +121,27 @@ pub enum TranslateError {
 impl TranslateError {
     /// Retrying cannot help: translation is switched off with one message.
     pub fn is_fatal(&self) -> bool {
-        matches!(self, Self::Auth | Self::Forbidden | Self::Rejected)
+        matches!(self, Self::Auth | Self::Forbidden | Self::Rejected | Self::UsageLimit { .. })
     }
 
     /// The message shown once when a fatal error switches translation off.
-    pub fn fatal_message(&self) -> &'static str {
-        match self {
-            Self::Forbidden => "Translation stopped: the API key lacks access to this model. Choose another model in settings.",
-            Self::Rejected => "Translation stopped: Anthropic rejected the request for this model. Choose another model in settings.",
-            _ => "Translation stopped: the Anthropic API key was rejected. Check the key in settings.",
+    pub fn fatal_message(&self) -> String {
+        if let Self::UsageLimit { until } = self {
+            return format!("Translation stopped: {}", usage_limit_text(until.as_deref()));
         }
+        match self {
+            Self::Forbidden => "Translation stopped: the API key lacks access to this model. Choose another model in settings.".to_string(),
+            Self::Rejected => "Translation stopped: Anthropic rejected the request for this model. Choose another model in settings.".to_string(),
+            _ => "Translation stopped: the Anthropic API key was rejected. Check the key in settings.".to_string(),
+        }
+    }
+}
+
+/// Message for an account at its usage limit; the date part only when known.
+pub fn usage_limit_text(until: Option<&str>) -> String {
+    match until {
+        Some(u) => format!("Anthropic usage limit reached — translation resumes on {u}. Raise the limit in the Anthropic Console (Settings → Limits)."),
+        None => "Anthropic usage limit reached. Raise the limit in the Anthropic Console (Settings → Limits).".to_string(),
     }
 }
 
@@ -1866,6 +1880,45 @@ mod tests {
             assert!(errs[0]["message"].as_str().unwrap().contains(needle), "{:?}", errs[0]);
             assert!(rec.finals().iter().all(|(_, s, _)| s == "failed"));
         }
+    }
+
+    #[tokio::test]
+    async fn usage_limit_400_is_told_apart_from_a_rejected_model() {
+        let cases = [
+            (
+                json!({"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified API usage limits. You will regain access on 2026-12-01 at 00:00 UTC."}}),
+                TranslateError::UsageLimit { until: Some("2026-12-01 at 00:00 UTC".into()) },
+            ),
+            (
+                json!({"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified API USAGE LIMIT."}}),
+                TranslateError::UsageLimit { until: None },
+            ),
+            (
+                json!({"type":"error","error":{"type":"invalid_request_error","message":"model: unknown model"}}),
+                TranslateError::Rejected,
+            ),
+        ];
+        for (body, expect) in cases {
+            let server = MockServer::start().await;
+            Mock::given(method("POST")).respond_with(ResponseTemplate::new(400).set_body_json(body)).mount(&server).await;
+            assert_eq!(claude(&server).translate(&[l(1)], &[]).await, Err(expect));
+        }
+        // Not JSON at all: still Rejected.
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(400).set_body_string("usage limit")).mount(&server).await;
+        assert_eq!(claude(&server).translate(&[l(1)], &[]).await, Err(TranslateError::Rejected));
+    }
+
+    #[test]
+    fn usage_limit_message_text() {
+        let with = TranslateError::UsageLimit { until: Some("2026-12-01".into()) };
+        assert!(with.is_fatal());
+        assert_eq!(
+            with.fatal_message(),
+            "Translation stopped: Anthropic usage limit reached — translation resumes on 2026-12-01. Raise the limit in the Anthropic Console (Settings → Limits)."
+        );
+        let without = TranslateError::UsageLimit { until: None }.fatal_message();
+        assert!(without.contains("usage limit reached") && !without.contains(" on "), "{without}");
     }
 
     #[test]
