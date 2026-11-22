@@ -462,6 +462,18 @@ fn macos_transport(name: &str) -> OutputTransport {
 mod tests {
     use super::*;
 
+    /// Hardware (macOS, run with `--ignored`): the default output's transport is known
+    /// and the device opens by its checked name, as a clip play does.
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "macos")]
+    fn default_output_transport_and_open_by_name_on_this_mac() {
+        let b = CpalBackend { faults: None };
+        let name = b.default_device_name().expect("a default output");
+        assert_ne!(b.device_transport(&name), OutputTransport::Unknown, "transport of the default output");
+        assert!(b.open(Some(&name), Arc::new(DeviceBuffer::new())).is_ok(), "opens by name");
+    }
+
     /// Test double: a fixed-rate "device" whose buffers the test reads directly.
     struct MockBackend {
         rate: u32,

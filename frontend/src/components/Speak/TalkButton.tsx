@@ -76,6 +76,7 @@ export function TalkButton({ speak, compact = false }: Props) {
   // lock wait for it, so they always reach that hold, in order, never another (N-2).
   const holdRef = useRef<Promise<number | null> | null>(null);
   const myGen = useRef<number | null>(null);
+  const lastPress = useRef<Promise<number | null> | null>(null);
   // A hold from ⌥Space, not this button's own one whose end is on its way (m-10).
   const remote = speak.holding && phase === 'idle' && (speak.holdingGen === null || speak.holdingGen !== myGen.current);
   // Everything this button sent (start, lock, end, cancel), in order. A new press starts
@@ -135,7 +136,9 @@ export function TalkButton({ speak, compact = false }: Props) {
     myGen.current = null;
     const hold = sentRef.current.then(() => speak.talkStart());
     holdRef.current = hold;
-    void hold.then(gen => { if (holdRef.current === hold) myGen.current = gen; });
+    lastPress.current = hold;
+    // Also when released before the answer: the hold stays known as this button's own.
+    void hold.then(gen => { if (lastPress.current === hold) myGen.current = gen; });
   };
   const onPointerMove = (e: PointerLike) => {
     if (phaseRef.current !== 'holding') return;

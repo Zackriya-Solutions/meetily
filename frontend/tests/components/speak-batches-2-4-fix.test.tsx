@@ -130,9 +130,12 @@ describe('K-1: the state says whether the mic is open', () => {
 describe('m-1: a new press waits for the previous press to be ended', () => {
   test('press, release, press: the second start is sent after the first end', async () => {
     let release: ((g: number) => void) | undefined;
+    let ended: (() => void) | undefined;
     let g = 0;
     const f = fakeApi({
       speak_talk_start: () => { g += 1; const mine = g; return mine === 1 ? new Promise<number>(r => { release = () => r(mine); }) : mine; },
+      // The end reaches the session only when the test says so.
+      speak_talk_end: () => new Promise<void>(r => { ended = r; }),
     });
     await mount(<SpeakPanel api={f.api} variant="column" />);
     const press = (x = 100) => ({ preventDefault() {}, clientX: x, clientY: 100, pointerId: 1, currentTarget: null });
@@ -144,6 +147,10 @@ describe('m-1: a new press waits for the previous press to be ended', () => {
     // The first start is still unanswered: the second press must not reach the session yet.
     expect(f.called('speak_talk_start')).toHaveLength(1);
     await act(async () => { release!(1); });
+    await flush();
+    expect(f.called('speak_talk_end')).toHaveLength(1);
+    expect(f.called('speak_talk_start')).toHaveLength(1);
+    await act(async () => { ended!(); });
     await flush();
     const order = f.calls.map(([c]) => c).filter(c => c.startsWith('speak_talk_'));
     expect(order).toEqual(['speak_talk_start', 'speak_talk_end', 'speak_talk_start']);
@@ -202,5 +209,22 @@ describe('m-10: after a release the ⌥Space hint does not flash', () => {
     // A hold started with ⌥Space (another number) still shows the hint.
     f.fire('speak-talk', { holding: true, gen: 2 });
     expect(textOf(root())).toContain('Release ⌥Space to send');
+  });
+});
+
+describe('m-10: released before the session answered', () => {
+  test('still this button\'s own hold: no ⌥Space hint', async () => {
+    let answer: ((g: number) => void) | undefined;
+    const f = fakeApi({ speak_talk_start: () => new Promise<number>(r => { answer = r; }) });
+    await mount(<SpeakPanel api={f.api} variant="column" />);
+    const press = { preventDefault() {}, clientX: 100, clientY: 100, pointerId: 1, currentTarget: null };
+    await act(async () => {
+      byAria('Hold to talk').props.onPointerDown(press);
+      byAria('Hold to talk').props.onPointerUp();
+    });
+    await act(async () => { answer!(1); });
+    await flush();
+    f.fire('speak-talk', { holding: true, gen: 1 });
+    expect(textOf(root())).not.toContain('Release ⌥Space to send');
   });
 });

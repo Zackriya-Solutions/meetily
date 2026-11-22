@@ -3351,15 +3351,16 @@ mod tests {
     async fn only_kept_sentences_restart_the_idle_wait() {
         for (reply, kept) in [("could you share the screen please", false), ("   ", false), ("مرحبا بالجميع", true)] {
             let cfg = SessionConfig {
-                mic_idle_timeout: Duration::from_millis(300),
+                mic_idle_timeout: Duration::from_millis(400),
                 also_speak_english: false,
                 ..muted("review")
             };
             let h = harness_with(cfg, MockTranslator::default(), Arc::new(MockMeeting::default()));
             *h.stt.reply.lock().unwrap() = Some(reply.into());
             h.session.mic_set(true).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
             h.session.capture_event(CaptureEvent::Segment(vec![0.2; 1600]));
+            // Muted at 400 ms unless the kept sentence (about 300 ms) moved it to about 700.
             tokio::time::sleep(Duration::from_millis(250)).await;
             assert_eq!(h.session.talk_state().mic_open, kept, "{reply:?}");
         }
