@@ -1,6 +1,6 @@
 // speak/activity.rs
 //
-// Half-duplex gate for "Always listening": when other participants are playing on this
+// Half-duplex gate for the open mic: when other participants are playing on this
 // Mac's speakers, the speak microphone hears them too. The meeting pipeline records how
 // loud the system audio is (one level per mixed window, off the audio callback); a
 // speak sentence that mostly overlaps loud system audio is ignored before it reaches

@@ -691,6 +691,22 @@ impl SpeakSession {
         self.pause.read()
     }
 
+    /// What the capture needs for one buffer: `(talk, pause generation, paused)`. The
+    /// talk state is read first: a pause stores its flag before it closes the mic, so a
+    /// reader that sees the mic closed by a pause also sees the pause and discards the
+    /// open mic's speech instead of flushing it to STT (m-4).
+    pub fn capture_state(&self) -> (TalkState, u64, bool) {
+        self.capture_state_with(|| {})
+    }
+
+    fn capture_state_with(&self, between: impl FnOnce()) -> (TalkState, u64, bool) {
+        let talk = self.talk.read();
+        between();
+        // Generation before paused (see `PauseFlags`).
+        let (pause_gen, paused) = self.pause.read();
+        (talk, pause_gen, paused)
+    }
+
     /// Where the capture records the microphone level (on its processing thread).
     pub fn mic_meter(&self) -> Arc<MicMeter> {
         self.mic.clone()
@@ -1444,8 +1460,12 @@ impl Actor {
                 let id = match self.in_queue.get(&qid) {
                     Some(&(id, None)) if matches!(self.status(id), Some(UtteranceStatus::Queued | UtteranceStatus::Speaking)) => id,
                     _ => {
-                        // Stopped meanwhile: the sentence did not reach the meeting.
-                        let _ = std::fs::remove_file(&target.abs);
+                        // Stopped meanwhile: the sentence did not reach the meeting. Off
+                        // the actor (file system work).
+                        let abs = target.abs;
+                        tokio::task::spawn_blocking(move || {
+                            let _ = std::fs::remove_file(abs);
+                        });
                         return;
                     }
                 };
@@ -3366,6 +3386,21 @@ mod tests {
         *h.stt.reply.lock().unwrap() = Some("could you share the screen please".into());
         h.session.capture_event(CaptureEvent::Segment(vec![0.2; 1600]));
         wait_status(&h, 1, UtteranceStatus::Discarded).await;
+    }
+
+    /// m-4: a pause sets the pause flag before it closes the mic. A capture buffer read
+    /// across both must see the pause (discard the open mic's speech), never the mic
+    /// closed without the pause (that would flush it to STT).
+    #[tokio::test]
+    async fn the_capture_never_sees_the_mic_closed_by_a_pause_without_the_pause() {
+        let h = harness("review", "correct");
+        assert!(h.session.talk_state().mic_open);
+        let s = &h.session;
+        let (talk, _gen, paused) = s.capture_state_with(|| {
+            s.pause.pause();
+            s.talk.close_mic();
+        });
+        assert!(paused || talk.mic_open, "mic closed by the pause, seen as not paused");
     }
 
     #[tokio::test]

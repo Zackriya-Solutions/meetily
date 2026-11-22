@@ -185,3 +185,22 @@ describe('m-9: one "applies next time" notice, only after a save that worked', (
     expect(textOf(root())).not.toContain(APPLIES_NEXT_START);
   });
 });
+
+describe('m-10: after a release the ⌥Space hint does not flash', () => {
+  test('this button\'s own hold is never shown as a remote ⌥Space hold', async () => {
+    const f = fakeApi();
+    await mount(<SpeakPanel api={f.api} variant="column" />);
+    const press = { preventDefault() {}, clientX: 100, clientY: 100, pointerId: 1, currentTarget: null };
+    await act(async () => { byAria('Hold to talk').props.onPointerDown(press); });
+    await flush();
+    f.fire('speak-talk', { holding: true, gen: 1 });
+    await act(async () => { byAria('Hold to talk').props.onPointerUp(); });
+    await flush();
+    // The session has not reported the end yet.
+    expect(textOf(root())).not.toContain('Release ⌥Space to send');
+    f.fire('speak-talk', { holding: false, gen: 1 });
+    // A hold started with ⌥Space (another number) still shows the hint.
+    f.fire('speak-talk', { holding: true, gen: 2 });
+    expect(textOf(root())).toContain('Release ⌥Space to send');
+  });
+});

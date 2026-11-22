@@ -71,12 +71,13 @@ export function TalkButton({ speak, compact = false }: Props) {
   const setPhase = (p: Phase) => { phaseRef.current = p; setPhaseState(p); };
 
   const enabled = speak.state === 'listening';
-  const remote = speak.holding && phase === 'idle';
 
   // This button's hold: its number once the session answered the press. End, cancel and
   // lock wait for it, so they always reach that hold, in order, never another (N-2).
   const holdRef = useRef<Promise<number | null> | null>(null);
   const myGen = useRef<number | null>(null);
+  // A hold from ⌥Space, not this button's own one whose end is on its way (m-10).
+  const remote = speak.holding && phase === 'idle' && (speak.holdingGen === null || speak.holdingGen !== myGen.current);
   // Everything this button sent (start, lock, end, cancel), in order. A new press starts
   // only once the previous press's end or cancel reached the session, so it is never
   // handed the hold being ended, whose end its own cancel could not stop (m-1).

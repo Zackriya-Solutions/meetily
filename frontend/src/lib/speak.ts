@@ -444,6 +444,8 @@ export interface SpeakController {
   partial: string;
   /** Voice message: a hold is in progress (from the button or ⌥Space). */
   holding: boolean;
+  /** The number of the hold in progress (with `holding`). */
+  holdingGen: number | null;
   /** The mic toggle is open (VAD splits sentences), and since when (speakClock ms). */
   micOpen: boolean;
   micSince: number | null;
@@ -493,6 +495,7 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
   const levelStore = levelStoreRef.current;
   const [partial, setPartial] = useState('');
   const [holding, setHolding] = useState(false);
+  const [holdingGen, setHoldingGen] = useState<number | null>(null);
   const [mic, setMicState] = useState<{ open: boolean; since: number | null }>({ open: false, since: null });
   const [talkEnded, setTalkEnded] = useState<{ gen: number; n: number } | null>(null);
   const stateRef = useRef<SpeakStateName>('off');
@@ -550,6 +553,7 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
       }),
       on<{ holding?: boolean; gen?: number }>(SPEAK_TALK_EVENT, p => {
         setHolding(p?.holding === true);
+        setHoldingGen(p?.holding === true && typeof p?.gen === 'number' ? p.gen : null);
         const gen = p?.gen;
         if (p?.holding !== true && typeof gen === 'number') setTalkEnded(e => ({ gen, n: (e?.n ?? 0) + 1 }));
       }),
@@ -617,7 +621,7 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
   const setSttLanguage = useCallback((sttLanguage: SttLanguage) => saveField({ sttLanguage }), [saveField]);
 
   return {
-    settings, state, utterances, cost, error, levelStore, partial, holding, talkEnded,
+    settings, state, utterances, cost, error, levelStore, partial, holding, holdingGen, talkEnded,
     micOpen: mic.open, micSince: mic.since,
     setMic: open => act('speak_mic_set', { open }),
     talkStart: async () => {

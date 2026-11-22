@@ -1145,7 +1145,7 @@ impl AudioPipeline {
     }
 
     fn emit_mixed_window(&mut self, mic_window: &[f32], sys_window: &[f32], timestamp: f64) {
-        // "Speak translated" (Always listening) ignores its sentences while the others
+        // "Speak translated" (the open mic) ignores its sentences while the others
         // are loud on the speakers: one level per window, read-only (no audio change).
         crate::speak::activity::record_system_window(sys_window, self.sample_rate);
         // Simple mixing without aggressive ducking

@@ -396,11 +396,10 @@ pub fn start_capture(
             let mut emit = |e: CaptureEvent, hold: u64| session.capture_event_in_hold(e, hold);
             let processor = CaptureProcessor::new(detector, rate).with_meter(session.mic_meter());
             watch_input(rx, processor, INPUT_SILENT_TIMEOUT, faults, |p, samples| {
-                // Generation before paused (see `PauseFlags`).
-                let (pause_gen, paused) = session.pause_state();
+                let (talk, pause_gen, paused) = session.capture_state();
                 p.process_with_talk(
                     samples,
-                    session.talk_state(),
+                    talk,
                     paused,
                     pause_gen,
                     session.pass_through(),
