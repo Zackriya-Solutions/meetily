@@ -475,3 +475,10 @@ describe('beside the speak column (I-3)', () => {
     expect(switches().map(s => s.props['aria-label'])).toContain('Live transcript');
   });
 });
+
+describe('meeting model label', () => {
+  test('the bar labels its engine and language as the meeting model', async () => {
+    await render(false);
+    expect(text()).toContain('Meeting:');
+  });
+});

@@ -26,6 +26,7 @@ import { UtteranceCard } from './UtteranceCard';
 import { SpeakTypeBox } from './SpeakTypeBox';
 import { SpeakShortcuts } from './Shortcuts';
 import { TalkButton } from './TalkButton';
+import { VoiceModelSelect } from './VoiceModelSelect';
 
 const btn = 'rounded-md border border-gray-300 bg-white px-3 py-1 text-sm hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50';
 const STATE_LABEL = { off: 'Off', listening: 'Listening', paused: 'Paused' } as const;
@@ -110,6 +111,10 @@ export function SpeakPanel({ api = defaultSpeakApi, variant = 'page', onCollapse
             )}
           </div>
         </div>
+        {settings && (
+          <VoiceModelSelect api={api} language={settings.sttLanguage ?? 'ar'} running={state !== 'off'}
+            onLanguage={speak.setSttLanguage} />
+        )}
         <div className="mt-3 space-y-2">
           {/* Push to talk: outside a hold the microphone reaches nobody (grey). */}
           <Meter label="Mic" store={levelStore} pick="mic" color="bg-green-500"

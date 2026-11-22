@@ -24,7 +24,7 @@ const SETTINGS: SpeakSettingsData = {
   enabled: true, mode: 'review', level: 'correct', inputDevice: null, outputDevice: 'BlackHole 2ch',
   sttProvider: 'elevenlabs', sttModel: 'scribe_v3', translationModel: 'claude-opus-5-5',
   ttsProvider: 'elevenlabs', ttsModel: 'eleven_flash_v2_5', voiceId: 'voice1',
-  passThroughWhenPaused: true, monitor: false, listenMode: 'always', alsoSpeakEnglish: false,
+  passThroughWhenPaused: true, monitor: false, listenMode: 'always', alsoSpeakEnglish: false, sttLanguage: 'ar',
 };
 const DEVICES = { inputs: ['MacBook Mic', 'BlackHole 2ch', 'Speakers'], outputs: ['BlackHole 2ch', 'Speakers'], blackhole: 'BlackHole 2ch' };
 

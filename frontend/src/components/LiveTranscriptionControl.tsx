@@ -351,6 +351,7 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
         className={`flex items-center gap-2 transition-opacity ${enabled ? '' : 'opacity-60'}`}
         title={enabled ? undefined : 'Used when live transcript is on'}
       >
+        <span className="font-medium text-gray-500" title="Transcribes the meeting (the other participants). Your own voice has its own model in the speak column.">Meeting:</span>
         <select
           aria-label="Engine"
           className="h-8 max-w-[11rem] truncate rounded-lg border border-gray-200 bg-white px-2 text-sm focus:border-blue-400 focus:outline-none disabled:opacity-60"

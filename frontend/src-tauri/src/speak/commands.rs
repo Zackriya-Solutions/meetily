@@ -24,7 +24,6 @@ use super::settings::{self, SpeakSettings};
 use super::translate::{build_speak_request, translate_streaming, SpeakContext, TranslationStream};
 use super::{realtime, shortcuts, tts};
 use crate::audio::transcription::cloud::elevenlabs::{self, ScribeLiveSession};
-use crate::audio::transcription::engine_selection::TranscriptLanguage;
 use crate::translation::client::ClaudeTranslator;
 use crate::translation::prompt::EnhanceLevel;
 
@@ -51,6 +50,7 @@ pub async fn save_speak_settings<R: Runtime>(
         .map_err(|e| e.to_string())?
         .outputs;
     settings.validate(&outputs)?;
+    let previous = settings::load_speak_settings(state.db_manager.pool()).await.ok();
     settings::save_speak_settings(state.db_manager.pool(), &settings).await?;
     // The panel and the widget read the settings once: tell them (contains no secrets).
     let _ = app.emit("speak-settings-changed", &settings);
@@ -60,6 +60,9 @@ pub async fn save_speak_settings<R: Runtime>(
         shortcuts::set_talk_key(&app, shortcuts::talk_key_wanted(true, settings.push_to_talk(), session.is_some()));
         if let Some(session) = session {
             let _ = session.configure(session_config(&settings)).await;
+            if let Some(m) = previous.as_ref().and_then(|p| voice_language_notice(p, &settings, true)) {
+                let _ = app.emit(super::session::NOTICE_EVENT, serde_json::json!({ "message": m }));
+            }
         }
     } else {
         stop(&app).await;
@@ -113,6 +116,20 @@ pub async fn test_speak_voice<R: Runtime>(
     .await
     .map_err(|_| "Playing the test voice timed out.".to_string())?;
     played.map_err(|e| e.to_string())
+}
+
+/// The Scribe session for the user's own voice: the language comes from the speak
+/// settings (Arabic by default), never from the meeting transcription setting.
+pub fn scribe_session(key: String, s: &SpeakSettings) -> ScribeLiveSession {
+    ScribeLiveSession::new(key, s.stt_transcript_language(), elevenlabs::DEFAULT_BASE_URL.to_string())
+}
+
+pub const NOTICE_APPLIES_NEXT_START: &str = "Applies the next time you start";
+
+/// A running session keeps the voice language it opened with: tell the user a change
+/// takes effect at the next start.
+pub fn voice_language_notice(old: &SpeakSettings, new: &SpeakSettings, running: bool) -> Option<&'static str> {
+    (running && old.stt_language != new.stt_language).then_some(NOTICE_APPLIES_NEXT_START)
 }
 
 /// Checks before starting: the settings as if enabled (voice, existing output device,
@@ -277,11 +294,7 @@ async fn build_running<R: Runtime>(
     );
     let session = SpeakSession::start(
         SessionDeps {
-            stt: Arc::new(ScribeStt(ScribeLiveSession::new(
-                eleven_key.clone(),
-                TranscriptLanguage::Ar,
-                elevenlabs::DEFAULT_BASE_URL.to_string(),
-            ))),
+            stt: Arc::new(ScribeStt(scribe_session(eleven_key.clone(), &s))),
             translator: Arc::new(ClaudeSpeakTranslator {
                 client: ClaudeTranslator::new(claude_key, s.translation_model.clone()),
                 model: s.translation_model.clone(),
@@ -643,6 +656,28 @@ pub async fn test_realtime_translation_access(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scribe_session_uses_the_voice_language_not_the_meetings() {
+        let dbg = |lang: &str| {
+            let s = SpeakSettings { stt_language: lang.into(), ..SpeakSettings::defaults() };
+            format!("{:?}", scribe_session("k".into(), &s))
+        };
+        assert!(dbg("ar").contains("language: Ar,"), "{}", dbg("ar"));
+        assert!(dbg("ar-en").contains("language: ArEn"), "{}", dbg("ar-en"));
+        assert!(dbg("en").contains("language: En,"), "{}", dbg("en"));
+        let default = format!("{:?}", scribe_session("k".into(), &SpeakSettings::defaults()));
+        assert!(default.contains("language: Ar,"), "{default}");
+    }
+
+    #[test]
+    fn language_change_while_running_gets_a_notice() {
+        let a = SpeakSettings::defaults();
+        let b = SpeakSettings { stt_language: "en".into(), ..a.clone() };
+        assert_eq!(voice_language_notice(&a, &b, true), Some("Applies the next time you start"));
+        assert_eq!(voice_language_notice(&a, &b, false), None);
+        assert_eq!(voice_language_notice(&a, &a, true), None);
+    }
 
     #[test]
     fn start_requires_voice_and_output() {

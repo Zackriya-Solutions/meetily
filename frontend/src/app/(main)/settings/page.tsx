@@ -11,7 +11,7 @@ import { PreferenceSettings } from '@/components/PreferenceSettings';
 import { SummaryModelSettings } from '@/components/SummaryModelSettings';
 import { BetaSettings } from '@/components/BetaSettings';
 import { SpeakSettings } from '@/components/Speak/SpeakSettings';
-import { consumeSpeakSettingsTabRequest, onSpeakSettingsRequest } from '@/lib/speak';
+import { consumeSpeakSettingsTabRequest, consumeTranscriptionKeysTabRequest, onSpeakSettingsRequest } from '@/lib/speak';
 import { useConfig } from '@/contexts/ConfigContext';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 
@@ -33,8 +33,12 @@ export default function SettingsPage() {
   // "Open settings" from a voice ID error lands on the Speak translated tab.
   const [activeTab, setActiveTab] = useState('general');
   useEffect(() => {
-    if (consumeSpeakSettingsTabRequest()) setActiveTab('speak');
-    return onSpeakSettingsRequest(() => { if (consumeSpeakSettingsTabRequest()) setActiveTab('speak'); });
+    const take = () => {
+      if (consumeSpeakSettingsTabRequest()) setActiveTab('speak');
+      else if (consumeTranscriptionKeysTabRequest()) setActiveTab('Transcriptionmodels');
+    };
+    take();
+    return onSpeakSettingsRequest(take);
   }, []);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const [underlineStyle, setUnderlineStyle] = useState({ left: 0, width: 0 });

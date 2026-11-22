@@ -27,7 +27,17 @@ export interface SpeakSettingsData {
   listenMode: ListenMode;
   /** Always listening only: keep English voice sentences (else they are dropped). */
   alsoSpeakEnglish: boolean;
+  /** Language of the user's own voice (independent of the meeting's): Arabic by default. */
+  sttLanguage: SttLanguage;
 }
+
+export type SttLanguage = 'ar' | 'ar-en' | 'en';
+export const STT_LANGUAGE_LABELS: Record<SttLanguage, string> = {
+  ar: 'Arabic', 'ar-en': 'Arabic + English', en: 'English',
+};
+export const STT_LANGUAGES: SttLanguage[] = ['ar', 'ar-en', 'en'];
+export const VOICE_MODEL_LABEL = 'ElevenLabs Scribe v3 Live';
+export const APPLIES_NEXT_START = 'Applies the next time you start';
 
 export type ListenMode = 'ptt' | 'always';
 
@@ -432,6 +442,8 @@ export interface SpeakController {
   acceptEnrichment(id: number, enrichmentId: string): Promise<void>;
   rejectEnrichment(id: number, enrichmentId: string): Promise<void>;
   setMode(mode: SpeakMode): Promise<void>;
+  /** Saves the language of the user's voice (a running session applies it at the next start). */
+  setSttLanguage(language: SttLanguage): Promise<void>;
 }
 
 /**
@@ -543,9 +555,9 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
   }, [api]);
   const act = (command: string, args?: Record<string, unknown>) => run(command, args).then(() => undefined);
 
-  const setMode = useCallback(async (mode: SpeakMode) => {
+  const saveField = useCallback(async (patch: Partial<SpeakSettingsData>) => {
     if (!settings) return;
-    const next = { ...settings, mode };
+    const next = { ...settings, ...patch };
     try {
       await api.invoke('save_speak_settings', { settings: next });
       setSettings(next);
@@ -556,6 +568,8 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
       onErrorRef.current?.(message);
     }
   }, [api, settings]);
+  const setMode = useCallback((mode: SpeakMode) => saveField({ mode }), [saveField]);
+  const setSttLanguage = useCallback((sttLanguage: SttLanguage) => saveField({ sttLanguage }), [saveField]);
 
   return {
     settings, state, utterances, cost, error, levelStore, partial, holding, talkEnded,
@@ -586,6 +600,7 @@ export function useSpeak(api: SpeakApi = defaultSpeakApi, onError?: (message: st
     acceptEnrichment: (id, enrichmentId) => act('speak_accept_enrichment', { id, enrichmentId }),
     rejectEnrichment: (id, enrichmentId) => act('speak_reject_enrichment', { id, enrichmentId }),
     setMode,
+    setSttLanguage,
   };
 }
 
@@ -681,6 +696,7 @@ export function isVoiceIdError(message: string | null | undefined): boolean {
 }
 
 let settingsTabRequested = false;
+let transcriptionKeysTabRequested = false;
 let voiceIdFocusRequested = false;
 const settingsListeners = new Set<() => void>();
 
@@ -689,6 +705,17 @@ export function requestSpeakSettings() {
   settingsTabRequested = true;
   voiceIdFocusRequested = true;
   settingsListeners.forEach(fn => fn());
+}
+/** Open Settings on the transcription tab (where the ElevenLabs key is added). */
+export function requestTranscriptionKeysSettings() {
+  transcriptionKeysTabRequested = true;
+  settingsListeners.forEach(fn => fn());
+}
+/** The settings page: open the transcription tab (once). */
+export function consumeTranscriptionKeysTabRequest(): boolean {
+  const was = transcriptionKeysTabRequested;
+  transcriptionKeysTabRequested = false;
+  return was;
 }
 /** The main window's listener navigates to Settings. */
 export function onSpeakSettingsRequest(fn: () => void): Unlisten {

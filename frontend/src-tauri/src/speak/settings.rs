@@ -40,7 +40,14 @@ pub struct SpeakSettings {
     /// Always listening only: keep English voice sentences (off: they are dropped, the
     /// user speaks Arabic and English is most likely another participant).
     pub also_speak_english: bool,
+    /// Language of the user's own voice: "ar" (default) | "ar-en" | "en".
+    pub stt_language: String,
 }
+
+pub const STT_AR: &str = "ar";
+pub const STT_AR_EN: &str = "ar-en";
+pub const STT_EN: &str = "en";
+const KNOWN_STT_LANGUAGES: &[&str] = &[STT_AR, STT_AR_EN, STT_EN];
 
 impl SpeakSettings {
     pub fn defaults() -> Self {
@@ -60,6 +67,17 @@ impl SpeakSettings {
             monitor: false,
             listen_mode: LISTEN_PTT.to_string(),
             also_speak_english: false,
+            stt_language: STT_AR.to_string(),
+        }
+    }
+
+    /// The language the user's voice is transcribed in (never the meeting's setting).
+    pub fn stt_transcript_language(&self) -> crate::audio::transcription::engine_selection::TranscriptLanguage {
+        use crate::audio::transcription::engine_selection::TranscriptLanguage as L;
+        match self.stt_language.as_str() {
+            STT_EN => L::En,
+            STT_AR_EN => L::ArEn,
+            _ => L::Ar,
         }
     }
 
@@ -77,6 +95,9 @@ impl SpeakSettings {
         }
         if !KNOWN_LISTEN_MODES.contains(&self.listen_mode.as_str()) {
             return Err(format!("Unknown listening mode: {}", self.listen_mode));
+        }
+        if !KNOWN_STT_LANGUAGES.contains(&self.stt_language.as_str()) {
+            return Err(format!("Unknown voice language: {}", self.stt_language));
         }
         if let Some(input) = self.input_device.as_deref() {
             if is_loopback_input(input, self.output_device.as_deref()) {
@@ -113,7 +134,7 @@ pub async fn load_speak_settings(pool: &SqlitePool) -> Result<SpeakSettings, Str
     let row = sqlx::query(
         "SELECT enabled, mode, level, inputDevice, outputDevice, sttProvider, sttModel, \
          translationModel, ttsProvider, ttsModel, voiceId, passThroughWhenPaused, monitor, \
-         listenMode, alsoSpeakEnglish \
+         listenMode, alsoSpeakEnglish, sttLanguage \
          FROM speak_settings WHERE id = 1",
     )
     .fetch_optional(pool)
@@ -127,6 +148,7 @@ pub async fn load_speak_settings(pool: &SqlitePool) -> Result<SpeakSettings, Str
     let mode: String = r.try_get("mode").map_err(e)?;
     let level: String = r.try_get("level").map_err(e)?;
     let listen_mode: String = r.try_get("listenMode").map_err(e)?;
+    let stt_language: String = r.try_get("sttLanguage").map_err(e)?;
     let non_empty = |v: String, fallback: String| if v.is_empty() { fallback } else { v };
     Ok(SpeakSettings {
         enabled: r.try_get::<i64, _>("enabled").map_err(e)? != 0,
@@ -144,6 +166,7 @@ pub async fn load_speak_settings(pool: &SqlitePool) -> Result<SpeakSettings, Str
         monitor: r.try_get::<i64, _>("monitor").map_err(e)? != 0,
         listen_mode: if KNOWN_LISTEN_MODES.contains(&listen_mode.as_str()) { listen_mode } else { d.listen_mode },
         also_speak_english: r.try_get::<i64, _>("alsoSpeakEnglish").map_err(e)? != 0,
+        stt_language: if KNOWN_STT_LANGUAGES.contains(&stt_language.as_str()) { stt_language } else { d.stt_language },
     })
 }
 
@@ -156,8 +179,8 @@ pub async fn save_speak_settings(pool: &SqlitePool, s: &SpeakSettings) -> Result
         INSERT INTO speak_settings
             (id, enabled, mode, level, inputDevice, outputDevice, sttProvider, sttModel,
              translationModel, ttsProvider, ttsModel, voiceId, passThroughWhenPaused, monitor,
-             listenMode, alsoSpeakEnglish)
-        VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+             listenMode, alsoSpeakEnglish, sttLanguage)
+        VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
         ON CONFLICT(id) DO UPDATE SET
             enabled = excluded.enabled, mode = excluded.mode, level = excluded.level,
             inputDevice = excluded.inputDevice, outputDevice = excluded.outputDevice,
@@ -165,7 +188,8 @@ pub async fn save_speak_settings(pool: &SqlitePool, s: &SpeakSettings) -> Result
             translationModel = excluded.translationModel, ttsProvider = excluded.ttsProvider,
             ttsModel = excluded.ttsModel, voiceId = excluded.voiceId,
             passThroughWhenPaused = excluded.passThroughWhenPaused, monitor = excluded.monitor,
-            listenMode = excluded.listenMode, alsoSpeakEnglish = excluded.alsoSpeakEnglish
+            listenMode = excluded.listenMode, alsoSpeakEnglish = excluded.alsoSpeakEnglish,
+            sttLanguage = excluded.sttLanguage
         "#,
     )
     .bind(s.enabled as i64)
@@ -183,6 +207,7 @@ pub async fn save_speak_settings(pool: &SqlitePool, s: &SpeakSettings) -> Result
     .bind(s.monitor as i64)
     .bind(&s.listen_mode)
     .bind(s.also_speak_english as i64)
+    .bind(&s.stt_language)
     .execute(pool)
     .await
     .map_err(|e| e.to_string())?;
@@ -192,6 +217,7 @@ pub async fn save_speak_settings(pool: &SqlitePool, s: &SpeakSettings) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::transcription::engine_selection::TranscriptLanguage as L;
     use sqlx::sqlite::SqlitePoolOptions;
 
     async fn pool() -> sqlx::SqlitePool {
@@ -214,6 +240,7 @@ mod tests {
         assert_eq!(d.tts_provider, "elevenlabs");
         assert_eq!(d.tts_model, "eleven_flash_v2_5");
         assert_eq!(d.voice_id, "");
+        assert_eq!(d.stt_language, "ar", "the user's voice defaults to Arabic");
         assert_eq!(d, SpeakSettings::defaults());
 
         let s = SpeakSettings {
@@ -232,6 +259,19 @@ mod tests {
         let s2 = SpeakSettings { input_device: None, enabled: false, ..s };
         save_speak_settings(&pool, &s2).await.unwrap();
         assert_eq!(load_speak_settings(&pool).await.unwrap(), s2);
+    }
+
+    #[tokio::test]
+    async fn stt_language_round_trips_and_is_validated() {
+        let pool = pool().await;
+        for (code, lang) in [("ar-en", L::ArEn), ("en", L::En), ("ar", L::Ar)] {
+            let s = SpeakSettings { stt_language: code.into(), ..SpeakSettings::defaults() };
+            assert_eq!(s.stt_transcript_language(), lang);
+            save_speak_settings(&pool, &s).await.unwrap();
+            assert_eq!(load_speak_settings(&pool).await.unwrap().stt_language, code);
+        }
+        let bad = SpeakSettings { stt_language: "fr".into(), ..SpeakSettings::defaults() };
+        assert!(save_speak_settings(&pool, &bad).await.is_err());
     }
 
     #[tokio::test]
