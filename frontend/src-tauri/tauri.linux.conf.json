@@ -1,0 +1,8 @@
+{
+    "bundle": {
+        "externalBin": [
+            "binaries/llama-helper",
+            "binaries/meetily-ffmpeg"
+        ]
+    }
+}
