@@ -12,10 +12,13 @@ pub fn ensure_ffmpeg_binary() {
 
     println!("cargo:warning=🎬 Checking FFmpeg binary for target: {}", target);
 
+    // Must match the externalBin name in tauri.conf.json / tauri.linux.conf.json.
     let binary_name = if target.contains("windows") {
-        format!("meetily-ffmpeg-{}.exe", target)
-    } else {
+        format!("ffmpeg-{}.exe", target)
+    } else if target.contains("linux") {
         format!("meetily-ffmpeg-{}", target)
+    } else {
+        format!("ffmpeg-{}", target)
     };
 
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")

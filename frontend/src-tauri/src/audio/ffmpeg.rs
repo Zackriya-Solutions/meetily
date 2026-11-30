@@ -15,13 +15,13 @@ const EXECUTABLE_NAME: &str = "ffmpeg";
 #[cfg(windows)]
 const EXECUTABLE_NAME: &str = "ffmpeg.exe";
 
-// The bundled sidecar gets its own name so the Linux .deb does not claim
+// On Linux the bundled sidecar gets its own name so the .deb does not claim
 // /usr/bin/ffmpeg, which belongs to the distro ffmpeg package.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 const BUNDLED_EXECUTABLE_NAME: &str = "meetily-ffmpeg";
 
-#[cfg(windows)]
-const BUNDLED_EXECUTABLE_NAME: &str = "meetily-ffmpeg.exe";
+#[cfg(not(target_os = "linux"))]
+const BUNDLED_EXECUTABLE_NAME: &str = EXECUTABLE_NAME;
 
 static FFMPEG_PATH: Lazy<Option<PathBuf>> = Lazy::new(find_ffmpeg_path_internal);
 

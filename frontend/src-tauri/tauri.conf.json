@@ -110,7 +110,7 @@
         ],
         "externalBin": [
             "binaries/llama-helper",
-            "binaries/meetily-ffmpeg"
+            "binaries/ffmpeg"
         ],
         "linux": {
             "deb": {
