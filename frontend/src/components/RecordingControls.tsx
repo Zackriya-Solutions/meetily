@@ -16,7 +16,6 @@ import type { TranscriptionErrorPayload } from '@/services/transcriptService';
 
 interface RecordingControlsProps {
   isRecording: boolean;
-  barHeights: string[];
   onRecordingStop: (callApi?: boolean) => void;
   onRecordingStart: () => void;
   onTranscriptReceived: (summary: SummaryResponse) => void;
@@ -33,7 +32,6 @@ interface RecordingControlsProps {
 
 export const RecordingControls: React.FC<RecordingControlsProps> = ({
   isRecording,
-  barHeights,
   onRecordingStop,
   onRecordingStart,
   onTranscriptReceived,
@@ -468,15 +466,23 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                     </>
                   )}
 
-                  <div className="flex items-center space-x-1 mx-4">
-                    {barHeights.map((height, index) => (
+                  {/*
+                    Decorative recording-activity indicator (CSS-animated, not real audio).
+                    A real level meter requires wiring the backend AudioLevelMonitor into the
+                    recording pipeline and emitting `audio-levels` during a session; today the
+                    only live emitter is the preview-only simple_level_monitor. Tracked separately.
+                  */}
+                  <div className="flex items-end space-x-1 mx-4 h-6" aria-hidden="true">
+                    {[0, 1, 2].map((index) => (
                       <div
                         key={index}
-                        className={`w-1 rounded-full transition-all duration-200 ${isPaused ? 'bg-orange-500' : 'bg-red-500'
-                          }`}
+                        className={`w-1 rounded-full ${isPaused ? 'bg-orange-500' : 'bg-red-500'} ${
+                          isRecording && !isPaused ? 'meetily-eq-bar' : ''
+                        }`}
                         style={{
-                          height: isRecording && !isPaused ? height : '4px',
+                          height: isRecording && !isPaused ? undefined : '4px',
                           opacity: isPaused ? 0.6 : 1,
+                          animationDelay: `${index * 150}ms`,
                         }}
                       />
                     ))}

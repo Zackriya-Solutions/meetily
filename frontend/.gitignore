@@ -36,6 +36,16 @@ whisper-server-package/
 .DS_Store
 *.pem
 
+# build tooling binaries (download during setup, never commit)
+vs_buildtools.exe
+*.exe
+
+# backup / superseded source files
+*.backup
+*_backup.*
+*_old.*
+*-old.*
+
 # debug
 npm-debug.log*
 yarn-debug.log*
