@@ -445,7 +445,7 @@ jobs:
           args: ${{ matrix.args }} ${{ steps.build-features.outputs.features }} ${{ steps.windows-portability.outputs.args }}
 
       # Linux post-build processing
-      - name: Remove libwayland-client.so from AppImage
+      - name: Post-process Linux AppImage
         if: contains(matrix.platform, 'ubuntu-24.04')
         run: |
           APPIMAGE_PATH=$(find target/x86_64-unknown-linux-gnu/release/bundle/appimage -name "*.AppImage" | head -1)
@@ -456,6 +456,7 @@ jobs:
             APPIMAGE_NAME=$(basename "$APPIMAGE_PATH")
             "./$APPIMAGE_NAME" --appimage-extract
             find squashfs-root -name "libwayland-client.so*" -type f -delete
+            bash "$GITHUB_WORKSPACE/.github/privatize-appimage-libsystemd.sh" squashfs-root
             # AppImageKit's runtime dlopens libfuse.so.2, which stock Ubuntu 22.04+ lacks; the type2 runtime is static.
             wget -q https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
             wget -q https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
