@@ -660,7 +660,7 @@ pub async fn api_get_transcript_config<R: Runtime>(
             log_info!("No transcript config found, returning default.");
             Ok(Some(TranscriptConfig {
                 provider: "parakeet".to_string(),
-                model: crate::config::DEFAULT_PARAKEET_MODEL.to_string(),
+                model: crate::parakeet_engine::commands::default_parakeet_model().await.to_owned(),
                 api_key: None,
             }))
         }
@@ -687,7 +687,7 @@ pub async fn api_save_transcript_config<R: Runtime>(
     );
     let pool = state.db_manager.pool();
 
-    if let Err(e) = SettingsRepository::save_transcript_config(pool, &provider, &model).await {
+    if let Err(e) = SettingsRepository::save_transcript_config(pool, &provider, &model, true).await {
         log_error!("Failed to save transcript config: {}", e);
         return Err(e.to_string());
     }

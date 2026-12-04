@@ -400,6 +400,12 @@ jobs:
           key: ${{ runner.os }}-onnxruntime-${{ matrix.target }}-${{ hashFiles('frontend/src-tauri/build/onnxruntime.rs') }}
 
 
+      - name: Package Parakeet MLX
+        if: matrix.target == 'aarch64-apple-darwin'
+        uses: ./.github/actions/build-parakeet-mlx
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ github.event.inputs.sign-build == 'true' && env.CERT_ID || '' }}
+
       # Build step (with code signing)
       - name: Build Tauri app (with code signing)
         if: github.event.inputs.sign-build == 'true'
@@ -424,7 +430,7 @@ jobs:
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
         with:
           projectPath: frontend
-          args: ${{ matrix.args }} ${{ steps.build-features.outputs.features }} ${{ steps.windows-portability.outputs.args }}
+          args: ${{ matrix.args }} ${{ matrix.target == 'aarch64-apple-darwin' && '--config src-tauri/tauri.parakeet-mlx.conf.json' || '' }} ${{ steps.build-features.outputs.features }} ${{ steps.windows-portability.outputs.args }}
 
       # Build step (without code signing - updater signing only)
       - name: Build Tauri app (unsigned)
@@ -442,7 +448,7 @@ jobs:
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
         with:
           projectPath: frontend
-          args: ${{ matrix.args }} ${{ steps.build-features.outputs.features }} ${{ steps.windows-portability.outputs.args }}
+          args: ${{ matrix.args }} ${{ matrix.target == 'aarch64-apple-darwin' && '--config src-tauri/tauri.parakeet-mlx.conf.json' || '' }} ${{ steps.build-features.outputs.features }} ${{ steps.windows-portability.outputs.args }}
 
       # Linux post-build processing
       - name: Remove libwayland-client.so from AppImage

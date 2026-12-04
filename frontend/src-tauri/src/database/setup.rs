@@ -1,7 +1,8 @@
 use log::info;
 use tauri::{AppHandle, Emitter, Manager};
 
-use super::manager::DatabaseManager;
+use super::{manager::DatabaseManager, repositories::setting::SettingsRepository};
+use crate::parakeet_engine::commands::default_parakeet_model;
 use crate::state::AppState;
 
 /// Initialize database on app startup
@@ -29,6 +30,15 @@ pub async fn initialize_database_on_startup(app: &AppHandle) -> Result<(), Strin
         let db_manager = DatabaseManager::new_from_app_handle(app)
             .await
             .map_err(|e| format!("Failed to initialize database manager: {}", e))?;
+
+        if let Err(error) = SettingsRepository::upgrade_legacy_lightning_default(
+            db_manager.pool(),
+            default_parakeet_model().await,
+        )
+        .await
+        {
+            log::warn!("Could not apply the recommended transcription model: {error}");
+        }
 
         app.manage(AppState { db_manager });
         info!("Database initialized successfully");
