@@ -182,9 +182,10 @@ pub async fn complete_onboarding<R: Runtime>(
         parakeet_engine::{commands, ModelStatus as ParakeetStatus, PARAKEET_MLX_MODEL_NAME},
     };
 
-    let transcription_model = transcription_model
-        .as_deref()
-        .unwrap_or(DEFAULT_PARAKEET_MODEL);
+    let transcription_model = match transcription_model.as_deref() {
+        Some(model) => model,
+        None => commands::default_parakeet_model().await,
+    };
     if !matches!(transcription_model, DEFAULT_PARAKEET_MODEL | PARAKEET_MLX_MODEL_NAME) {
         return Err("Invalid onboarding transcription model.".into());
     }

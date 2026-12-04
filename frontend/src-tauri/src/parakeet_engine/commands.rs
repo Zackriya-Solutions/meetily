@@ -64,6 +64,17 @@ pub async fn parakeet_init() -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) async fn default_parakeet_model() -> &'static str {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if parakeet_init().await.is_ok() {
+        let engine = PARAKEET_ENGINE.lock().unwrap().clone();
+        if engine.is_some_and(|engine| engine.mlx_model_is_ready()) {
+            return PARAKEET_MLX_MODEL_NAME;
+        }
+    }
+    crate::config::DEFAULT_PARAKEET_MODEL
+}
+
 #[command]
 pub async fn parakeet_get_available_models<R: Runtime>(
     app: AppHandle<R>,

@@ -1,0 +1,18 @@
+name: Package Parakeet MLX
+description: Build the local Parakeet decoder on an Apple Silicon runner
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - shell: bash
+      run: |
+        set -euo pipefail
+        venv=$(mktemp -d "$RUNNER_TEMP/meetily-parakeet-mlx.XXXXXX")
+        trap 'rm -rf "$venv"' EXIT
+        python -m venv "$venv"
+        "$venv/bin/python" -m pip install \
+          mlx==0.32.4 parakeet-mlx==0.7.0 librosa==1.0.1 numpy==2.5.5 pyinstaller==6.20.0
+        scripts/parakeet-mlx/build.sh "$venv/bin/python"
+        test -x frontend/src-tauri/binaries/parakeet-mlx/parakeet-mlx

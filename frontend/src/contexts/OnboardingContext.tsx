@@ -6,7 +6,7 @@ import { listen } from '@tauri-apps/api/event';
 import type { PermissionStatus, OnboardingPermissions } from '@/types/onboarding';
 import { resolveOnboardingSummaryModelStatus } from '@/lib/onboarding-summary-model';
 import { DEFAULT_PARAKEET_MODEL } from '@/constants/modelDefaults';
-import { PARAKEET_MLX_MODEL, ParakeetAPI, type ParakeetDownloadProgressEvent, type ParakeetModelInfo } from '@/lib/parakeet';
+import { PARAKEET_MLX_MODEL, ParakeetAPI, preferredParakeetModel, type ParakeetDownloadProgressEvent, type ParakeetModelInfo } from '@/lib/parakeet';
 
 interface OnboardingStatus {
   version: string;
@@ -383,7 +383,10 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
         // Check if any downloads are active to restore isBackgroundDownloading state
         await checkActiveDownloads();
       } else {
-        await Promise.all([loadTranscriptionModels(), initializeSummaryModelSelection()]);
+        const [models] = await Promise.all([loadTranscriptionModels(), initializeSummaryModelSelection()]);
+        const preferred = preferredParakeetModel(models);
+        setSelectedTranscriptionModel(preferred);
+        setParakeetDownloaded(models.some(model => model.name === preferred && model.status === 'Available'));
       }
       setStatusLoaded(true);
     } catch (error) {
@@ -397,9 +400,8 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
     let selectedSummaryModel = '';
 
     const models = await loadTranscriptionModels();
-    const savedModel = savedStatus.model_status.selected_transcription_model || DEFAULT_PARAKEET_MODEL;
-    const selected = models.find(model => model.name === savedModel);
-    const selectedTranscriptionModel = selected?.name ?? DEFAULT_PARAKEET_MODEL;
+    const selectedTranscriptionModel = preferredParakeetModel(models, savedStatus.model_status.selected_transcription_model);
+    const selected = models.find(model => model.name === selectedTranscriptionModel);
     const parakeetDownloaded = selected?.status === 'Available';
 
     // Verify the selected/recommended Summary model exists on disk.

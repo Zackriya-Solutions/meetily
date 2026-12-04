@@ -12,7 +12,8 @@ import {
   ParakeetModelInfo,
   formatFileSize,
   getModelDisplayInfo,
-  getModelDisplayName
+  getModelDisplayName,
+  preferredParakeetModel
 } from '../lib/parakeet';
 
 interface ParakeetModelManagerProps {
@@ -404,9 +405,7 @@ export function ParakeetModelManager({
     );
   }
 
-  const recommendedModel = models.some(model => model.name === PARAKEET_MLX_MODEL)
-    ? PARAKEET_MLX_MODEL
-    : DEFAULT_PARAKEET_MODEL;
+  const recommendedModel = preferredParakeetModel(models);
 
   return (
     <div className="space-y-3">

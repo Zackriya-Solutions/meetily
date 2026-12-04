@@ -353,6 +353,13 @@ impl ParakeetEngine {
         self.model_lifecycle_test_hook.lock().await.clone()
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn mlx_model_is_ready(&self) -> bool {
+        self.mlx_helper.is_some() && find_model_spec(PARAKEET_MLX_MODEL_NAME).is_some_and(|spec| {
+            Self::validate_model_directory(&self.models_dir.join(spec.name), spec.artifacts).is_ok()
+        })
+    }
+
     /// Discover available Parakeet models.
     pub async fn discover_models(&self) -> Result<Vec<ModelInfo>> {
         let mut models = self.discover_models_from_specs(PARAKEET_MODEL_SPECS).await?;

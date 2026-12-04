@@ -660,7 +660,7 @@ pub async fn api_get_transcript_config<R: Runtime>(
             log_info!("No transcript config found, returning default.");
             Ok(Some(TranscriptConfig {
                 provider: "parakeet".to_string(),
-                model: crate::config::DEFAULT_PARAKEET_MODEL.to_string(),
+                model: crate::parakeet_engine::commands::default_parakeet_model().await.to_owned(),
                 api_key: None,
             }))
         }

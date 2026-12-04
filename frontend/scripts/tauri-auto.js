@@ -49,6 +49,10 @@ if (platform === 'linux' && feature === 'cuda') {
 
 // Build the tauri command
 let tauriCmd = `tauri ${command}`;
+if (platform === 'darwin' && process.arch === 'arm64' &&
+    fs.existsSync(path.join(__dirname, '../src-tauri/binaries/parakeet-mlx/parakeet-mlx'))) {
+  tauriCmd += ' --config src-tauri/tauri.parakeet-mlx.conf.json';
+}
 if (feature && feature !== 'none') {
   tauriCmd += ` -- --features ${feature}`;
   console.log(`🚀 Running: tauri ${command} with features: ${feature}`);

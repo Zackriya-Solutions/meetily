@@ -11,9 +11,9 @@ cd frontend
 pnpm tauri build --target aarch64-apple-darwin --config src-tauri/tauri.parakeet-mlx.conf.json
 ```
 
-The **Build and Test - macOS** workflow includes the helper by default. It can also build without it.
+Apple Silicon release and test builds include the helper. The **Build and Test - macOS** workflow can also build without it. For a signed local build, set `APPLE_SIGNING_IDENTITY` when freezing the helper.
 
-For a signed build, set `APPLE_SIGNING_IDENTITY` when freezing the helper. The helper ships with its own runtime. Choose **Lightning (MLX)** during setup or download and select it in **Settings → Transcription**. Setup downloads only the transcription model you choose.
+Setup defaults to **Lightning (MLX)** when the helper is bundled and downloads only the selected transcription model. Existing selections are kept. You can switch in **Settings → Transcription**.
 
 With **Lightning (MLX)** selected, Meetily uses the same local MLX model for live captions and the final transcript. Live captions show a draft during speech and settle at a pause or after a bounded window. After recording stops, Meetily processes saved audio in 24-second regions with three seconds of context on both sides. If the final pass fails, Meetily keeps the settled live transcript.
 
