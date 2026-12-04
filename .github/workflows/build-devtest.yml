@@ -397,7 +397,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: frontend/src-tauri/binaries/onnxruntime
-          key: ${{ runner.os }}-onnxruntime-${{ matrix.target }}-${{ hashFiles('frontend/src-tauri/build/onnxruntime.rs') }}
+          key: ${{ runner.os }}-onnxruntime-${{ matrix.target }}-${{ hashFiles('frontend/src-tauri/build_support/onnxruntime.rs') }}
 
 
       # Build step (with code signing)

@@ -536,8 +536,18 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     }
     // Set up error callback
     let app_for_error = app.clone();
-    manager.set_error_callback(move |error| {
-        let _ = app_for_error.emit("recording-error", error.user_message());
+    manager.set_error_callback(move |error, session_stopped| {
+        // A1: `fatal` tells the frontend the audio layer stopped capture by
+        // itself; it must finalize through `stop_recording` (as for a fatal
+        // transcription error, #782). Not called from here: this runs on the
+        // cpal callback thread, and stop waits for those streams to close.
+        let _ = app_for_error.emit(
+            "recording-error",
+            serde_json::json!({
+                "message": error.user_message(),
+                "fatal": session_stopped,
+            }),
+        );
         #[cfg(target_os = "linux")]
         let _ = app_for_error.emit("linux-audio-notice", serde_json::json!({"error": true, "message": error.user_message()}));
     });
@@ -750,8 +760,18 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     }
     // Set up error callback
     let app_for_error = app.clone();
-    manager.set_error_callback(move |error| {
-        let _ = app_for_error.emit("recording-error", error.user_message());
+    manager.set_error_callback(move |error, session_stopped| {
+        // A1: `fatal` tells the frontend the audio layer stopped capture by
+        // itself; it must finalize through `stop_recording` (as for a fatal
+        // transcription error, #782). Not called from here: this runs on the
+        // cpal callback thread, and stop waits for those streams to close.
+        let _ = app_for_error.emit(
+            "recording-error",
+            serde_json::json!({
+                "message": error.user_message(),
+                "fatal": session_stopped,
+            }),
+        );
         #[cfg(target_os = "linux")]
         let _ = app_for_error.emit("linux-audio-notice", serde_json::json!({"error": true, "message": error.user_message()}));
     });

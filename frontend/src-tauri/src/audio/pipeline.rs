@@ -840,9 +840,10 @@ impl AudioCapture {
         //     }
         // }
 
-        // Use global recording timestamp for proper synchronization
+        // Recording-relative timestamp on the same clock as the saved audio
+        // (pauses excluded, MT-3), so transcript times match playback.
         #[cfg(not(target_os = "linux"))]
-        let timestamp = timestamp.unwrap_or_else(|| self.state.get_recording_duration().unwrap_or(0.0));
+        let timestamp = timestamp.unwrap_or_else(|| self.state.audio_timestamp());
         #[cfg(target_os = "linux")]
         let timestamp = timestamp.unwrap_or_else(|| {
             // ALSA callback jitter must not become gaps in its single-role recording.

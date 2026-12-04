@@ -395,32 +395,34 @@ fn get_transcription_status() -> TranscriptionStatus {
     }
 }
 
+/// Audio formats the (currently unused) `useAudioPlayer` hook may read.
+const READABLE_AUDIO_EXTENSIONS: &[&str] = &["mp4", "m4a", "wav", "mp3", "ogg", "webm", "flac", "aac"];
+
+/// Reads an audio file for in-app playback.
+///
+/// MT-5: this IPC command used to read *any* path (for example SSH keys or the
+/// app database) for any script running in the webview. It is now limited to
+/// regular files with an audio extension. `save_transcript`, which wrote any
+/// content to any path and had no caller, was removed.
 #[tauri::command]
 fn read_audio_file(file_path: String) -> Result<Vec<u8>, String> {
-    match std::fs::read(&file_path) {
+    let path = std::path::Path::new(&file_path);
+    let ext_ok = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| READABLE_AUDIO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false);
+    if !ext_ok {
+        return Err("Failed to read audio file: not a supported audio file".to_string());
+    }
+    let meta = std::fs::metadata(path).map_err(|e| format!("Failed to read audio file: {}", e))?;
+    if !meta.is_file() {
+        return Err("Failed to read audio file: not a regular file".to_string());
+    }
+    match std::fs::read(path) {
         Ok(data) => Ok(data),
         Err(e) => Err(format!("Failed to read audio file: {}", e)),
     }
-}
-
-#[tauri::command]
-async fn save_transcript(file_path: String, content: String) -> Result<(), String> {
-    log_info!("Saving transcript");
-
-    // Ensure parent directory exists
-    if let Some(parent) = std::path::Path::new(&file_path).parent() {
-        if !parent.exists() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create directory: {}", e))?;
-        }
-    }
-
-    // Write content to file
-    std::fs::write(&file_path, content)
-        .map_err(|e| format!("Failed to write transcript: {}", e))?;
-
-    log_info!("Transcript saved successfully");
-    Ok(())
 }
 
 // Audio level monitoring commands
@@ -735,7 +737,6 @@ pub fn run() {
             is_recording,
             get_transcription_status,
             read_audio_file,
-            save_transcript,
             doodle::doodle_sync,
             analytics::commands::init_analytics,
             analytics::commands::disable_analytics,
@@ -1045,5 +1046,29 @@ mod tests {
         .unwrap();
 
         assert_eq!(logger, ("stream", false));
+    }
+}
+
+#[cfg(test)]
+mod read_audio_file_tests {
+    use super::read_audio_file;
+
+    #[test]
+    fn reads_audio_and_rejects_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("Brayden's sync.WAV");
+        std::fs::write(&wav, b"RIFF").unwrap();
+        assert_eq!(read_audio_file(wav.to_string_lossy().into()).unwrap(), b"RIFF");
+
+        let key = dir.path().join("id_ed25519");
+        std::fs::write(&key, b"secret").unwrap();
+        assert!(read_audio_file(key.to_string_lossy().into()).is_err());
+        let db = dir.path().join("meeting_minutes.sqlite");
+        std::fs::write(&db, b"db").unwrap();
+        assert!(read_audio_file(db.to_string_lossy().into()).is_err());
+
+        let fake_dir = dir.path().join("folder.mp4");
+        std::fs::create_dir(&fake_dir).unwrap();
+        assert!(read_audio_file(fake_dir.to_string_lossy().into()).is_err());
     }
 }

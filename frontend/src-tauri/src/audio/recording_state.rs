@@ -89,6 +89,18 @@ impl AudioError {
     }
 }
 
+/// Lock a mutex, recovering from poisoning instead of panicking (MT-4).
+/// Duration getters run in audio callbacks, where a panic would kill capture.
+fn lock_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            mutex.clear_poison();
+            poisoned.into_inner()
+        }
+    }
+}
+
 /// Recording statistics
 #[derive(Debug, Default)]
 pub struct RecordingStats {
@@ -119,7 +131,9 @@ pub struct RecordingState {
     error_count: AtomicU32,
     recoverable_error_count: AtomicU32,
     last_error: Mutex<Option<AudioError>>,
-    error_callback: Mutex<Option<Box<dyn Fn(&AudioError) + Send + Sync>>>,
+    /// Called for every reported error. The `bool` is `true` exactly once per
+    /// session: for the report that made this state stop itself (A1).
+    error_callback: Mutex<Option<Box<dyn Fn(&AudioError, bool) + Send + Sync>>>,
 
     // Statistics
     stats: Mutex<RecordingStats>,
@@ -266,23 +280,35 @@ impl RecordingState {
     }
 
     // Error handling
+    /// `callback(error, session_stopped)`: `session_stopped` is `true` only
+    /// for the report that stopped the session (see [`Self::report_error`]).
+    /// The command layer must then run the normal native stop, because this
+    /// state cannot release the cpal streams or clear `IS_RECORDING` itself.
     pub fn set_error_callback<F>(&self, callback: F)
     where
-        F: Fn(&AudioError) + Send + Sync + 'static,
+        F: Fn(&AudioError, bool) + Send + Sync + 'static,
     {
         *self.error_callback.lock().unwrap() = Some(Box::new(callback));
     }
 
+    /// Count an audio error and decide whether the session must stop.
+    ///
+    /// Stops on any non-recoverable error, on the 10th recoverable error, or
+    /// on the 15th error overall. All three checks run *before* the callback,
+    /// so the callback always learns about the stop (previously the
+    /// 15-error stop ran after it). Only the report that flips `is_recording`
+    /// from true to false passes `session_stopped = true`, even when the mic
+    /// and system callbacks report at the same time.
     pub fn report_error(&self, error: AudioError) {
         #[cfg(target_os = "linux")]
         let supervisor_managed = matches!(&error, AudioError::LinuxCapture(_));
         #[cfg(not(target_os = "linux"))]
         let supervisor_managed = false;
 
-        let count = if supervisor_managed {
+        let mut should_stop = false;
+        if supervisor_managed {
             // Native recovery and total-loss shutdown belong to the Linux supervisor.
             log::warn!("Supervisor-managed audio error: {:?}", error);
-            0
         } else {
             let count = self.error_count.fetch_add(1, Ordering::SeqCst) + 1;
 
@@ -294,27 +320,31 @@ impl RecordingState {
                 // Allow more recoverable errors before stopping
                 if recoverable_count >= 10 {
                     log::error!("Too many recoverable errors ({}), stopping recording", recoverable_count);
-                    self.stop_recording();
+                    should_stop = true;
                 }
             } else {
                 log::error!("Non-recoverable audio error: {:?}", error);
                 // Stop immediately for non-recoverable errors
-                self.stop_recording();
+                should_stop = true;
             }
-            count
-        };
+
+            // Fallback: stop recording after too many total errors
+            if count >= 15 {
+                log::error!("Too many total audio errors ({}), stopping recording", count);
+                should_stop = true;
+            }
+        }
+
+        let session_stopped = should_stop && self.is_recording.swap(false, Ordering::SeqCst);
+        if should_stop {
+            self.stop_recording();
+        }
 
         *self.last_error.lock().unwrap() = Some(error.clone());
 
         // Call error callback if set
-        if let Some(callback) = self.error_callback.lock().unwrap().as_ref() {
-            callback(&error);
-        }
-
-        // Fallback: stop recording after too many total errors
-        if count >= 15 {
-            log::error!("Too many total audio errors ({}), stopping recording", count);
-            self.stop_recording();
+        if let Some(callback) = lock_mutex(&self.error_callback).as_ref() {
+            callback(&error, session_stopped);
         }
     }
 
@@ -344,20 +374,17 @@ impl RecordingState {
     }
 
     pub fn get_recording_duration(&self) -> Option<f64> {
-        self.recording_start
-            .lock()
-            .unwrap()
-            .map(|start| start.elapsed().as_secs_f64())
+        // lock_mutex, not lock().unwrap(): this runs in the cpal callback for
+        // every buffer, and a poisoned mutex must not panic it (MT-4).
+        lock_mutex(&self.recording_start).map(|start| start.elapsed().as_secs_f64())
     }
 
     pub fn get_active_recording_duration(&self) -> Option<f64> {
-        self.recording_start.lock().unwrap().map(|start| {
+        lock_mutex(&self.recording_start).map(|start| {
             let total_duration = start.elapsed().as_secs_f64();
             let pause_duration = self.get_total_pause_duration();
             let current_pause = if self.is_paused() {
-                self.pause_start
-                    .lock()
-                    .unwrap()
+                lock_mutex(&self.pause_start)
                     .map(|p| p.elapsed().as_secs_f64())
                     .unwrap_or(0.0)
             } else {
@@ -367,16 +394,24 @@ impl RecordingState {
         })
     }
 
+    /// Timestamp for a captured audio chunk, in seconds of *recorded* audio.
+    ///
+    /// Paused audio is discarded (`send_audio_chunk`), so the saved file and
+    /// the saved duration (`get_active_recording_duration`) exclude pauses.
+    /// Transcript `audio_start_time`/`audio_end_time` come from this value and
+    /// must use the same clock, or every segment after a pause points past the
+    /// matching audio by the total pause length (MT-3).
+    pub fn audio_timestamp(&self) -> f64 {
+        self.get_active_recording_duration().unwrap_or(0.0).max(0.0)
+    }
+
     pub fn get_total_pause_duration(&self) -> f64 {
         self.total_pause_duration.lock().unwrap().as_secs_f64()
     }
 
     pub fn get_current_pause_duration(&self) -> Option<f64> {
         if self.is_paused() {
-            self.pause_start
-                .lock()
-                .unwrap()
-                .map(|start| start.elapsed().as_secs_f64())
+            lock_mutex(&self.pause_start).map(|start| start.elapsed().as_secs_f64())
         } else {
             None
         }
@@ -463,7 +498,7 @@ mod linux_capture_error_tests {
         state.start_recording().unwrap();
         let callbacks = Arc::new(AtomicU32::new(0));
         let callback_count = callbacks.clone();
-        state.set_error_callback(move |error| {
+        state.set_error_callback(move |error, _| {
             assert!(matches!(error, AudioError::LinuxCapture(_)));
             callback_count.fetch_add(1, Ordering::SeqCst);
         });
@@ -494,7 +529,7 @@ mod linux_capture_error_tests {
         state.start_recording().unwrap();
         let callbacks = Arc::new(AtomicU32::new(0));
         let callback_count = callbacks.clone();
-        state.set_error_callback(move |_| {
+        state.set_error_callback(move |_, _| {
             callback_count.fetch_add(1, Ordering::SeqCst);
         });
 
@@ -529,5 +564,89 @@ mod linux_capture_error_tests {
             receiver.try_recv(),
             Err(mpsc::error::TryRecvError::Disconnected)
         ));
+    }
+}
+
+#[cfg(test)]
+mod error_and_clock_tests {
+    use super::*;
+
+    fn poison(mutex: &Mutex<impl Send>) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = mutex.lock().unwrap();
+            panic!("test poison");
+        }));
+        assert!(mutex.is_poisoned());
+    }
+
+    fn recorder(state: &RecordingState) -> Arc<Mutex<Vec<bool>>> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        state.set_error_callback(move |_e, stopped| lock_mutex(&sink).push(stopped));
+        seen
+    }
+
+    #[test]
+    fn non_recoverable_error_reports_self_stop_once() {
+        let state = RecordingState::new();
+        state.start_recording().unwrap();
+        let seen = recorder(&state);
+        state.report_error(AudioError::PermissionDenied);
+        state.report_error(AudioError::ChannelClosed);
+        assert!(!state.is_recording());
+        assert_eq!(*lock_mutex(&seen), vec![true, false]);
+    }
+
+    #[test]
+    fn tenth_recoverable_error_reports_self_stop() {
+        let state = RecordingState::new();
+        state.start_recording().unwrap();
+        let seen = recorder(&state);
+        for _ in 0..10 {
+            state.report_error(AudioError::DeviceDisconnected);
+        }
+        assert!(!state.is_recording());
+        let seen = lock_mutex(&seen).clone();
+        assert_eq!(seen.len(), 10);
+        assert_eq!(seen.iter().filter(|s| **s).count(), 1);
+        assert!(seen[9]);
+    }
+
+    #[test]
+    fn error_after_normal_stop_is_not_a_self_stop() {
+        let state = RecordingState::new();
+        state.start_recording().unwrap();
+        let seen = recorder(&state);
+        state.stop_recording();
+        state.report_error(AudioError::ChannelClosed);
+        assert_eq!(*lock_mutex(&seen), vec![false]);
+    }
+
+    #[test]
+    fn audio_timestamp_excludes_pauses() {
+        let state = RecordingState::new();
+        state.start_recording().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        state.pause_recording().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        state.resume_recording().unwrap();
+        let wall = state.get_recording_duration().unwrap();
+        let audio = state.audio_timestamp();
+        assert!(wall >= 0.23, "wall clock {wall}");
+        assert!(audio < wall - 0.19, "audio {audio} should exclude the 200 ms pause (wall {wall})");
+        assert!(audio >= 0.03, "audio {audio}");
+    }
+
+    #[test]
+    fn duration_getters_survive_poisoned_mutexes() {
+        let state = RecordingState::new();
+        state.start_recording().unwrap();
+        state.pause_recording().unwrap();
+        poison(&state.recording_start);
+        poison(&state.pause_start);
+        assert!(state.get_recording_duration().is_some());
+        assert!(state.get_active_recording_duration().is_some());
+        assert!(state.get_current_pause_duration().is_some());
+        let _ = state.audio_timestamp();
     }
 }

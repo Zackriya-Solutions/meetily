@@ -1026,7 +1026,7 @@ mod linux_startup_tests {
     fn counting_callback(state: &RecordingState) -> Arc<std::sync::atomic::AtomicUsize> {
         let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let callback_count = count.clone();
-        state.set_error_callback(move |_| {
+        state.set_error_callback(move |_, _| {
             callback_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         });
         count
@@ -1037,7 +1037,7 @@ mod linux_startup_tests {
         let state = RecordingState::new();
         let messages = Arc::new(std::sync::Mutex::new(Vec::new()));
         let captured = messages.clone();
-        state.set_error_callback(move |error| captured.lock().unwrap().push(error.user_message().to_string()));
+        state.set_error_callback(move |error, _| captured.lock().unwrap().push(error.user_message().to_string()));
         start_with_failing_system(&mut AudioStreamManager::new(state.clone())).await;
         let messages = messages.lock().unwrap();
         assert_eq!(messages.len(), 1);

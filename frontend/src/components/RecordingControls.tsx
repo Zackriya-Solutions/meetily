@@ -14,6 +14,13 @@ import Analytics from '@/lib/analytics';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import type { TranscriptionErrorPayload } from '@/services/transcriptService';
 
+/** Payload of the native `recording-error` event (A1). */
+interface RecordingErrorPayload {
+  message: string;
+  /** True once per session: the audio layer stopped capture by itself. */
+  fatal: boolean;
+}
+
 interface RecordingControlsProps {
   isRecording: boolean;
   barHeights: string[];
@@ -193,6 +200,12 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
     }
   }, [onRecordingStop, onStopInitiated]);
 
+  // Lets the long-lived event listeners below call the latest stop action.
+  const stopRecordingActionRef = useRef(stopRecordingAction);
+  useEffect(() => {
+    stopRecordingActionRef.current = stopRecordingAction;
+  }, [stopRecordingAction]);
+
   const handleStopRecording = useCallback(async () => {
     console.log('handleStopRecording called - isRecording:', isRecording, 'isStarting:', isStarting, 'isStopping:', isStopping, 'isStartingRecording:', isStartingRecording);
     if (!isRecording || isStarting || isStopping || isGloballyStopping || isStartingRecording) {
@@ -254,6 +267,25 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
     console.log('Setting up recording event listeners');
     let unsubscribes: (() => void)[] = [];
 
+    // A1: audio self-stop. If native recording is already inactive, another
+    // stop (UI/tray) owns finalization, so do nothing. Otherwise stop the
+    // same way the Stop button does (handleStopRecording).
+    const stopAfterFatalError = async (reason: string) => {
+      let nativeRecording = true;
+      try {
+        nativeRecording = await invoke<boolean>('is_recording');
+      } catch (e) {
+        console.error('is_recording check failed; attempting native stop anyway:', e);
+      }
+      if (!nativeRecording) {
+        console.log(`${reason} after native stop already completed - nothing to stop`);
+        return;
+      }
+      console.log(`${reason} - stopping native recording before post-stop processing`);
+      setIsStopping(true);
+      await stopRecordingActionRef.current();
+    };
+
     const setupListeners = async () => {
       try {
         // Transcript error listener - handles both regular and actionable errors
@@ -304,6 +336,21 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
           // For regular errors, they are handled by useModalState global listener which shows a toast
         });
 
+        // A1: the native audio layer stopped capture by itself (non-recoverable
+        // device error, or too many errors). Native capture and IS_RECORDING
+        // are still up, so finalize through the normal stop path.
+        const recordingErrorUnsubscribe = await listen<RecordingErrorPayload>('recording-error', (event) => {
+          console.error('recording-error event received:', event.payload);
+          if (event.payload?.fatal !== true) {
+            return;
+          }
+          setDeviceError({
+            title: 'Recording stopped',
+            message: `${event.payload.message}. Meetily stopped the recording and is saving what was captured.`,
+          });
+          void stopAfterFatalError('Audio capture stopped itself');
+        });
+
         // Pause/Resume events are now handled by RecordingStateContext
         // No need for duplicate listeners here
 
@@ -316,6 +363,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
         unsubscribes = [
           transcriptErrorUnsubscribe,
           transcriptionErrorUnsubscribe,
+          recordingErrorUnsubscribe,
           speechDetectedUnsubscribe
         ];
         console.log('Recording event listeners set up successfully');

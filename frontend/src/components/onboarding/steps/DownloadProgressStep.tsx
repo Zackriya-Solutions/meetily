@@ -9,6 +9,7 @@ import { toast } from 'sonner';
 import { motion, AnimatePresence } from 'framer-motion';
 import { getSummaryModelSizeLabel, getSummaryModelSizeMb } from '@/lib/onboarding-summary-model';
 import type { ParakeetDownloadProgressEvent } from '@/lib/parakeet';
+import { detectPlatformFromUserAgent } from '@/hooks/usePlatform';
 
 const PARAKEET_MODEL = 'parakeet-tdt-0.6b-v3-int8';
 
@@ -153,16 +154,7 @@ export function DownloadProgressStep() {
 
   // Detect platform on mount
   useEffect(() => {
-    const checkPlatform = async () => {
-      try {
-        const { platform } = await import('@tauri-apps/plugin-os');
-        setIsMac(platform() === 'macos');
-      } catch (e) {
-        setIsMac(navigator.userAgent.includes('Mac'));
-      }
-    };
-
-    checkPlatform();
+    setIsMac(detectPlatformFromUserAgent() === 'macos'); // F8: no plugin-os
   }, []);
 
   // Start the required transcription model immediately; summary readiness must not block it.

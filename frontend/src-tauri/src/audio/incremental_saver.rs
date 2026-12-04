@@ -164,7 +164,7 @@ impl IncrementalAudioSaver {
 
             // Use absolute path for FFmpeg (required for safe mode)
             let abs_path = checkpoint_path.canonicalize()?;
-            list_content.push_str(&format!("file '{}'\n", abs_path.display()));
+            list_content.push_str(&concat_list_line(&abs_path));
         }
 
         std::fs::write(&list_file, list_content)?;
@@ -224,6 +224,27 @@ impl IncrementalAudioSaver {
     }
 }
 
+/// One entry of an ffmpeg concat-demuxer list file.
+///
+/// ffmpeg parses the quoted file name itself: inside `'...'` everything is
+/// literal, so an apostrophe in the path must be written as `'\''` (close the
+/// quote, an escaped `'`, reopen). Without this, a meeting called
+/// "Brayden's sync" (or a recordings folder under a home such as
+/// `/Users/o'brien`) produces a list that ffmpeg cuts at the apostrophe, the
+/// merge fails, and neither `audio.mp4` nor checkpoint recovery can be built.
+fn concat_list_line(path: &std::path::Path) -> String {
+    format!("file '{}'\n", path.display().to_string().replace('\'', "'\\''"))
+}
+
+/// Number of a checkpoint file named `audio_chunk_<n>.mp4`, if it has one.
+fn checkpoint_index(path: &std::path::Path) -> Option<u64> {
+    path.file_stem()?
+        .to_str()?
+        .strip_prefix("audio_chunk_")?
+        .parse()
+        .ok()
+}
+
 /// Audio recovery status for transcript recovery feature
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioRecoveryStatus {
@@ -278,8 +299,13 @@ pub async fn recover_audio_from_checkpoints(
         });
     }
 
-    // Sort by filename (audio_chunk_000.mp4, audio_chunk_001.mp4, etc.)
-    checkpoint_files.sort_by_key(|entry| entry.path());
+    // Sort by checkpoint number, not by name: `{:03}` stops padding at 1000,
+    // so a name sort puts audio_chunk_1000.mp4 before audio_chunk_101.mp4
+    // (recordings longer than ~8.3 h would be recovered out of order).
+    checkpoint_files.sort_by_key(|entry| {
+        let path = entry.path();
+        (checkpoint_index(&path).unwrap_or(u64::MAX), path)
+    });
 
     let chunk_count = checkpoint_files.len() as u32;
     let estimated_duration = (chunk_count as f64) * 30.0; // 30 seconds per chunk
@@ -293,7 +319,7 @@ pub async fn recover_audio_from_checkpoints(
     for entry in &checkpoint_files {
         let path = entry.path().canonicalize()
             .map_err(|e| format!("Failed to canonicalize path: {}", e))?;
-        concat_content.push_str(&format!("file '{}'\n", path.display()));
+        concat_content.push_str(&concat_list_line(&path));
     }
 
     std::fs::write(&concat_file_path, concat_content)
@@ -309,12 +335,17 @@ pub async fn recover_audio_from_checkpoints(
         .ok_or_else(|| "FFmpeg not found. Please install FFmpeg to recover audio.".to_string())?;
     info!("FFmpeg selected for recovery");
 
+    let concat_file_arg = concat_file_path
+        .to_str()
+        .ok_or("Invalid checkpoint list path (not UTF-8)")?
+        .to_string();
+
     let mut command = std::process::Command::new(ffmpeg_path);
 
     command.args(&[
         "-f", "concat",
         "-safe", "0",
-        "-i", concat_file_path.to_str().unwrap(),
+        "-i", &concat_file_arg,
         "-c", "copy",
         "-y", // Overwrite if exists
         &output_path_str
@@ -451,6 +482,56 @@ mod tests {
         assert!(final_path.exists());
 
         // Verify checkpoints directory deleted
+        assert!(!meeting_folder.join(".checkpoints").exists());
+    }
+
+    #[test]
+    fn concat_list_line_escapes_apostrophes() {
+        let line = concat_list_line(std::path::Path::new(
+            "/rec/Brayden's sync_2026-11-26_10-00/.checkpoints/audio_chunk_000.mp4",
+        ));
+        assert_eq!(
+            line,
+            "file '/rec/Brayden'\\''s sync_2026-11-26_10-00/.checkpoints/audio_chunk_000.mp4'\n"
+        );
+        assert_eq!(
+            concat_list_line(std::path::Path::new("/rec/plain/audio_chunk_001.mp4")),
+            "file '/rec/plain/audio_chunk_001.mp4'\n"
+        );
+    }
+
+    #[test]
+    fn checkpoint_index_orders_past_999() {
+        let mut names = vec!["audio_chunk_1000.mp4", "audio_chunk_101.mp4", "audio_chunk_000.mp4"];
+        names.sort_by_key(|n| checkpoint_index(std::path::Path::new(n)).unwrap_or(u64::MAX));
+        assert_eq!(names, ["audio_chunk_000.mp4", "audio_chunk_101.mp4", "audio_chunk_1000.mp4"]);
+        assert_eq!(checkpoint_index(std::path::Path::new("concat_list.txt")), None);
+    }
+
+    /// End to end with the real ffmpeg: a meeting folder with an apostrophe
+    /// must finalize (this failed with "No such file or directory" before).
+    #[tokio::test]
+    async fn finalize_merges_when_folder_name_has_apostrophe() {
+        let temp_dir = tempdir().unwrap();
+        let meeting_folder = temp_dir.path().join("Brayden's sync_2026-11-26_10-00");
+        std::fs::create_dir_all(meeting_folder.join(".checkpoints")).unwrap();
+
+        let mut saver = IncrementalAudioSaver::new(meeting_folder.clone(), 48000).unwrap();
+        for i in 0..120 {
+            saver
+                .add_chunk(AudioChunk {
+                    data: vec![0.25f32; 24000],
+                    sample_rate: 48000,
+                    timestamp: i as f64 * 0.5,
+                    chunk_id: i as u64,
+                    device_type: DeviceType::Microphone,
+                })
+                .unwrap();
+        }
+        assert_eq!(saver.checkpoint_count, 2);
+
+        let final_path = saver.finalize().await.unwrap();
+        assert!(final_path.exists());
         assert!(!meeting_folder.join(".checkpoints").exists());
     }
 

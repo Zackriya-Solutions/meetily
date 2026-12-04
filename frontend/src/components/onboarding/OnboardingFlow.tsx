@@ -6,6 +6,7 @@ import {
   DownloadProgressStep,
   SetupOverviewStep,
 } from './steps';
+import { detectPlatformFromUserAgent } from '@/hooks/usePlatform';
 
 interface OnboardingFlowProps {
   onComplete: () => void;
@@ -17,18 +18,7 @@ export function OnboardingFlow({ onComplete }: OnboardingFlowProps) {
 
   useEffect(() => {
     // Check if running on macOS
-    const checkPlatform = async () => {
-      try {
-        // Dynamic import to avoid SSR issues if any
-        const { platform } = await import('@tauri-apps/plugin-os');
-        setIsMac(platform() === 'macos');
-      } catch (e) {
-        console.error('Failed to detect platform:', e);
-        // Fallback
-        setIsMac(navigator.userAgent.includes('Mac'));
-      }
-    };
-    checkPlatform();
+    setIsMac(detectPlatformFromUserAgent() === 'macos'); // F8: no plugin-os
   }, []);
 
   // 4-Step Onboarding Flow (System-Recommended Models):

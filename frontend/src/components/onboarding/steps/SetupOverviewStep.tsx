@@ -9,21 +9,14 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { detectPlatformFromUserAgent } from '@/hooks/usePlatform';
 
 export function SetupOverviewStep() {
   const { goNext } = useOnboarding();
   const [isMac, setIsMac] = useState(false);
 
   useEffect(() => {
-    const checkPlatform = async () => {
-      try {
-        const { platform } = await import('@tauri-apps/plugin-os');
-        setIsMac(platform() === 'macos');
-      } catch (e) {
-        setIsMac(navigator.userAgent.includes('Mac'));
-      }
-    };
-    checkPlatform();
+    setIsMac(detectPlatformFromUserAgent() === 'macos'); // F8: no plugin-os
   }, []);
 
   const steps = [

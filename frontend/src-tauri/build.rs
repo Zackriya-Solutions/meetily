@@ -1,6 +1,9 @@
-#[path = "build/ffmpeg.rs"]
+// Build-script helpers live in build_support/, not build/: folders named
+// `build` are wiped when the dev box is refreshed, which deleted these files
+// and broke every build (F9).
+#[path = "build_support/ffmpeg.rs"]
 mod ffmpeg;
-#[path = "build/onnxruntime.rs"]
+#[path = "build_support/onnxruntime.rs"]
 mod onnxruntime;
 
 fn main() {

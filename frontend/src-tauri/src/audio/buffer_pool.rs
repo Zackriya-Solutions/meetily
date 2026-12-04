@@ -8,6 +8,15 @@ pub struct AudioBufferPool {
     buffer_capacity: usize,
 }
 
+/// Lock the pool, recovering from poisoning: `clear()` runs in the stop and
+/// cleanup path, which must not panic (MT-4).
+fn lock_pool(pool: &Mutex<VecDeque<Vec<f32>>>) -> std::sync::MutexGuard<'_, VecDeque<Vec<f32>>> {
+    pool.lock().unwrap_or_else(|poisoned| {
+        pool.clear_poison();
+        poisoned.into_inner()
+    })
+}
+
 impl AudioBufferPool {
     /// Create a new audio buffer pool with specified maximum pool size and buffer capacity
     pub fn new(max_size: usize, buffer_capacity: usize) -> Self {
@@ -20,7 +29,7 @@ impl AudioBufferPool {
 
     /// Get a buffer from the pool, or create a new one if pool is empty
     pub fn get_buffer(&self) -> Vec<f32> {
-        let mut pool = self.pool.lock().unwrap();
+        let mut pool = lock_pool(&self.pool);
 
         match pool.pop_front() {
             Some(mut buffer) => {
@@ -40,7 +49,7 @@ impl AudioBufferPool {
         // Clear the buffer but keep its allocated capacity
         buffer.clear();
 
-        let mut pool = self.pool.lock().unwrap();
+        let mut pool = lock_pool(&self.pool);
 
         // Only keep buffers if we haven't exceeded max pool size
         if pool.len() < self.max_size {
@@ -51,12 +60,12 @@ impl AudioBufferPool {
 
     /// Get current pool size (for monitoring)
     pub fn pool_size(&self) -> usize {
-        self.pool.lock().unwrap().len()
+        lock_pool(&self.pool).len()
     }
 
     /// Clear all buffers in the pool
     pub fn clear(&self) {
-        self.pool.lock().unwrap().clear();
+        lock_pool(&self.pool).clear();
     }
 }
 
