@@ -243,9 +243,20 @@ pub fn start_transcription_task<R: Runtime>(
                         // An older draft is expendable when newer audio is already waiting.
                         if queued.saturating_sub(completed_before) <= 1 {
                             if let TranscriptionEngine::Parakeet(engine) = &engine_clone {
-                                if let Ok(text) = engine.transcribe_audio(chunk.data).await {
-                                    visible_draft = !text.is_empty();
-                                    let _ = app_clone.emit("transcript-draft", text);
+                                if engine.is_model_loaded().await {
+                                    match engine.transcribe_audio(chunk.data).await {
+                                        Ok(text) => {
+                                            visible_draft = !text.is_empty();
+                                            let _ = app_clone.emit("transcript-draft", text);
+                                        }
+                                        Err(error) => {
+                                            stats.record_failure(WorkerFailureCategory::EngineFailed);
+                                            warn!("Transcription engine failed: {}", error);
+                                            let _ = app_clone.emit("transcription-warning", error.to_string());
+                                            let _ = app_clone.emit("transcript-draft", "");
+                                            visible_draft = false;
+                                        }
+                                    }
                                 }
                             }
                         }

@@ -480,7 +480,7 @@ impl ParakeetEngine {
             ModelStatus::Available => {
                 let _lifecycle_guard = self.model_lifecycle_lock.lock().await;
                 let current_model = self.current_model_name.read().await.clone();
-                if current_model.as_deref() == Some(model_name) {
+                if current_model.as_deref() == Some(model_name) && self.is_model_loaded().await {
                     log::info!("Parakeet model {} is already loaded, skipping reload", model_name);
                     return Ok(());
                 }
@@ -590,7 +590,12 @@ impl ParakeetEngine {
 
     /// Check if a model is loaded
     pub async fn is_model_loaded(&self) -> bool {
-        self.current_model.read().await.is_some()
+        match self.current_model.read().await.as_ref() {
+            Some(LoadedModel::Onnx(_)) => true,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Some(LoadedModel::Mlx(decoder)) => decoder.is_running(),
+            None => false,
+        }
     }
 
     /// Transcribe audio samples using the loaded Parakeet model
@@ -620,6 +625,7 @@ impl ParakeetEngine {
             let Some(LoadedModel::Mlx(decoder)) = model.as_mut() else {
                 return Err(anyhow!("Parakeet MLX is not loaded"));
             };
+            decoder.prepare_final_pass()?;
             transcribe_saved_audio_with_context(&path, EDGE_SECONDS, |samples| {
                 runtime.block_on(decoder.decode(samples))
             })

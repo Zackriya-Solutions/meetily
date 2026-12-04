@@ -301,7 +301,9 @@ pub async fn parakeet_validate_model_ready_with_config<R: tauri::Runtime>(
         };
 
         if let Some(current_model) = engine.get_current_model().await {
-            if model_to_load.as_ref().is_none_or(|requested| requested == &current_model) {
+            if model_to_load.as_ref().is_none_or(|requested| requested == &current_model)
+                && engine.is_model_loaded().await
+            {
                 return Ok(current_model);
             }
         }
