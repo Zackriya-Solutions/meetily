@@ -224,6 +224,7 @@ pub async fn complete_onboarding<R: Runtime>(
         pool,
         "parakeet",
         transcription_model,
+        true,
     ).await {
         error!("Failed to save transcription model config: {}", e);
         return Err(format!("Failed to save transcription model config: {}", e));

@@ -687,7 +687,7 @@ pub async fn api_save_transcript_config<R: Runtime>(
     );
     let pool = state.db_manager.pool();
 
-    if let Err(e) = SettingsRepository::save_transcript_config(pool, &provider, &model).await {
+    if let Err(e) = SettingsRepository::save_transcript_config(pool, &provider, &model, true).await {
         log_error!("Failed to save transcript config: {}", e);
         return Err(e.to_string());
     }

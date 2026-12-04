@@ -430,9 +430,7 @@ export function ParakeetModelManager({
           animate={{ opacity: 1, y: 0 }}
           className="text-xs text-gray-500 text-center pt-2"
         >
-          {selectedModel === PARAKEET_MLX_MODEL
-            ? 'Live captions and final transcript use Lightning (MLX)'
-            : `Using ${getModelDisplayName(selectedModel)} for transcription`}
+          {`Using ${getModelDisplayName(selectedModel)} for transcription`}
         </motion.div>
       )}
     </div>
