@@ -1194,3 +1194,33 @@ mod stems_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod ring_tests {
+    use super::*;
+
+    // MIX-RING-U-002
+    #[test]
+    fn extract_window_zero_pads_short_and_empty_streams() {
+        let mut rb = AudioMixerRingBuffer::new(48000);
+        let w = rb.window_size_samples;
+        rb.add_samples(DeviceType::Microphone, vec![0.5; w + 100]);
+        rb.add_samples(DeviceType::System, vec![0.25; 10]);
+        let (mic, sys) = rb.extract_window().unwrap();
+        assert_eq!((mic.len(), sys.len()), (w, w));
+        assert!(mic.iter().all(|x| *x == 0.5));
+        assert!(sys[..10].iter().all(|x| *x == 0.25) && sys[10..].iter().all(|x| *x == 0.0));
+        // consumed: mic keeps its 100 leftover, system is drained
+        assert_eq!(rb.mic_buffer.len(), 100);
+        assert!(rb.system_buffer.is_empty());
+
+        // empty system stream -> silence, mic untouched beyond window
+        rb.add_samples(DeviceType::Microphone, vec![0.5; w]);
+        let (_, sys) = rb.extract_window().unwrap();
+        assert!(sys.iter().all(|x| *x == 0.0));
+        // nothing full -> no window
+        let mut empty = AudioMixerRingBuffer::new(48000);
+        empty.add_samples(DeviceType::Microphone, vec![0.1; 10]);
+        assert!(empty.extract_window().is_none());
+    }
+}

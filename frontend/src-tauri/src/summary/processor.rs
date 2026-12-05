@@ -854,3 +854,36 @@ mod tests {
         assert_eq!(resolve_cached_english(Some("body"), Some("en_GB")), None);
     }
 }
+
+#[cfg(test)]
+mod chunk_text_tests {
+    use super::chunk_text;
+
+    // SUM-PRM-U-002
+    #[test]
+    fn chunks_respect_size_overlap_and_cover_input() {
+        let text: String = (0..5000).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ");
+        let (size_tokens, overlap_tokens) = (500, 50);
+        let chunks = chunk_text(&text, size_tokens, overlap_tokens);
+        let max_chars = (size_tokens as f64 / 0.35).ceil() as usize;
+        assert!(chunks.len() > 1);
+        assert!(chunks.iter().all(|c| !c.is_empty() && c.chars().count() <= max_chars));
+        assert!(text.starts_with(&chunks[0]));
+        assert!(text.ends_with(chunks.last().unwrap().as_str()));
+        // overlap: consecutive chunks share text, and every word appears in some chunk
+        for w in chunks.windows(2) {
+            let tail: String = w[0].chars().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect();
+            assert!(w[1].contains(tail.trim()) || w[0].len() < 20, "no overlap between consecutive chunks");
+        }
+        for i in (0..5000).step_by(97) {
+            let word = format!("w{i} ");
+            assert!(chunks.iter().any(|c| c.contains(&word) || c.ends_with(word.trim())), "lost {word}");
+        }
+    }
+
+    #[test]
+    fn short_and_empty_input() {
+        assert!(chunk_text("", 100, 10).is_empty());
+        assert_eq!(chunk_text("short text", 100, 10), vec!["short text".to_string()]);
+    }
+}

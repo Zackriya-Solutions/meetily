@@ -593,3 +593,16 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod silence_tests {
+    use super::*;
+
+    // VAD-SEG-U-001
+    #[test]
+    fn digital_silence_yields_no_segments() {
+        let mut vad = ContinuousVadProcessor::new(48000, 400).unwrap();
+        let mut segs = vad.process_audio(&vec![0.0f32; 48000 * 5]).unwrap();
+        segs.extend(vad.flush().unwrap());
+        assert!(segs.is_empty(), "got {} segments from silence", segs.len());
+    }
+}
