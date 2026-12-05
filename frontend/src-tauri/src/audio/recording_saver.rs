@@ -499,3 +499,53 @@ impl Default for RecordingSaver {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+
+    fn sample(stems: Option<&str>, language: Option<&str>) -> MeetingMetadata {
+        MeetingMetadata {
+            version: "1.0".into(),
+            meeting_id: None,
+            meeting_name: Some("m".into()),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            completed_at: None,
+            duration_seconds: None,
+            devices: DeviceInfo { microphone: None, system_audio: None },
+            audio_file: "audio.mp4".into(),
+            transcript_file: "transcripts.json".into(),
+            sample_rate: 48000,
+            status: "recording".into(),
+            stems_file: stems.map(String::from),
+            language: language.map(String::from),
+        }
+    }
+
+    #[test]
+    fn metadata_json_contains_stems_file_and_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_path_buf();
+        RecordingSaver::new()
+            .write_metadata(&folder, &sample(Some("stems.mp4"), Some("ru,en")))
+            .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(folder.join("metadata.json")).unwrap()).unwrap();
+        assert_eq!(v["stems_file"], "stems.mp4");
+        assert_eq!(v["language"], "ru,en");
+        let back: MeetingMetadata = serde_json::from_value(v).unwrap();
+        assert_eq!(back.stems_file.as_deref(), Some("stems.mp4"));
+    }
+
+    #[test]
+    fn old_metadata_without_new_fields_deserializes() {
+        let old = r#"{"version":"1.0","meeting_id":null,"meeting_name":"x","created_at":"t",
+            "completed_at":null,"duration_seconds":null,
+            "devices":{"microphone":null,"system_audio":null},
+            "audio_file":"audio.mp4","transcript_file":"transcripts.json",
+            "sample_rate":48000,"status":"completed"}"#;
+        let m: MeetingMetadata = serde_json::from_str(old).unwrap();
+        assert!(m.stems_file.is_none());
+        assert!(m.language.is_none());
+    }
+}

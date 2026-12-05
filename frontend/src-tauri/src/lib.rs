@@ -908,3 +908,34 @@ pub fn run() {
             }
         });
 }
+
+#[cfg(test)]
+mod language_precedence_tests {
+    use super::*;
+
+    // Single test: the language statics are process-global, so steps must run in order.
+    #[test]
+    fn override_beats_default_and_clear_restores_it() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        *LANGUAGE_PREFERENCE.lock().unwrap() = "en".to_string();
+        clear_language_override();
+        assert_eq!(get_language_preference_internal().as_deref(), Some("en"));
+
+        rt.block_on(set_recording_language_override(Some("ru,en".into()))).unwrap();
+        assert_eq!(get_language_preference_internal().as_deref(), Some("ru,en"));
+        assert_eq!(rt.block_on(get_recording_language_override()).as_deref(), Some("ru,en"));
+
+        // blank override is treated as unset
+        rt.block_on(set_recording_language_override(Some("  ".into()))).unwrap();
+        assert_eq!(get_language_preference_internal().as_deref(), Some("en"));
+
+        rt.block_on(set_recording_language_override(Some("fr".into()))).unwrap();
+        rt.block_on(set_recording_language_override(None)).unwrap();
+        assert_eq!(get_language_preference_internal().as_deref(), Some("en"));
+
+        rt.block_on(set_recording_language_override(Some("de".into()))).unwrap();
+        clear_language_override();
+        assert_eq!(get_language_preference_internal().as_deref(), Some("en"));
+        assert!(rt.block_on(get_recording_language_override()).is_none());
+    }
+}

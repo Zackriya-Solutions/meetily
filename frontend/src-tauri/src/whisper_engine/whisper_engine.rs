@@ -519,14 +519,25 @@ impl WhisperEngine {
     /// *allowed* language wins, so output can never drift into a language the user did not select.
     /// Returns (language code or None for auto-detect, translate-to-English).
     fn resolve_language(ctx: &WhisperContext, audio: &[f32], spec: Option<&str>) -> (Option<String>, bool) {
-        match spec {
-            Some("auto") | None => (None, false),
-            Some("auto-translate") => (None, true),
-            Some(list) if list.contains(',') => {
-                let allowed: Vec<&str> = list.split(',').map(str::trim).filter(|l| !l.is_empty()).collect();
-                (Self::detect_among(ctx, audio, &allowed).or_else(|| allowed.first().map(|l| l.to_string())), false)
+        match Self::parse_language_spec(spec) {
+            LanguageSpec::Auto => (None, false),
+            LanguageSpec::AutoTranslate => (None, true),
+            LanguageSpec::AllowList(allowed) => {
+                let refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
+                (Self::detect_among(ctx, audio, &refs).or_else(|| allowed.first().cloned()), false)
             }
-            Some(lang) => (Some(lang.to_string()), false),
+            LanguageSpec::Single(lang) => (Some(lang), false),
+        }
+    }
+
+    fn parse_language_spec(spec: Option<&str>) -> LanguageSpec {
+        match spec {
+            Some("auto") | None => LanguageSpec::Auto,
+            Some("auto-translate") => LanguageSpec::AutoTranslate,
+            Some(list) if list.contains(',') => {
+                LanguageSpec::AllowList(list.split(',').map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+            }
+            Some(lang) => LanguageSpec::Single(lang.to_string()),
         }
     }
 
@@ -1168,6 +1179,14 @@ impl WhisperEngine {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum LanguageSpec {
+    Auto,
+    AutoTranslate,
+    Single(String),
+    AllowList(Vec<String>),
+}
+
 #[cfg(test)]
 mod language_tests {
     use super::*;
@@ -1185,5 +1204,24 @@ mod language_tests {
         let p = probs(&[("fr", 0.6), ("ru", 0.3), ("en", 0.1)]);
         assert_eq!(WhisperEngine::best_allowed(&p, &["ru", "en"]).as_deref(), Some("ru"));
         assert_eq!(WhisperEngine::best_allowed(&p, &["en"]).as_deref(), Some("en"));
+    }
+
+    fn allow(codes: &[&str]) -> LanguageSpec {
+        LanguageSpec::AllowList(codes.iter().map(|c| c.to_string()).collect())
+    }
+
+    #[test]
+    fn parse_spec_modes_and_single() {
+        assert_eq!(WhisperEngine::parse_language_spec(None), LanguageSpec::Auto);
+        assert_eq!(WhisperEngine::parse_language_spec(Some("auto")), LanguageSpec::Auto);
+        assert_eq!(WhisperEngine::parse_language_spec(Some("auto-translate")), LanguageSpec::AutoTranslate);
+        assert_eq!(WhisperEngine::parse_language_spec(Some("ru")), LanguageSpec::Single("ru".into()));
+    }
+
+    #[test]
+    fn parse_spec_allow_list_trims_and_drops_blanks() {
+        assert_eq!(WhisperEngine::parse_language_spec(Some("ru,en")), allow(&["ru", "en"]));
+        assert_eq!(WhisperEngine::parse_language_spec(Some(" ru , ,en,")), allow(&["ru", "en"]));
+        assert_eq!(WhisperEngine::parse_language_spec(Some(",")), allow(&[]));
     }
 }

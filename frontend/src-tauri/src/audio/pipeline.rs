@@ -1143,3 +1143,54 @@ impl Default for AudioPipelineManager {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod stems_tests {
+    use super::*;
+    use crate::audio::device_detection::InputDeviceKind;
+
+    fn chunk(device_type: DeviceType, data: Vec<f32>, id: u64) -> AudioChunk {
+        AudioChunk { data, sample_rate: 48000, timestamp: 0.0, chunk_id: id, device_type, raw_rms: 0.01 }
+    }
+
+    /// Stems are interleaved L=mic R=system, and L+R equals the mixed recording sample-for-sample.
+    #[tokio::test]
+    async fn stems_are_interleaved_and_aligned_with_mixed_output() {
+        let window = 28800; // 600 ms @ 48 kHz
+        let n = window * 2;
+        let mic: Vec<f32> = (0..n).map(|i| 0.1 + (i % 100) as f32 * 1e-4).collect();
+        let sys: Vec<f32> = (0..n).map(|i| -0.2 - (i % 50) as f32 * 1e-4).collect();
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (tr_tx, _tr_rx) = mpsc::unbounded_channel();
+        let (mixed_tx, mut mixed_rx) = mpsc::unbounded_channel();
+        let (stems_tx, mut stems_rx) = mpsc::unbounded_channel();
+        let mut pipeline = AudioPipeline::new(
+            rx, tr_tx, RecordingState::new(), 0, 48000,
+            "mic".into(), InputDeviceKind::Wired, "sys".into(), InputDeviceKind::Wired,
+        );
+        pipeline.recording_sender_for_mixed = Some(mixed_tx);
+        pipeline.stems_sender = Some(stems_tx);
+
+        tx.send(chunk(DeviceType::Microphone, mic.clone(), 0)).unwrap();
+        tx.send(chunk(DeviceType::System, sys.clone(), 1)).unwrap();
+        drop(tx);
+        pipeline.run().await.unwrap();
+
+        let (mut stems, mut mixed) = (Vec::new(), Vec::new());
+        while let Ok(c) = stems_rx.try_recv() { stems.extend(c.data); }
+        while let Ok(c) = mixed_rx.try_recv() { mixed.extend(c.data); }
+
+        // The ring buffer may zero-pad a lagging stream, so totals are >= input; content is checked by channel.
+        assert_eq!(stems.len(), mixed.len() * 2, "stems must be stereo-interleaved, one frame per mixed sample");
+        assert!(mixed.len() >= n);
+        let left: Vec<f32> = stems.iter().step_by(2).copied().collect();
+        let right: Vec<f32> = stems.iter().skip(1).step_by(2).copied().collect();
+        let nonzero = |v: &[f32]| v.iter().copied().filter(|x| *x != 0.0).collect::<Vec<f32>>();
+        assert_eq!(nonzero(&left), mic, "L must carry only the microphone, in order");
+        assert_eq!(nonzero(&right), sys, "R must carry only the system audio, in order");
+        for i in 0..mixed.len() {
+            assert!((left[i] + right[i] - mixed[i]).abs() < 1e-6, "stems misaligned with mixed at {i}");
+        }
+    }
+}
