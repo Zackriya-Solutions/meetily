@@ -1,6 +1,6 @@
 {
     "name": "meetily",
-    "version": "0.5.4",
+    "version": "0.5.5",
     "private": true,
     "main": "electron/main.js",
     "scripts": {
@@ -25,7 +25,13 @@
         "tauri:build:coreml": "tauri build -- --features coreml",
         "tauri:build:openblas": "tauri build -- --features openblas",
         "tauri:build:hipblas": "tauri build -- --features hipblas",
-        "lint": "next lint"
+        "lint": "next lint",
+        "test:preflight": "bash tests/run.sh preflight",
+        "test:unit": "bash tests/run.sh unit",
+        "test:integration": "bash tests/run.sh integration",
+        "test:e2e": "bash tests/run.sh e2e",
+        "test:smoke": "bash tests/run.sh smoke",
+        "test:all": "bash tests/run.sh all"
     },
     "dependencies": {
         "@blocknote/core": "0.36.0",

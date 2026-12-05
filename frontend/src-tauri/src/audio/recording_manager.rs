@@ -74,7 +74,7 @@ impl RecordingManager {
         // CRITICAL FIX: Create recording sender for pre-mixed audio from pipeline
         // Pipeline will mix mic + system audio professionally and send to this channel
         // Pass auto_save to control whether audio checkpoints are created
-        let recording_sender = self.recording_saver.start_accumulation(auto_save);
+        let (recording_sender, stems_sender) = self.recording_saver.start_accumulation(auto_save);
 
         // Start recording state first
         self.state.start_recording()?;
@@ -112,6 +112,7 @@ impl RecordingManager {
             0, // Ignored - using dynamic sizing internally
             48000, // 48kHz sample rate
             Some(recording_sender), // CRITICAL: Pass recording sender to receive pre-mixed audio
+            stems_sender,
             mic_name,
             mic_kind,
             sys_name,

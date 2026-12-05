@@ -85,3 +85,6 @@ frontend/src-tauri/binaries/
 .ai/
 .claude/
 docs/superpowers/
+# Test harness (frontend/tests/run.sh): generated fixtures, cached small model, run artifacts
+frontend/tests/.cache/
+frontend/tests/.artifacts/

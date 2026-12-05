@@ -41,6 +41,8 @@ pub mod audio;
 pub mod config;
 pub mod console_utils;
 pub mod database;
+#[cfg(feature = "e2e-harness")]
+pub mod e2e_harness;
 pub mod notifications;
 pub mod ollama;
 pub mod onboarding;
@@ -68,6 +70,11 @@ static RECORDING_FLAG: AtomicBool = AtomicBool::new(false);
 // Global language preference storage (default to "auto-translate" for automatic translation to English)
 static LANGUAGE_PREFERENCE: std::sync::LazyLock<StdMutex<String>> =
     std::sync::LazyLock::new(|| StdMutex::new("auto-translate".to_string()));
+
+// Language override for the current recording only (cleared when the recording stops).
+// Same format as LANGUAGE_PREFERENCE: "auto", "auto-translate", "ru", or an allow-list "ru,en".
+static RECORDING_LANGUAGE_OVERRIDE: std::sync::LazyLock<StdMutex<Option<String>>> =
+    std::sync::LazyLock::new(|| StdMutex::new(None));
 
 // Global transcription prompt storage (initial_prompt passed to Whisper for vocabulary hints)
 static TRANSCRIPTION_PROMPT: std::sync::LazyLock<StdMutex<Option<String>>> =
@@ -389,7 +396,35 @@ async fn set_language_preference(language: String) -> Result<(), String> {
 
 // Internal helper function to get language preference (for use within Rust code)
 pub fn get_language_preference_internal() -> Option<String> {
+    if let Some(lang) = RECORDING_LANGUAGE_OVERRIDE.lock().ok().and_then(|o| o.clone()) {
+        return Some(lang);
+    }
     LANGUAGE_PREFERENCE.lock().ok().map(|lang| lang.clone())
+}
+
+pub fn clear_language_override() {
+    if let Ok(mut o) = RECORDING_LANGUAGE_OVERRIDE.lock() {
+        *o = None;
+    }
+}
+
+/// Build time of a local build ("" for CI/release builds), shown next to the version.
+#[tauri::command]
+fn get_build_time() -> String {
+    env!("MEETILY_BUILD_TIME").to_string()
+}
+
+#[tauri::command]
+async fn set_recording_language_override(language: Option<String>) -> Result<(), String> {
+    let mut o = RECORDING_LANGUAGE_OVERRIDE.lock().map_err(|e| e.to_string())?;
+    log_info!("Setting recording language override to: {:?}", language);
+    *o = language.filter(|l| !l.trim().is_empty());
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_recording_language_override() -> Option<String> {
+    RECORDING_LANGUAGE_OVERRIDE.lock().ok().and_then(|o| o.clone())
 }
 
 #[tauri::command]
@@ -542,6 +577,10 @@ pub fn run() {
                 database::setup::initialize_database_on_startup(&_app.handle()).await
             })
             .expect("Failed to initialize database");
+
+            // Test-only control hook (compiled only with `--features e2e-harness`; inert without MEETILY_E2E_PLAN)
+            #[cfg(feature = "e2e-harness")]
+            e2e_harness::spawn_if_requested(_app.handle().clone());
 
             // Spawn Teams meeting detection background task
             audio::teams_detection_commands::spawn_teams_detection_task(_app.handle().clone());
@@ -764,6 +803,9 @@ pub fn run() {
             audio::recording_preferences::get_audio_backend_info,
             // Language preference commands
             set_language_preference,
+            set_recording_language_override,
+            get_recording_language_override,
+            get_build_time,
             // Transcription prompt commands
             set_transcription_prompt,
             get_transcription_prompt,

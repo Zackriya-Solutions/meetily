@@ -1,118 +1,29 @@
-import React, { useState, useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { Globe } from 'lucide-react';
 import Analytics from '@/lib/analytics';
 import { toast } from 'sonner';
 import { useConfig } from '@/contexts/ConfigContext';
+import { LANGUAGES } from '@/constants/languages';
 
 export interface Language {
   code: string;
   name: string;
 }
 
-// ISO 639-1 language codes supported by Whisper
-const LANGUAGES: Language[] = [
-  { code: 'auto', name: 'Auto Detect (Original Language)' },
-  { code: 'auto-translate', name: 'Auto Detect (Translate to English)' },
-  { code: 'en', name: 'English' },
-  { code: 'zh', name: 'Chinese' },
-  { code: 'de', name: 'German' },
-  { code: 'es', name: 'Spanish' },
-  { code: 'ru', name: 'Russian' },
-  { code: 'ko', name: 'Korean' },
-  { code: 'fr', name: 'French' },
-  { code: 'ja', name: 'Japanese' },
-  { code: 'pt', name: 'Portuguese' },
-  { code: 'tr', name: 'Turkish' },
-  { code: 'pl', name: 'Polish' },
-  { code: 'ca', name: 'Catalan' },
-  { code: 'nl', name: 'Dutch' },
-  { code: 'ar', name: 'Arabic' },
-  { code: 'sv', name: 'Swedish' },
-  { code: 'it', name: 'Italian' },
-  { code: 'id', name: 'Indonesian' },
-  { code: 'hi', name: 'Hindi' },
-  { code: 'fi', name: 'Finnish' },
-  { code: 'vi', name: 'Vietnamese' },
-  { code: 'he', name: 'Hebrew' },
-  { code: 'uk', name: 'Ukrainian' },
-  { code: 'el', name: 'Greek' },
-  { code: 'ms', name: 'Malay' },
-  { code: 'cs', name: 'Czech' },
-  { code: 'ro', name: 'Romanian' },
-  { code: 'da', name: 'Danish' },
-  { code: 'hu', name: 'Hungarian' },
-  { code: 'ta', name: 'Tamil' },
-  { code: 'no', name: 'Norwegian' },
-  { code: 'th', name: 'Thai' },
-  { code: 'ur', name: 'Urdu' },
-  { code: 'hr', name: 'Croatian' },
-  { code: 'bg', name: 'Bulgarian' },
-  { code: 'lt', name: 'Lithuanian' },
-  { code: 'la', name: 'Latin' },
-  { code: 'mi', name: 'Maori' },
-  { code: 'ml', name: 'Malayalam' },
-  { code: 'cy', name: 'Welsh' },
-  { code: 'sk', name: 'Slovak' },
-  { code: 'te', name: 'Telugu' },
-  { code: 'fa', name: 'Persian' },
-  { code: 'lv', name: 'Latvian' },
-  { code: 'bn', name: 'Bengali' },
-  { code: 'sr', name: 'Serbian' },
-  { code: 'az', name: 'Azerbaijani' },
-  { code: 'sl', name: 'Slovenian' },
-  { code: 'kn', name: 'Kannada' },
-  { code: 'et', name: 'Estonian' },
-  { code: 'mk', name: 'Macedonian' },
-  { code: 'br', name: 'Breton' },
-  { code: 'eu', name: 'Basque' },
-  { code: 'is', name: 'Icelandic' },
-  { code: 'hy', name: 'Armenian' },
-  { code: 'ne', name: 'Nepali' },
-  { code: 'mn', name: 'Mongolian' },
-  { code: 'bs', name: 'Bosnian' },
-  { code: 'kk', name: 'Kazakh' },
-  { code: 'sq', name: 'Albanian' },
-  { code: 'sw', name: 'Swahili' },
-  { code: 'gl', name: 'Galician' },
-  { code: 'mr', name: 'Marathi' },
-  { code: 'pa', name: 'Punjabi' },
-  { code: 'si', name: 'Sinhala' },
-  { code: 'km', name: 'Khmer' },
-  { code: 'sn', name: 'Shona' },
-  { code: 'yo', name: 'Yoruba' },
-  { code: 'so', name: 'Somali' },
-  { code: 'af', name: 'Afrikaans' },
-  { code: 'oc', name: 'Occitan' },
-  { code: 'ka', name: 'Georgian' },
-  { code: 'be', name: 'Belarusian' },
-  { code: 'tg', name: 'Tajik' },
-  { code: 'sd', name: 'Sindhi' },
-  { code: 'gu', name: 'Gujarati' },
-  { code: 'am', name: 'Amharic' },
-  { code: 'yi', name: 'Yiddish' },
-  { code: 'lo', name: 'Lao' },
-  { code: 'uz', name: 'Uzbek' },
-  { code: 'fo', name: 'Faroese' },
-  { code: 'ht', name: 'Haitian Creole' },
-  { code: 'ps', name: 'Pashto' },
-  { code: 'tk', name: 'Turkmen' },
-  { code: 'nn', name: 'Norwegian Nynorsk' },
-  { code: 'mt', name: 'Maltese' },
-  { code: 'sa', name: 'Sanskrit' },
-  { code: 'lb', name: 'Luxembourgish' },
-  { code: 'my', name: 'Myanmar' },
-  { code: 'bo', name: 'Tibetan' },
-  { code: 'tl', name: 'Tagalog' },
-  { code: 'mg', name: 'Malagasy' },
-  { code: 'as', name: 'Assamese' },
-  { code: 'tt', name: 'Tatar' },
-  { code: 'haw', name: 'Hawaiian' },
-  { code: 'ln', name: 'Lingala' },
-  { code: 'ha', name: 'Hausa' },
-  { code: 'ba', name: 'Bashkir' },
-  { code: 'jw', name: 'Javanese' },
-  { code: 'su', name: 'Sundanese' },
-];
+// Language setting format (shared with the Rust side): "auto" | "auto-translate" | "ru" | "ru,en" (allow-list)
+const AUTO_MODES = ['auto', 'auto-translate'];
+const SPECIFIC_LANGUAGES = LANGUAGES.filter(l => !AUTO_MODES.includes(l.code));
+
+export const parseLanguages = (value: string): string[] =>
+  AUTO_MODES.includes(value) ? [] : value.split(',').map(s => s.trim()).filter(Boolean);
+
+export const languageLabel = (value: string): string => {
+  if (AUTO_MODES.includes(value)) return LANGUAGES.find(l => l.code === value)?.name ?? value;
+  return parseLanguages(value)
+    .map(code => LANGUAGES.find(l => l.code === code)?.name ?? code)
+    .join(', ');
+};
 
 interface LanguageSelectionProps {
   selectedLanguage: string;
@@ -121,6 +32,8 @@ interface LanguageSelectionProps {
   provider?: 'localWhisper' | 'parakeet' | 'deepgram' | 'elevenLabs' | 'groq' | 'openai';
 }
 
+type Scope = 'default' | 'recording';
+
 export function LanguageSelection({
   selectedLanguage,
   onLanguageChange,
@@ -128,39 +41,51 @@ export function LanguageSelection({
   provider = 'localWhisper'
 }: LanguageSelectionProps) {
   const [saving, setSaving] = useState(false);
+  const [scope, setScope] = useState<Scope>('default');
+  const [override, setOverride] = useState<string | null>(null);
   const { setSelectedLanguage } = useConfig();
 
   // Parakeet only supports auto-detection (doesn't support manual language selection)
   const isParakeet = provider === 'parakeet';
-  const availableLanguages = isParakeet
-    ? LANGUAGES.filter(lang => lang.code === 'auto' || lang.code === 'auto-translate')
-    : LANGUAGES;
 
-  const handleLanguageChange = async (languageCode: string) => {
+  // A per-recording override may already be set (it lives in the Rust core until the recording stops)
+  useEffect(() => {
+    invoke<string | null>('get_recording_language_override')
+      .then(value => {
+        if (value) {
+          setOverride(value);
+          setScope('recording');
+        }
+      })
+      .catch(err => console.error('Failed to read recording language override:', err));
+  }, []);
+
+  const value = scope === 'recording' ? (override ?? selectedLanguage) : selectedLanguage;
+  const isAuto = AUTO_MODES.includes(value);
+  const chosen = parseLanguages(value);
+
+  const save = async (next: string, nextScope: Scope = scope) => {
     setSaving(true);
     try {
-      // Save language preference to localStorage and sync to backend
-      setSelectedLanguage(languageCode);
-      onLanguageChange(languageCode);
-      console.log('Language preference saved:', languageCode);
-
-      // Track language selection analytics
-      const selectedLang = LANGUAGES.find(lang => lang.code === languageCode);
+      if (nextScope === 'recording') {
+        await invoke('set_recording_language_override', { language: next });
+        setOverride(next);
+      } else {
+        setSelectedLanguage(next); // persists + syncs the default to Rust
+        onLanguageChange(next);
+      }
       await Analytics.track('language_selected', {
-        language_code: languageCode,
-        language_name: selectedLang?.name || 'Unknown',
-        is_auto_detect: (languageCode === 'auto').toString(),
-        is_auto_translate: (languageCode === 'auto-translate').toString()
+        language_code: next,
+        scope: nextScope,
+        is_auto_detect: (next === 'auto').toString(),
+        is_auto_translate: (next === 'auto-translate').toString()
       });
-
-      // Show success toast
-      const languageName = selectedLang?.name || languageCode;
-      toast.success("Language preference saved", {
-        description: `Transcription language set to ${languageName}`
+      toast.success(nextScope === 'recording' ? 'Language set for this recording' : 'Language preference saved', {
+        description: `Transcription language: ${languageLabel(next)}`
       });
     } catch (error) {
       console.error('Failed to save language preference:', error);
-      toast.error("Failed to save language preference", {
+      toast.error('Failed to save language preference', {
         description: error instanceof Error ? error.message : String(error)
       });
     } finally {
@@ -168,66 +93,102 @@ export function LanguageSelection({
     }
   };
 
-  // Find the selected language name for display
-  const selectedLanguageName = LANGUAGES.find(
-    lang => lang.code === selectedLanguage
-  )?.name || 'Auto Detect (Original Language)';
+  const changeScope = async (next: Scope) => {
+    setScope(next);
+    if (next === 'default') {
+      // Dropping the override falls back to the default
+      try {
+        await invoke('set_recording_language_override', { language: null });
+        setOverride(null);
+      } catch (error) {
+        console.error('Failed to clear recording language override:', error);
+      }
+    } else {
+      await save(selectedLanguage, 'recording'); // start from the current default
+    }
+  };
+
+  const toggleLanguage = (code: string) => {
+    const next = chosen.includes(code) ? chosen.filter(c => c !== code) : [...chosen, code];
+    void save(next.length ? next.join(',') : 'auto');
+  };
+
+  const busy = disabled || saving;
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <Globe className="h-4 w-4 text-gray-600" />
-          <h4 className="text-sm font-medium text-gray-900">Transcription Language</h4>
-        </div>
+      <div className="flex items-center gap-2">
+        <Globe className="h-4 w-4 text-gray-600" />
+        <h4 className="text-sm font-medium text-gray-900">Transcription Languages</h4>
       </div>
 
-      <div className="space-y-2">
-        <select
-          value={selectedLanguage}
-          onChange={(e) => handleLanguageChange(e.target.value)}
-          disabled={disabled || saving}
-          className="w-full px-3 py-2 text-sm bg-white border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-1 focus:ring-blue-500 focus:border-blue-500 disabled:bg-gray-50 disabled:text-gray-500"
-        >
-          {availableLanguages.map((language) => (
-            <option key={language.code} value={language.code}>
-              {language.name}
-              {language.code !== 'auto' && language.code !== 'auto-translate' && ` (${language.code})`}
-            </option>
-          ))}
-        </select>
+      <div className="flex gap-4 text-sm text-gray-700">
+        <label className="flex items-center gap-1.5">
+          <input type="radio" checked={scope === 'default'} disabled={busy} onChange={() => changeScope('default')} />
+          Default for all recordings
+        </label>
+        <label className="flex items-center gap-1.5">
+          <input type="radio" checked={scope === 'recording'} disabled={busy} onChange={() => changeScope('recording')} />
+          Next recording only
+        </label>
+      </div>
 
-        {/* Parakeet language limitation warning */}
-        {isParakeet && (
-          <div className="p-2 bg-amber-50 border border-amber-200 rounded text-amber-800">
-            <p className="font-medium">ℹ️ Parakeet Language Support</p>
-            <p className="mt-1 text-xs">Parakeet currently only supports automatic language detection. Manual language selection is not available. Use Whisper if you need to specify a particular language.</p>
+      <div className="space-y-2 text-sm text-gray-800">
+        {AUTO_MODES.map(code => (
+          <label key={code} className="flex items-center gap-2">
+            <input type="radio" checked={value === code} disabled={busy} onChange={() => save(code)} />
+            {LANGUAGES.find(l => l.code === code)?.name}
+          </label>
+        ))}
+        {!isParakeet && (
+          <>
+            <label className="flex items-center gap-2">
+              <input type="radio" checked={!isAuto} disabled={busy} onChange={() => save('en')} />
+              Only these languages (pick one or more)
+            </label>
+            {!isAuto && (
+              <div className="max-h-48 overflow-y-auto border border-gray-200 rounded-md p-2 grid grid-cols-2 gap-1">
+                {SPECIFIC_LANGUAGES.map(language => (
+                  <label key={language.code} className="flex items-center gap-1.5 text-xs">
+                    <input
+                      type="checkbox"
+                      checked={chosen.includes(language.code)}
+                      disabled={busy}
+                      onChange={() => toggleLanguage(language.code)}
+                    />
+                    {language.name} ({language.code})
+                  </label>
+                ))}
+              </div>
+            )}
+          </>
+        )}
+      </div>
+
+      {isParakeet && (
+        <div className="p-2 bg-amber-50 border border-amber-200 rounded text-amber-800">
+          <p className="font-medium">ℹ️ Parakeet Language Support</p>
+          <p className="mt-1 text-xs">Parakeet currently only supports automatic language detection. Use Whisper to limit transcription to specific languages.</p>
+        </div>
+      )}
+
+      <div className="text-xs space-y-2">
+        <p className="text-gray-600"><strong>Current:</strong> {languageLabel(value)}</p>
+        {value === 'auto' && (
+          <div className="p-2 bg-yellow-50 border border-yellow-200 rounded text-yellow-800">
+            <p className="font-medium">⚠️ Auto Detect may produce incorrect results</p>
+            <p className="mt-1">Pick the languages you actually speak; text in other languages is then never produced.</p>
           </div>
         )}
-
-        {/* Info text */}
-        <div className="text-xs space-y-2 pt-2">
-          <p className="text-gray-600">
-            <strong>Current:</strong> {selectedLanguageName}
-          </p>
-          {selectedLanguage === 'auto' && (
-            <div className="p-2 bg-yellow-50 border border-yellow-200 rounded text-yellow-800">
-              <p className="font-medium">⚠️ Auto Detect may produce incorrect results</p>
-              <p className="mt-1">For best accuracy, select your specific language (e.g., English, Spanish, etc.)</p>
-            </div>
-          )}
-          {selectedLanguage === 'auto-translate' && (
-            <div className="p-2 bg-blue-50 border border-blue-200 rounded text-blue-800">
-              <p className="font-medium">🌐 Translation Mode Active</p>
-              <p className="mt-1">All audio will be automatically translated to English. Best for multilingual meetings where you need English output.</p>
-            </div>
-          )}
-          {selectedLanguage !== 'auto' && selectedLanguage !== 'auto-translate' && (
-            <p className="text-gray-600">
-              Transcription will be optimized for <strong>{selectedLanguageName}</strong>
-            </p>
-          )}
-        </div>
+        {value === 'auto-translate' && (
+          <div className="p-2 bg-blue-50 border border-blue-200 rounded text-blue-800">
+            <p className="font-medium">🌐 Translation Mode Active</p>
+            <p className="mt-1">All audio will be automatically translated to English.</p>
+          </div>
+        )}
+        {chosen.length > 1 && (
+          <p className="text-gray-600">Each speech segment is transcribed in whichever selected language it sounds most like.</p>
+        )}
       </div>
     </div>
   );

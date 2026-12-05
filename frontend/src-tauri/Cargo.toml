@@ -1,6 +1,6 @@
 [package]
 name = "meetily"
-version = "0.5.4"
+version = "0.5.5"
 description = "A Tauri App for meeting minutes"
 authors = ["Sujith S"]
 license = "MIT"
@@ -51,6 +51,10 @@ hipblas = ["whisper-rs/hipblas"]   # Linux: AMD ROCm HIP
 # CPU optimizations (fallback for systems without GPU)
 openblas = ["whisper-rs/openblas"] # Optimized BLAS (Auto-enabled on Windows/Linux)
 openmp = ["whisper-rs/openmp"]     # OpenMP parallel processing
+
+# Test-only: env-var driven recording control hook for end-to-end tests (see src/e2e_harness.rs).
+# Never enable in release/distribution builds.
+e2e-harness = []
 
 [build-dependencies]
 tauri-build = { version = "2.3.0", features = [] }

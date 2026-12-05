@@ -513,6 +513,40 @@ impl WhisperEngine {
     }
     
     /// Transcribe audio with streaming support for partial results and adaptive quality
+    /// Resolve the language spec to a concrete whisper language.
+    /// Spec is "auto", "auto-translate", one code ("ru"), or a comma-separated allow-list ("ru,en").
+    /// With an allow-list, whisper's language detector runs on the audio and the most probable
+    /// *allowed* language wins, so output can never drift into a language the user did not select.
+    /// Returns (language code or None for auto-detect, translate-to-English).
+    fn resolve_language(ctx: &WhisperContext, audio: &[f32], spec: Option<&str>) -> (Option<String>, bool) {
+        match spec {
+            Some("auto") | None => (None, false),
+            Some("auto-translate") => (None, true),
+            Some(list) if list.contains(',') => {
+                let allowed: Vec<&str> = list.split(',').map(str::trim).filter(|l| !l.is_empty()).collect();
+                (Self::detect_among(ctx, audio, &allowed).or_else(|| allowed.first().map(|l| l.to_string())), false)
+            }
+            Some(lang) => (Some(lang.to_string()), false),
+        }
+    }
+
+    fn detect_among(ctx: &WhisperContext, audio: &[f32], allowed: &[&str]) -> Option<String> {
+        // whisper's detector looks at the first 30 s only
+        let head = &audio[..audio.len().min(16000 * 30)];
+        let mut state = ctx.create_state().ok()?;
+        state.pcm_to_mel(head, 4).ok()?;
+        let (_, probs) = state.lang_detect(0, 4).ok()?;
+        Self::best_allowed(&probs, allowed)
+    }
+
+    fn best_allowed(probs: &[f32], allowed: &[&str]) -> Option<String> {
+        allowed
+            .iter()
+            .filter_map(|code| whisper_rs::get_lang_id(code).map(|id| (code, probs.get(id as usize).copied().unwrap_or(0.0))))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(code, _)| code.to_string())
+    }
+
     pub async fn transcribe_audio_with_confidence(&self, audio_data: Vec<f32>, language: Option<String>, initial_prompt: Option<String>) -> Result<(String, f32, bool)> {
         let ctx_lock = self.current_context.read().await;
         let ctx = ctx_lock.as_ref()
@@ -532,12 +566,8 @@ impl WhisperEngine {
         // If language is "auto" or None, use automatic language detection (pass None)
         // If language is "auto-translate", enable translation to English
         // Otherwise, use the specified language code
-        let (language_code, should_translate) = match language.as_deref() {
-            Some("auto") | None => (None, false),
-            Some("auto-translate") => (None, true),
-            Some(lang) => (Some(lang), false),
-        };
-        params.set_language(language_code);
+        let (language_code, should_translate) = Self::resolve_language(ctx, &audio_data, language.as_deref());
+        params.set_language(language_code.as_deref());
         params.set_translate(should_translate);
         if let Some(ref prompt) = initial_prompt {
             params.set_initial_prompt(prompt);
@@ -652,12 +682,8 @@ impl WhisperEngine {
         // If language is "auto" or None, use automatic language detection (pass None)
         // If language is "auto-translate", enable translation to English
         // Otherwise, use the specified language code
-        let (language_code, should_translate) = match language.as_deref() {
-            Some("auto") | None => (None, false),
-            Some("auto-translate") => (None, true),
-            Some(lang) => (Some(lang), false),
-        };
-        params.set_language(language_code);
+        let (language_code, should_translate) = Self::resolve_language(ctx, &audio_data, language.as_deref());
+        params.set_language(language_code.as_deref());
         params.set_translate(should_translate);
         if let Some(ref prompt) = initial_prompt {
             params.set_initial_prompt(prompt);
@@ -1139,5 +1165,25 @@ impl WhisperEngine {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod language_tests {
+    use super::*;
+
+    fn probs(pairs: &[(&str, f32)]) -> Vec<f32> {
+        let mut p = vec![0.0; whisper_rs::get_lang_max_id() as usize + 1];
+        for (code, v) in pairs {
+            p[whisper_rs::get_lang_id(code).unwrap() as usize] = *v;
+        }
+        p
+    }
+
+    #[test]
+    fn allow_list_ignores_more_probable_unlisted_language() {
+        let p = probs(&[("fr", 0.6), ("ru", 0.3), ("en", 0.1)]);
+        assert_eq!(WhisperEngine::best_allowed(&p, &["ru", "en"]).as_deref(), Some("ru"));
+        assert_eq!(WhisperEngine::best_allowed(&p, &["en"]).as_deref(), Some("en"));
     }
 }

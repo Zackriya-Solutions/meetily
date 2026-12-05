@@ -80,7 +80,9 @@ const Sidebar: React.FC = () => {
   const [appVersion, setAppVersion] = useState<string>('');
 
   useEffect(() => {
-    getVersion().then(setAppVersion).catch(() => setAppVersion(''));
+    Promise.all([getVersion(), invoke<string>('get_build_time').catch(() => '')])
+      .then(([version, builtAt]) => setAppVersion(builtAt ? `${version} (built ${builtAt})` : version))
+      .catch(() => setAppVersion(''));
   }, []);
 
   // State for edit modal

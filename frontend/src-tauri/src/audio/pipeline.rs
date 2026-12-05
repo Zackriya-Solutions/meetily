@@ -704,6 +704,8 @@ pub struct AudioPipeline {
     mixer: ProfessionalAudioMixer,
     // Recording sender for pre-mixed audio
     recording_sender_for_mixed: Option<mpsc::UnboundedSender<AudioChunk>>,
+    /// Sample-aligned per-channel stems (interleaved L=mic, R=system), pre-mix, for offline re-transcription
+    stems_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
     // Per-stream raw signal energy trackers (EMA of pre-processing RMS).
     // Both streams are compared on the same scale for unbiased speaker attribution.
     mic_raw_rms: f32,
@@ -774,6 +776,7 @@ impl AudioPipeline {
             ring_buffer,
             mixer,
             recording_sender_for_mixed: None,  // Will be set by manager
+            stems_sender: None,
             mic_raw_rms: 0.0,
             sys_raw_rms: 0.0,
         }
@@ -858,6 +861,24 @@ impl AudioPipeline {
                             } else {
                                 DeviceType::Microphone
                             };
+
+                            // Save the unmixed channels so speaker attribution and transcription
+                            // can be redone offline from the true mic/system separation.
+                            if let Some(ref sender) = self.stems_sender {
+                                let mut stereo = Vec::with_capacity(mic_window.len() * 2);
+                                for (m, s) in mic_window.iter().zip(sys_window.iter()) {
+                                    stereo.push(*m);
+                                    stereo.push(*s);
+                                }
+                                let _ = sender.send(AudioChunk {
+                                    data: stereo,
+                                    sample_rate: self.sample_rate,
+                                    timestamp: chunk.timestamp,
+                                    chunk_id: self.chunk_id_counter,
+                                    device_type: DeviceType::Microphone,
+                                    raw_rms: 0.0,
+                                });
+                            }
 
                             // Simple mixing without aggressive ducking
                             let mixed_clean = self.mixer.mix_window(&mic_window, &sys_window);
@@ -1002,6 +1023,7 @@ impl AudioPipelineManager {
         target_chunk_duration_ms: u32,
         sample_rate: u32,
         recording_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
+        stems_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
         mic_device_name: String,
         mic_device_kind: super::device_detection::InputDeviceKind,
         system_device_name: String,
@@ -1034,6 +1056,7 @@ impl AudioPipelineManager {
         // CRITICAL FIX: Connect recording sender to receive pre-mixed audio
         // This ensures both mic AND system audio are captured in recordings
         pipeline.recording_sender_for_mixed = recording_sender;
+        pipeline.stems_sender = stems_sender;
 
         let handle = tokio::spawn(async move {
             pipeline.run().await

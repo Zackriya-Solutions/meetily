@@ -612,6 +612,9 @@ pub async fn stop_recording<R: Runtime>(
         info!("ℹ️ No transcription task found to wait for");
     }
 
+    // Per-recording language override ends with the recording (all queued chunks are done)
+    crate::clear_language_override();
+
     // Step 3: Now safely unload Whisper model after ALL chunks are processed
     let _ = app.emit(
         "recording-shutdown-progress",

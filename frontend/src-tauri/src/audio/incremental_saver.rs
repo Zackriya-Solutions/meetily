@@ -23,6 +23,9 @@ pub struct IncrementalAudioSaver {
     checkpoints_dir: PathBuf,
     meeting_folder: PathBuf,
     sample_rate: u32,
+    /// Base name of the output (`audio` -> audio.mp4, `stems` -> stems.mp4); also the checkpoint prefix
+    name: &'static str,
+    channels: u16,
 }
 
 impl IncrementalAudioSaver {
@@ -32,6 +35,12 @@ impl IncrementalAudioSaver {
     /// * `meeting_folder` - Path to the meeting folder (contains .checkpoints/)
     /// * `sample_rate` - Sample rate of audio (typically 48000)
     pub fn new(meeting_folder: PathBuf, sample_rate: u32) -> Result<Self> {
+        Self::with_layout(meeting_folder, sample_rate, "audio", 1)
+    }
+
+    /// Saver for a named output with a given interleaved channel count.
+    /// Several savers may share one meeting folder; each only touches its own files.
+    pub fn with_layout(meeting_folder: PathBuf, sample_rate: u32, name: &'static str, channels: u16) -> Result<Self> {
         let checkpoints_dir = meeting_folder.join(".checkpoints");
 
         // Verify checkpoints directory exists
@@ -41,11 +50,13 @@ impl IncrementalAudioSaver {
 
         Ok(Self {
             checkpoint_buffer: Vec::new(),
-            checkpoint_interval_samples: sample_rate as usize * 30, // 30 seconds
+            checkpoint_interval_samples: sample_rate as usize * 30 * channels as usize, // 30 seconds of interleaved samples
             checkpoint_count: 0,
             checkpoints_dir,
             meeting_folder,
             sample_rate,
+            name,
+            channels,
         })
     }
 
@@ -90,17 +101,17 @@ impl IncrementalAudioSaver {
 
         // Generate checkpoint filename
         let checkpoint_path = self.checkpoints_dir
-            .join(format!("audio_chunk_{:03}.mp4", self.checkpoint_count));
+            .join(format!("{}_chunk_{:03}.mp4", self.name, self.checkpoint_count));
 
         // Encode and save checkpoint
         encode_single_audio(
             bytemuck::cast_slice(&audio_data),
             self.sample_rate,
-            1,  // mono
+            self.channels,
             &checkpoint_path
         )?;
 
-        let duration_seconds = audio_data.len() as f32 / self.sample_rate as f32;
+        let duration_seconds = audio_data.len() as f32 / (self.sample_rate as f32 * self.channels as f32);
         self.checkpoint_count += 1;
 
         info!("Saved checkpoint {}: {:.2}s of audio ({} samples)",
@@ -129,15 +140,16 @@ impl IncrementalAudioSaver {
         }
 
         // Merge all checkpoints using FFmpeg concat
-        let final_audio_path = self.meeting_folder.join("audio.mp4");
+        let final_audio_path = self.meeting_folder.join(format!("{}.mp4", self.name));
         self.merge_checkpoints(&final_audio_path).await?;
 
-        // Clean up checkpoints directory
+        // Clean up only this saver's checkpoint files, then the directory if no other saver still uses it
         info!("Cleaning up {} checkpoint files", self.checkpoint_count);
-        if let Err(e) = std::fs::remove_dir_all(&self.checkpoints_dir) {
-            warn!("Failed to clean up checkpoints directory: {}", e);
-            // Non-fatal - user can manually delete
+        for i in 0..self.checkpoint_count {
+            let _ = std::fs::remove_file(self.checkpoints_dir.join(format!("{}_chunk_{:03}.mp4", self.name, i)));
         }
+        let _ = std::fs::remove_file(self.checkpoints_dir.join(format!("{}_concat_list.txt", self.name)));
+        let _ = std::fs::remove_dir(&self.checkpoints_dir); // fails (ignored) while the other saver's files remain
 
         info!("Finalized recording: {}", final_audio_path.display());
 
@@ -150,12 +162,12 @@ impl IncrementalAudioSaver {
         info!("Merging {} checkpoints into final audio file...", self.checkpoint_count);
 
         // Create concat list file for FFmpeg
-        let list_file = self.checkpoints_dir.join("concat_list.txt");
+        let list_file = self.checkpoints_dir.join(format!("{}_concat_list.txt", self.name));
         let mut list_content = String::new();
 
         for i in 0..self.checkpoint_count {
             let checkpoint_path = self.checkpoints_dir
-                .join(format!("audio_chunk_{:03}.mp4", i));
+                .join(format!("{}_chunk_{:03}.mp4", self.name, i));
 
             // Verify checkpoint exists
             if !checkpoint_path.exists() {
@@ -264,7 +276,9 @@ pub async fn recover_audio_from_checkpoints(
         .map_err(|e| format!("Failed to read checkpoints directory: {}", e))?
         .filter_map(|entry| entry.ok())
         .filter(|entry| {
-            entry.path().extension().and_then(|s| s.to_str()) == Some("mp4")
+            let path = entry.path();
+            path.extension().and_then(|s| s.to_str()) == Some("mp4")
+                && path.file_name().and_then(|s| s.to_str()).map_or(false, |n| n.starts_with("audio_chunk_"))
         })
         .collect();
 
@@ -472,5 +486,33 @@ mod tests {
         let result = saver.finalize().await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("No audio checkpoints"));
+    }
+
+    #[tokio::test]
+    async fn stems_and_mixed_savers_share_a_folder() {
+        let temp_dir = tempdir().unwrap();
+        let folder = temp_dir.path().join("Test_Meeting");
+        std::fs::create_dir_all(folder.join(".checkpoints")).unwrap();
+
+        let mut mixed = IncrementalAudioSaver::new(folder.clone(), 48000).unwrap();
+        let mut stems = IncrementalAudioSaver::with_layout(folder.clone(), 48000, "stems", 2).unwrap();
+        let chunk = |data: Vec<f32>| AudioChunk {
+            data, sample_rate: 48000, timestamp: 0.0, chunk_id: 0, device_type: DeviceType::Microphone, raw_rms: 0.0,
+        };
+        // 70 s: mixed mono; stems interleaved L=0.5 (mic), R=0.0 (system)
+        for _ in 0..140 {
+            mixed.add_chunk(chunk(vec![0.5; 24000])).unwrap();
+            stems.add_chunk(chunk([0.5f32, 0.0].repeat(24000))).unwrap();
+        }
+        let stems_path = stems.finalize().await.unwrap();
+        assert!(folder.join(".checkpoints").exists(), "stems finalize must not delete the mixed saver's checkpoints");
+        let mixed_path = mixed.finalize().await.unwrap();
+        assert!(!folder.join(".checkpoints").exists());
+        assert_eq!(stems_path.file_name().unwrap(), "stems.mp4");
+        assert_eq!(mixed_path.file_name().unwrap(), "audio.mp4");
+
+        let decoded = crate::audio::decoder::decode_audio_file(&stems_path).unwrap();
+        assert_eq!(decoded.channels, 2);
+        assert!((decoded.duration_seconds - 70.0).abs() < 0.5, "duration {}", decoded.duration_seconds);
     }
 }
