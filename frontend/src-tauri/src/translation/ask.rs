@@ -114,7 +114,7 @@ pub fn ask_error_message(e: &TranslateError) -> String {
         TranslateError::UsageLimit { until } => usage_limit_text(until.as_deref()),
         TranslateError::Auth => "The Anthropic API key was rejected. Check the key in settings.".to_string(),
         TranslateError::Forbidden | TranslateError::Rejected => {
-            "Claude did not accept the request for this model. Choose another translation model.".to_string()
+            "Claude did not accept the question (Haiku is not available to this API key).".to_string()
         }
         TranslateError::Refusal => "Claude declined to answer this question.".to_string(),
         TranslateError::Service(m) => m.clone(),
@@ -124,15 +124,8 @@ pub fn ask_error_message(e: &TranslateError) -> String {
     }
 }
 
-/// The model a question goes to: the translation model when Claude translates, else the
-/// default Claude model.
-pub fn ask_model(settings: &super::settings::TranslationSettings) -> String {
-    if settings.translation_provider == super::settings::TRANSLATION_PROVIDER_CLAUDE && !settings.translation_model.trim().is_empty() {
-        settings.translation_model.trim().to_string()
-    } else {
-        super::settings::DEFAULT_TRANSLATION_MODEL.to_string()
-    }
-}
+/// The model a question goes to: Haiku, the fastest (independent of the translation model).
+pub const ASK_MODEL: &str = "claude-haiku-5-5";
 
 /// Ask Claude `question` about the meeting (`transcript` from the screen). The answer so
 /// far is emitted as `meeting-ask` `{ id, text, done }`; the whole answer is returned.
@@ -159,7 +152,7 @@ pub async fn ask_meeting<R: Runtime>(
         .map(|k| k.trim().to_string())
         .filter(|k| !k.is_empty())
         .ok_or(super::session::ERR_NO_API_KEY)?;
-    let model = ask_model(&super::settings::load_translation_settings(&pool).await?);
+    let model = ASK_MODEL.to_string();
     let client = ClaudeTranslator::new(key, model.clone());
     let body = build_ask_request(&model, &transcript, &question);
     let emit = |text: &str, done: bool| {
@@ -208,13 +201,10 @@ mod tests {
     }
 
     #[test]
-    fn the_translation_model_is_used_when_claude_translates() {
-        let mut s = crate::translation::settings::TranslationSettings::defaults();
-        s.translation_model = "claude-haiku-5-5".into();
-        assert_eq!(ask_model(&s), "claude-haiku-5-5");
-        s.translation_provider = "ollama".into();
-        s.translation_model = "llama3".into();
-        assert_eq!(ask_model(&s), "claude-opus-5-5");
+    fn questions_go_to_haiku() {
+        assert_eq!(ASK_MODEL, "claude-haiku-5-5");
+        let body = build_ask_request(ASK_MODEL, "t", "q");
+        assert_eq!(body["model"], "claude-haiku-5-5");
     }
 
     #[tokio::test]

@@ -99,7 +99,7 @@ export function TranslationModelSelect({
   return (
     <select
       aria-label="Translation model"
-      title="Model used for translation (and for Ask)"
+      title="Model used for translation"
       className="h-9 rounded-md border border-gray-200 bg-white px-2 text-sm disabled:opacity-50"
       value={current}
       disabled={disabled || busy}
