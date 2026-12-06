@@ -993,6 +993,7 @@ pub fn run() {
             speak::commands::speak_save_google_key,
             speak::commands::speak_has_google_key,
             speak::commands::speak_test_google_key,
+            translation::ask::ask_meeting,
             speak::commands::speak_retry,
             speak::commands::speak_accept_enrichment,
             speak::commands::speak_reject_enrichment,

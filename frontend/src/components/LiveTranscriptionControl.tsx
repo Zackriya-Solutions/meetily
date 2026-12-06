@@ -8,6 +8,7 @@ import { ConsentDialog } from '@/components/ConsentDialog';
 import { EnhancementLevelPicker } from '@/components/EnhancementLevelPicker';
 import { MeetingGlossaryField } from '@/components/MeetingGlossaryField';
 import { MaxSentenceSelect } from '@/components/MaxSentenceSelect';
+import { TranslationModelSelect } from '@/components/TranslationModelSelect';
 import { SpeakSwitch } from '@/components/Speak/SpeakSwitch';
 import { speakErrorToast, useSpeakColumnOpen } from '@/lib/speak';
 import { useTranscriptionModels } from '@/hooks/useTranscriptionModels';
@@ -391,6 +392,7 @@ export function LiveTranscriptionControl({ isRecording, disabled = false }: Live
         />
         <span>Translate</span>
       </label>
+      <TranslationModelSelect isRecording={isRecording} translateOn={translateOn} disabled={disabled} />
       <EnhancementLevelPicker
         isRecording={isRecording}
         translateOn={translateOn}

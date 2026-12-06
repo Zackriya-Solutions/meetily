@@ -9,7 +9,8 @@ import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { usePermissionCheck } from '@/hooks/usePermissionCheck';
 import { ModalType } from '@/hooks/useModalState';
 import { useIsLinux } from '@/hooks/usePlatform';
-import { useCallback, useMemo } from 'react';
+import { useCallback, useMemo, useRef } from 'react';
+import { MeetingAsk, transcriptForQuestion } from '@/components/MeetingAsk';
 import { formatGapMessage } from '@/lib/translation';
 import { liveEnrichmentHint } from '@/lib/enhancement';
 import type { TranscriptSegmentData } from '@/types';
@@ -93,6 +94,11 @@ export function TranscriptPanel({
     [segments, spokenLines, showSpoken],
   );
 
+  // "Ask" reads the transcript when the question is sent (no re-render per line).
+  const shownRef = useRef(shownSegments);
+  shownRef.current = shownSegments;
+  const getTranscript = useCallback(() => transcriptForQuestion(shownRef.current), []);
+
   // Stable, so the memoized lines do not re-render on every transcript update.
   const onEnrichmentDecision = useCallback((_segmentId: string, sequenceId: number | undefined, id: string, accept: boolean) => {
     if (sequenceId !== undefined) void decideEnrichment(sequenceId, id, accept);
@@ -142,6 +148,11 @@ export function TranscriptPanel({
                 </span>
               )}
             </div>
+            {(transcripts?.length > 0 || isRecording) && (
+              <div className="flex justify-center">
+                <MeetingAsk getTranscript={getTranscript} />
+              </div>
+            )}
           </div>
         </div>
       </div>

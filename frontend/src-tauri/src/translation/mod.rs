@@ -3,6 +3,7 @@
 // Live English -> Arabic translation: line detection, persisted settings,
 // the translation worker and the per-recording session state.
 
+pub mod ask;
 pub mod client;
 pub mod detect;
 pub mod enhancement;
