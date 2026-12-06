@@ -75,7 +75,27 @@ pub async fn load_claude_routes(pool: &SqlitePool) -> Result<ClaudeRoutes, Strin
         api_key,
         model: clean(model).unwrap_or_else(|| DEFAULT_OMNIROUTE_MODEL.to_string()),
     });
+    set_summary_backup(omniroute.clone());
     Ok(ClaudeRoutes { direct_key, omniroute })
+}
+
+/// OmniRoute for the meeting summary (its HTTP client has no database access): kept in
+/// step with the saved settings by `load_claude_routes` and `save_omniroute`.
+static SUMMARY_BACKUP: std::sync::RwLock<Option<BackupRoute>> = std::sync::RwLock::new(None);
+
+fn set_summary_backup(b: Option<BackupRoute>) {
+    if let Ok(mut g) = SUMMARY_BACKUP.write() {
+        *g = b;
+    }
+}
+
+pub fn summary_backup() -> Option<BackupRoute> {
+    SUMMARY_BACKUP.read().ok().and_then(|g| g.clone())
+}
+
+/// The summary answered on the direct route (false) or through OmniRoute (true).
+pub fn record_summary_route(omniroute: bool) {
+    record_route(if omniroute { Route::OmniRoute } else { Route::Direct }, None);
 }
 
 /// A client for `model` from the saved routes, or the "no key" message.
@@ -111,6 +131,7 @@ pub async fn save_omniroute(pool: &SqlitePool, key: Option<&str>, model: &str) -
         .execute(pool)
         .await
         .map_err(|e| e.to_string())?;
+    load_claude_routes(pool).await?;
     Ok(())
 }
 

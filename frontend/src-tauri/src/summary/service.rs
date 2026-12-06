@@ -365,8 +365,15 @@ impl SummaryService {
             // These providers don't require API keys from the standard database column
             String::new()
         } else {
+            // Claude: refresh the OmniRoute backup; OmniRoute alone is enough.
+            let omniroute = if provider == LLMProvider::Claude {
+                crate::translation::routes::load_claude_routes(&pool).await.ok().and_then(|r| r.omniroute).is_some()
+            } else {
+                false
+            };
             match SettingsRepository::get_api_key(&pool, &model_provider).await {
                 Ok(Some(key)) if !key.is_empty() => key,
+                Ok(_) if omniroute => String::new(),
                 Ok(None) | Ok(Some(_)) => {
                     let err_msg = format!("API key not found for {}", &model_provider);
                     Self::fail_and_cleanup(&pool, &meeting_id, started_at, &err_msg).await;

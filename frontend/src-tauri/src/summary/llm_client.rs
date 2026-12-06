@@ -370,6 +370,101 @@ pub(crate) async fn generate_summary_capped(
     cancellation_token: Option<&CancellationToken>,
     output_cap: Option<u32>,
 ) -> Result<LlmCompletion, String> {
+    if provider != &LLMProvider::Claude {
+        return generate_once(
+            client, provider, model_name, api_key, system_prompt, user_prompt, ollama_endpoint,
+            custom_openai_endpoint, max_tokens, temperature, top_p, app_data_dir, cancellation_token,
+            output_cap, ANTHROPIC_BASE_URL,
+        )
+        .await;
+    }
+    claude_with_backup(
+        client, model_name, api_key, system_prompt, user_prompt, max_tokens, temperature, top_p,
+        cancellation_token, output_cap, ANTHROPIC_BASE_URL, crate::translation::routes::summary_backup(),
+    )
+    .await
+}
+
+/// Claude: the direct key on `direct_base` first, then `backup` (OmniRoute, its own key
+/// and model) on a failure.
+#[allow(clippy::too_many_arguments)]
+async fn claude_with_backup(
+    client: &Client,
+    model_name: &str,
+    api_key: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: Option<u32>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    cancellation_token: Option<&CancellationToken>,
+    output_cap: Option<u32>,
+    direct_base: &str,
+    backup: Option<crate::translation::routes::BackupRoute>,
+) -> Result<LlmCompletion, String> {
+    use crate::translation::routes::record_summary_route;
+    let provider = &LLMProvider::Claude;
+    let (ollama_endpoint, custom_openai_endpoint, app_data_dir) = (None, None, None);
+    let mut first_error: Option<String> = None;
+    if !api_key.trim().is_empty() {
+        match generate_once(
+            client, provider, model_name, api_key, system_prompt, user_prompt, ollama_endpoint,
+            custom_openai_endpoint, max_tokens, temperature, top_p, app_data_dir, cancellation_token,
+            output_cap, direct_base,
+        )
+        .await
+        {
+            Ok(c) => {
+                record_summary_route(false);
+                return Ok(c);
+            }
+            Err(e) if backup.is_none() || cancellation_token.is_some_and(|t| t.is_cancelled()) => return Err(e),
+            Err(e) => {
+                warn!("Claude summary request failed on the direct key; trying OmniRoute");
+                first_error = Some(e);
+            }
+        }
+    }
+    let Some(b) = backup else {
+        return Err("API key not found for claude".to_string());
+    };
+    match generate_once(
+        client, provider, &b.model, &b.api_key, system_prompt, user_prompt, ollama_endpoint,
+        custom_openai_endpoint, max_tokens, temperature, top_p, app_data_dir, cancellation_token,
+        output_cap, &b.base_url,
+    )
+    .await
+    {
+        Ok(c) => {
+            record_summary_route(true);
+            Ok(c)
+        }
+        // The direct route's error is the one to fix first.
+        Err(e) => Err(first_error.unwrap_or(e)),
+    }
+}
+
+const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
+
+/// One request on one route (`claude_base` is the Claude base URL; unused otherwise).
+#[allow(clippy::too_many_arguments)]
+async fn generate_once(
+    client: &Client,
+    provider: &LLMProvider,
+    model_name: &str,
+    api_key: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    ollama_endpoint: Option<&str>,
+    custom_openai_endpoint: Option<&str>,
+    max_tokens: Option<u32>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    app_data_dir: Option<&PathBuf>,
+    cancellation_token: Option<&CancellationToken>,
+    output_cap: Option<u32>,
+    claude_base: &str,
+) -> Result<LlmCompletion, String> {
     // Check if cancelled before starting
     if let Some(token) = cancellation_token {
         if token.is_cancelled() {
@@ -441,7 +536,7 @@ pub(crate) async fn generate_summary_capped(
                     .parse()
                     .map_err(|_| "Invalid anthropic version".to_string())?,
             );
-            ("https://api.anthropic.com/v1/messages".to_string(), header_map)
+            (format!("{}/v1/messages", claude_base.trim_end_matches('/')), header_map)
         }
         LLMProvider::BuiltInAI => {
             // This case is handled earlier with early returns
@@ -1080,6 +1175,45 @@ mod tests {
                 reasoning_stripped: false,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn claude_summary_falls_back_to_omniroute_with_its_own_model_and_key() {
+        use wiremock::matchers::{body_partial_json, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let direct = MockServer::start().await;
+        let omni = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/v1/messages")).respond_with(ResponseTemplate::new(400)).expect(1).mount(&direct).await;
+        Mock::given(method("POST")).and(path("/v1/messages"))
+            .and(header("x-api-key", "om-key"))
+            .and(body_partial_json(json!({ "model": "cc/claude-opus-4-6" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "content": [{ "type": "text", "text": "summary" }] })))
+            .expect(1)
+            .mount(&omni).await;
+        let backup = crate::translation::routes::BackupRoute {
+            base_url: omni.uri(),
+            api_key: "om-key".into(),
+            model: "cc/claude-opus-4-6".into(),
+        };
+        let client = Client::new();
+        let call = |key: &'static str, b: Option<crate::translation::routes::BackupRoute>| {
+            let (client, base) = (client.clone(), direct.uri());
+            async move {
+                claude_with_backup(&client, "claude-opus-5-5", key, "s", "u", None, None, None, None, None, &base, b).await
+            }
+        };
+        assert_eq!(call("d-key", Some(backup.clone())).await.unwrap().content, "summary");
+        // No backup: the direct error stands.
+        let direct2 = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(400)).mount(&direct2).await;
+        let err = claude_with_backup(&client, "m", "d", "s", "u", None, None, None, None, None, &direct2.uri(), None).await;
+        assert!(err.unwrap_err().contains("400"));
+        // No direct key: OmniRoute alone.
+        let omni2 = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(json!({ "content": [{ "type": "text", "text": "ok" }] }))).mount(&omni2).await;
+        let only = crate::translation::routes::BackupRoute { base_url: omni2.uri(), ..backup };
+        let got = claude_with_backup(&client, "m", "", "s", "u", None, None, None, None, None, "http://127.0.0.1:9", Some(only)).await;
+        assert_eq!(got.unwrap().content, "ok");
     }
 
     #[test]

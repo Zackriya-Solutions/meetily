@@ -255,11 +255,18 @@ pub async fn resolve_llm_config(pool: &sqlx::SqlitePool) -> Result<LlmConfig, St
             .ok_or_else(|| "Custom OpenAI provider selected but no configuration found".to_string())?;
         (c.api_key.unwrap_or_default(), c.model, Some(c.endpoint))
     } else {
+        // Claude: refresh the OmniRoute backup; OmniRoute alone is enough.
+        let omniroute = provider == LLMProvider::Claude
+            && crate::translation::routes::load_claude_routes(pool).await.ok().and_then(|r| r.omniroute).is_some();
         let key = SettingsRepository::get_api_key(pool, &provider_name)
             .await
             .map_err(|e| format!("Failed to read the API key: {e}"))?
-            .filter(|k| !k.trim().is_empty())
-            .ok_or_else(|| missing_key_message(&provider_name))?;
+            .filter(|k| !k.trim().is_empty());
+        let key = match key {
+            Some(k) => k,
+            None if omniroute => String::new(),
+            None => return Err(missing_key_message(&provider_name)),
+        };
         (key, config.model.clone(), None)
     };
     Ok(LlmConfig { provider, model, api_key, endpoint })
