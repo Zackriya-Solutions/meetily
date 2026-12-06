@@ -18,6 +18,9 @@ use super::tts::{TtsError, TtsProvider};
 #[derive(Debug, Clone, PartialEq)]
 pub enum QueueEvent {
     Speaking(u64),
+    /// The item's first audio was handed to the device (playback starts with it, after
+    /// the pre-buffer): sent once per item, after its `Speaking`.
+    FirstAudio(u64),
     Spoken(u64),
     Failed(u64, String),
     /// The output device stopped playing (a device fault, not a voice failure).
@@ -112,11 +115,18 @@ pub async fn speak_text(
 struct ClipTap<'a> {
     sink: &'a dyn SpeechSink,
     clip: Mutex<Option<ClipWriter>>,
+    /// Reports the first audio once: (item id, events).
+    first: Mutex<Option<(u64, &'a mpsc::UnboundedSender<QueueEvent>)>>,
 }
 
 impl SpeechSink for ClipTap<'_> {
     fn push_speech(&self, samples: &[f32], rate: u32) {
         self.sink.push_speech(samples, rate);
+        if !samples.is_empty() {
+            if let Some((id, events)) = self.first.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = events.send(QueueEvent::FirstAudio(id));
+            }
+        }
         if let Some(c) = self.clip.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             c.push(samples, rate);
         }
@@ -174,7 +184,11 @@ impl SpeakQueue {
                         }
                     };
                     let _ = events.send(QueueEvent::Speaking(id));
-                    let tap = ClipTap { sink: sink.as_ref(), clip: Mutex::new(target.clone().map(ClipWriter::start)) };
+                    let tap = ClipTap {
+                        sink: sink.as_ref(),
+                        clip: Mutex::new(target.clone().map(ClipWriter::start)),
+                        first: Mutex::new(Some((id, &events))),
+                    };
                     let run = speak_text(tts.as_ref(), &tap, Some(cost.as_ref()), &text);
                     let outcome = tokio::select! {
                         r = run => Some(r),
@@ -322,8 +336,25 @@ mod tests {
         }
     }
 
+    /// The next event other than `FirstAudio` (checked on its own below).
     async fn next(rx: &mut mpsc::UnboundedReceiver<QueueEvent>) -> QueueEvent {
-        tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("event").expect("open")
+        loop {
+            let e = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("event").expect("open");
+            if !matches!(e, QueueEvent::FirstAudio(_)) {
+                return e;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn first_audio_is_reported_once_between_speaking_and_spoken() {
+        let (_tts, _sink, _cost, q, mut rx) = setup();
+        q.enqueue(1, "hello".into());
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            got.push(tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("event").expect("open"));
+        }
+        assert_eq!(got, vec![QueueEvent::Speaking(1), QueueEvent::FirstAudio(1), QueueEvent::Spoken(1)]);
     }
 
     fn setup() -> (Arc<MockTts>, Arc<MockSink>, Arc<CostCounter>, SpeakQueue, mpsc::UnboundedReceiver<QueueEvent>) {
@@ -358,6 +389,10 @@ mod tests {
         assert_eq!(&pushed[..8], &[3.0; 8]);
         assert_eq!(&pushed[8..], &[9.0; 4]);
 
+        // Item 2's audio has started playing (its FirstAudio is already out).
+        while let Ok(e) = rx.try_recv() {
+            assert!(matches!(e, QueueEvent::FirstAudio(_)), "{e:?}");
+        }
         let before = sink.cuts.load(Ordering::SeqCst);
         q.stop();
         assert!(sink.cuts.load(Ordering::SeqCst) > before);

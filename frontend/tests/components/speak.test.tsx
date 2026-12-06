@@ -556,6 +556,12 @@ describe('combined screen feedback', () => {
     expect(stageTimings({ status: 'spoken', stages: { ...stages, transcribed: null } } as any)).toBe('Translation 1.7 s · Voice 0.4 s · Speaking 2.3 s');
     expect(stageTimings({ status: 'speaking', stages: { ...stages, reached: null } } as any)).toBeNull();
     expect(stageTimings({ status: 'pending_review', stages: { ...stages, sent: null, voice: null, reached: null } } as any)).toBeNull();
+    // Retranslated after an edit: only the latest request counts, not the editing.
+    const edited = { ...stages, asked: 2400, translated: 2700 };
+    expect(stageTimings({ status: 'spoken', stages: edited } as any)).toBe('Text 0.6 s · Translation 0.3 s · Voice 0.4 s · Speaking 2.3 s');
+    expect(stageLine({ status: 'spoken', stages: edited } as any)?.text).toBe('Heard → Translated → Sent → Reached Meet ✓ · 3.6 s');
+    // English edited by hand: no request, no translation time.
+    expect(stageTimings({ status: 'spoken', stages: { ...stages, asked: null } } as any)).toBe('Text 0.6 s · Voice 0.4 s · Speaking 2.3 s');
   });
 
   test('stage line shows times through Reached Meet', async () => {

@@ -23,6 +23,10 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 pub const ERR_GOOGLE_KEY: &str =
     "Google Translate rejected the request. Check the API key and that the Cloud Translation API is enabled for its project.";
+pub const ERR_GOOGLE_DAILY_LIMIT: &str =
+    "Google Translate's daily quota for this key is used up. Raise it in the Google Cloud Console (Quotas) or switch to Claude.";
+pub const ERR_GOOGLE_BILLING: &str =
+    "Google Translate needs billing enabled on the key's Google Cloud project.";
 pub const ERR_NEEDS_CLAUDE: &str =
     "Suggestions and additions use Claude: add the Anthropic API key and allow Claude translation in the settings.";
 
@@ -76,8 +80,10 @@ async fn translate_text(
     let status = response.status().as_u16();
     match status {
         200..=299 => {}
-        // The error body is not read into messages: it may echo the request.
-        400 | 401 | 403 => return Err(TranslateError::Service(ERR_GOOGLE_KEY.to_string())),
+        400 | 401 | 403 => {
+            let body: serde_json::Value = response.json().await.unwrap_or_default();
+            return Err(classify_rejection(&body));
+        }
         _ => return Err(TranslateError::Transient(format!("HTTP {status}"))),
     }
     let v: serde_json::Value = response.json().await.map_err(|_| TranslateError::BadShape)?;
@@ -86,6 +92,32 @@ async fn translate_text(
         return Err(TranslateError::BadShape);
     }
     Ok(out.to_string())
+}
+
+/// A 400/401/403 from Google, by its fixed reason codes only (the message text may echo
+/// the request and is never used): a per-minute rate limit is worth a retry; a daily
+/// quota or missing billing has its own message; anything else is the key.
+fn classify_rejection(body: &serde_json::Value) -> TranslateError {
+    let err = &body["error"];
+    let mut reasons: Vec<String> = Vec::new();
+    for list in [&err["errors"], &err["details"]] {
+        if let Some(items) = list.as_array() {
+            reasons.extend(items.iter().filter_map(|i| i["reason"].as_str()).map(str::to_ascii_lowercase));
+        }
+    }
+    if let Some(st) = err["status"].as_str() {
+        reasons.push(st.to_ascii_lowercase());
+    }
+    let has = |needle: &str| reasons.iter().any(|r| r.contains(needle));
+    if has("dailylimit") {
+        TranslateError::Service(ERR_GOOGLE_DAILY_LIMIT.to_string())
+    } else if has("ratelimit") || has("rate_limit") || has("quota") || has("resource_exhausted") {
+        TranslateError::Transient("rate limited".to_string())
+    } else if has("billing") {
+        TranslateError::Service(ERR_GOOGLE_BILLING.to_string())
+    } else {
+        TranslateError::Service(ERR_GOOGLE_KEY.to_string())
+    }
 }
 
 enum Step {
@@ -218,6 +250,19 @@ mod tests {
         Mock::given(method("POST")).respond_with(ResponseTemplate::new(503)).mount(&busy).await;
         let t = GoogleSpeakTranslator::new("k".into(), busy.uri(), None);
         assert!(matches!(&collect(&t, "مرحبا", false).await[..], [SpeakDelta::Failed(TranslateError::Transient(_))]));
+    }
+
+    #[test]
+    fn rejections_are_told_apart_by_reason_code_only() {
+        let body = |reason: &str| serde_json::json!({ "error": { "code": 403, "message": "echo مرحبا", "errors": [{ "reason": reason }] } });
+        assert!(matches!(classify_rejection(&body("userRateLimitExceeded")), TranslateError::Transient(_)));
+        assert!(matches!(classify_rejection(&body("rateLimitExceeded")), TranslateError::Transient(_)));
+        assert_eq!(classify_rejection(&body("dailyLimitExceeded")), TranslateError::Service(ERR_GOOGLE_DAILY_LIMIT.into()));
+        assert_eq!(classify_rejection(&body("billingNotEnabled")), TranslateError::Service(ERR_GOOGLE_BILLING.into()));
+        assert_eq!(classify_rejection(&body("keyInvalid")), TranslateError::Service(ERR_GOOGLE_KEY.into()));
+        let details = serde_json::json!({ "error": { "status": "INVALID_ARGUMENT", "details": [{ "reason": "API_KEY_INVALID" }] } });
+        assert_eq!(classify_rejection(&details), TranslateError::Service(ERR_GOOGLE_KEY.into()));
+        assert_eq!(classify_rejection(&serde_json::Value::Null), TranslateError::Service(ERR_GOOGLE_KEY.into()));
     }
 
     #[tokio::test]

@@ -104,7 +104,8 @@ pub enum UtteranceStatus {
 
 /// When a sentence passed each stage (wall clock, ms since the epoch): `heard` = the
 /// speech ended (or the text was typed), `transcribed` = its text came back from
-/// speech-to-text (voice only), `translated` = the English was complete, `sent` = handed
+/// speech-to-text (voice only), `asked` = the latest translation request started,
+/// `translated` = the English was complete, `sent` = handed
 /// to the voice, `voice` = its first audio was played on the meeting device, `reached` =
 /// its last sample was played there. A new translation clears the later stages; a new
 /// send clears `voice` and `reached`.
@@ -113,6 +114,9 @@ pub struct Stages {
     pub heard: Option<u64>,
     #[serde(default)]
     pub transcribed: Option<u64>,
+    /// The latest translation request started (after an edit or a retry too).
+    #[serde(default)]
+    pub asked: Option<u64>,
     pub translated: Option<u64>,
     pub sent: Option<u64>,
     #[serde(default)]
@@ -1172,7 +1176,12 @@ impl Actor {
         utt.u.improved = None;
         utt.u.enrichments.clear();
         utt.u.error = None;
-        utt.u.stages = Stages { heard: utt.u.stages.heard, transcribed: utt.u.stages.transcribed, ..Stages::default() };
+        utt.u.stages = Stages {
+            heard: utt.u.stages.heard,
+            transcribed: utt.u.stages.transcribed,
+            asked: Some(now_ms()),
+            ..Stages::default()
+        };
         utt.english_input = crate::translation::detect::needs_translation(&utt.u.said);
         if utt.english_input && utt.u.source == UtteranceSource::Voice {
             utt.manual = true;
@@ -1239,7 +1248,7 @@ impl Actor {
         if self.status(id) != Some(UtteranceStatus::Transcribing) {
             return; // discarded meanwhile
         }
-        if let Some(u) = self.utts.get_mut(&id) {
+        if let (Ok(_), Some(u)) = (&result, self.utts.get_mut(&id)) {
             u.u.stages.transcribed = Some(now_ms());
         }
         match result {
@@ -1495,10 +1504,18 @@ impl Actor {
                         if let Some(at) = self.meeting.now() {
                             self.started_at.entry(id).or_insert(at);
                         }
-                        if let Some(u) = self.utts.get_mut(&id) {
-                            u.u.stages.voice = Some(now_ms());
-                        }
                         self.set_status(id, UtteranceStatus::Speaking);
+                    }
+                }
+            }
+            QueueEvent::FirstAudio(qid) => {
+                // Playback starts with the first audio (the voice service has answered).
+                if let Some(&(id, None)) = self.in_queue.get(&qid) {
+                    if self.status(id) == Some(UtteranceStatus::Speaking) {
+                        if let Some(u) = self.utts.get_mut(&id).filter(|u| u.u.stages.voice.is_none()) {
+                            u.u.stages.voice = Some(now_ms());
+                            self.emit_utt(id);
+                        }
                     }
                 }
             }
@@ -1879,6 +1896,8 @@ impl Actor {
                 if utt.u.said.is_empty() {
                     let pcm = utt.pcm.take().ok_or("Nothing to retry: say it again.")?;
                     utt.epoch += 1;
+                    // Speech-to-text starts again now: the wait before the retry is not counted.
+                    utt.u.stages = Stages { heard: Some(now_ms()), ..Stages::default() };
                     self.set_status(id, UtteranceStatus::Transcribing);
                     self.cost.add_stt_seconds(pcm.len() as f64 / STT_RATE);
                     self.emit_cost();
@@ -2995,7 +3014,8 @@ mod tests {
         h.session.send(a).await.unwrap();
         let u = wait_status(&h, a, UtteranceStatus::Speaking).await;
         assert!(u.stages.sent.expect("sent") >= translated);
-        assert!(u.stages.voice.expect("first audio played") >= u.stages.sent.unwrap());
+        // Still filling the pre-buffer (the voice has not answered enough): no audio yet.
+        assert_eq!(u.stages.voice, None);
         assert_eq!(u.stages.transcribed, None, "typed: no speech-to-text");
         assert_eq!(u.stages.reached, None, "still playing: not reached");
         h.session.stop_audio().await.unwrap();
@@ -3525,7 +3545,7 @@ mod tests {
         let v = serde_json::to_value(&u).unwrap();
         assert!(v.get("audioClip").is_none());
         assert_eq!(v["maybeOther"], false);
-        assert_eq!(v["stages"], serde_json::json!({ "heard": null, "transcribed": null, "translated": null, "sent": null, "voice": null, "reached": null }));
+        assert_eq!(v["stages"], serde_json::json!({ "heard": null, "transcribed": null, "asked": null, "translated": null, "sent": null, "voice": null, "reached": null }));
         assert_eq!(v["status"], "pending_review");
         assert_eq!(v["source"], "typed");
         assert!(v.get("error").is_none());

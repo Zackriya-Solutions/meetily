@@ -65,6 +65,8 @@ export interface Stages {
   heard: number | null;
   /** The voice sentence's text came back from speech-to-text (absent for typed text). */
   transcribed?: number | null;
+  /** The latest translation request started (null: the English was edited by hand). */
+  asked?: number | null;
   translated: number | null;
   sent: number | null;
   /** The first audio was played on the meeting device. */
@@ -197,6 +199,18 @@ export function formatSpeakCost(cost: SpeakCost, compact = false): string {
 
 const STAGE_LABELS = ['Heard', 'Translated', 'Sent'] as const;
 
+/** Speech-to-text wait (voice sentences only). */
+const textMs = (s: Stages) => (s.transcribed != null && s.heard != null ? Math.max(0, s.transcribed - s.heard) : 0);
+/**
+ * The latest translation request (waits for review, editing or retry are not counted).
+ * Older records without `asked` count from when the text was ready.
+ */
+const translationMs = (s: Stages) => {
+  if (s.translated == null) return 0;
+  const from = s.asked !== undefined ? s.asked : (s.transcribed ?? s.heard);
+  return from == null ? 0 : Math.max(0, s.translated - from);
+};
+
 /**
  * `Heard → Translated → Sent → Reached Meet ✓ · {s} s` once the sentence reached the
  * meeting, the stages so far while it is on its way, null before it was sent. `{s}` is
@@ -208,7 +222,7 @@ export function stageLine(u: Pick<Utterance, 'status' | 'stages'>): { text: stri
   if (!s || s.sent == null || !['queued', 'speaking', 'spoken'].includes(u.status)) return null;
   const steps = STAGE_LABELS.join(' → ');
   if (s.reached == null || u.status !== 'spoken') return { text: `${steps} → …`, done: false };
-  const ms = Math.max(0, (s.translated ?? s.sent) - (s.heard ?? s.translated ?? s.sent)) + Math.max(0, s.reached - s.sent);
+  const ms = textMs(s) + translationMs(s) + Math.max(0, s.reached - s.sent);
   return { text: `${steps} → Reached Meet ✓ · ${(ms / 1000).toFixed(1)} s`, done: true };
 }
 
@@ -224,9 +238,9 @@ export function stageTimings(u: Pick<Utterance, 'status' | 'stages'>): string | 
   const s = u.stages;
   if (!s || u.status !== 'spoken' || s.reached == null || s.sent == null || s.translated == null) return null;
   const parts: string[] = [];
-  if (s.transcribed != null && s.heard != null) parts.push(`Text ${secs(s.transcribed - s.heard)}`);
-  const from = s.transcribed ?? s.heard;
-  if (from != null) parts.push(`Translation ${secs(s.translated - from)}`);
+  if (s.transcribed != null && s.heard != null) parts.push(`Text ${secs(textMs(s))}`);
+  // Edited by hand (no request): no translation time.
+  if (s.asked !== null) parts.push(`Translation ${secs(translationMs(s))}`);
   if (s.voice != null) {
     parts.push(`Voice ${secs(s.voice - s.sent)}`);
     parts.push(`Speaking ${secs(s.reached - s.voice)}`);
