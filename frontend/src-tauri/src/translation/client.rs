@@ -31,6 +31,11 @@ pub struct ClaudeTranslator {
     api_key: String,
     model: String,
     base_url: String,
+    /// The second route (OmniRoute), tried when the first one fails.
+    backup: Option<super::routes::BackupRoute>,
+    /// The first route failed in a way that lasts (key, access, usage limit): requests go
+    /// to the backup first from now on (shared by clones of this client).
+    backup_first: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 // Manual Debug so the API key can never leak through `{:?}`.
@@ -110,7 +115,20 @@ impl ClaudeTranslator {
             .timeout(REQUEST_TIMEOUT)
             .build()
             .unwrap_or_default();
-        Self { http, api_key, model, base_url: base_url.trim_end_matches('/').to_string() }
+        Self {
+            http,
+            api_key,
+            model,
+            base_url: base_url.trim_end_matches('/').to_string(),
+            backup: None,
+            backup_first: Default::default(),
+        }
+    }
+
+    /// Also try `backup` (its own URL, key and model) when this route fails.
+    pub fn with_backup(mut self, backup: super::routes::BackupRoute) -> Self {
+        self.backup = Some(backup);
+        self
     }
 
     fn max_tokens_for(n: usize) -> u32 {
@@ -256,17 +274,90 @@ async fn classify_bad_request(mut response: reqwest::Response) -> TranslateError
 }
 
 impl ClaudeTranslator {
-    /// POST one Messages request and return the response once its status is a success;
-    /// a failing status is classified into a `TranslateError`.
+    /// POST one Messages request on the first route, then on the backup route when the
+    /// first fails (key, access, model, usage limit, network or service busy). The route
+    /// that answered (or the last error) is recorded for the settings.
     async fn post(&self, body: &serde_json::Value) -> Result<reqwest::Response, TranslateError> {
-        let key = reqwest::header::HeaderValue::from_str(&self.api_key).map_err(|_| TranslateError::Auth)?;
+        use std::sync::atomic::Ordering;
+        use super::routes::{record_route, Route};
+        let Some(backup) = self.backup.as_ref() else {
+            return self.post_primary(body).await;
+        };
+        if self.backup_first.load(Ordering::Relaxed) {
+            if let Ok(r) = self.post_backup(backup, body).await {
+                record_route(Route::OmniRoute, None);
+                return Ok(r);
+            }
+            // Retry the direct route: its limit or key may be fixed by now.
+            let r = self.post_primary(body).await;
+            if r.is_ok() {
+                self.backup_first.store(false, Ordering::Relaxed);
+                record_route(Route::Direct, None);
+            }
+            return r;
+        }
+        match self.post_primary(body).await {
+            Ok(r) => {
+                record_route(Route::Direct, None);
+                Ok(r)
+            }
+            Err(TranslateError::Refusal) => Err(TranslateError::Refusal),
+            Err(first) => {
+                let lasting = matches!(
+                    first,
+                    TranslateError::Auth | TranslateError::Forbidden | TranslateError::UsageLimit { .. }
+                );
+                match self.post_backup(backup, body).await {
+                    Ok(r) => {
+                        if lasting {
+                            self.backup_first.store(true, Ordering::Relaxed);
+                        }
+                        record_route(Route::OmniRoute, Some(&first));
+                        Ok(r)
+                    }
+                    // The direct route's reason is the one the user can act on first.
+                    Err(_) => Err(first),
+                }
+            }
+        }
+    }
+
+    async fn post_primary(&self, body: &serde_json::Value) -> Result<reqwest::Response, TranslateError> {
+        let fallbacks = model_support(&self.model).fallbacks;
+        self.post_to(&self.base_url, &self.api_key, fallbacks, body).await
+    }
+
+    /// The backup route gets its own model; Anthropic-only parameters are left out.
+    async fn post_backup(
+        &self,
+        backup: &super::routes::BackupRoute,
+        body: &serde_json::Value,
+    ) -> Result<reqwest::Response, TranslateError> {
+        let mut body = body.clone();
+        body["model"] = serde_json::Value::String(backup.model.clone());
+        if let Some(o) = body.as_object_mut() {
+            o.remove("fallbacks");
+            o.remove("output_config");
+        }
+        self.post_to(&backup.base_url, &backup.api_key, false, &body).await
+    }
+
+    /// One POST to `{base}/v1/messages`; a failing status is classified into a `TranslateError`.
+    async fn post_to(
+        &self,
+        base_url: &str,
+        api_key: &str,
+        fallback_beta: bool,
+        body: &serde_json::Value,
+    ) -> Result<reqwest::Response, TranslateError> {
+        let key = reqwest::header::HeaderValue::from_str(api_key).map_err(|_| TranslateError::Auth)?;
         let mut request = self
             .http
-            .post(format!("{}/v1/messages", self.base_url))
+            .post(format!("{}/v1/messages", base_url))
             .header("x-api-key", key)
             .header("anthropic-version", "2023-06-01");
         // The beta header goes only with the `fallbacks` parameter it enables.
-        if model_support(&self.model).fallbacks {
+        if fallback_beta {
             request = request.header("anthropic-beta", FALLBACK_BETA);
         }
         let response = request

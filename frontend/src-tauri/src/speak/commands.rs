@@ -205,29 +205,27 @@ pub const ERR_NO_GOOGLE_CONSENT: &str = "Allow sending your sentences to Google 
 pub fn choose_translator(
     s: &SpeakSettings,
     claude_allowed: bool,
-    claude_key: Option<String>,
+    claude: crate::translation::routes::ClaudeRoutes,
     google_allowed: bool,
     google_key: Option<String>,
     google_base_url: &str,
 ) -> Result<Arc<dyn SpeakTranslator>, String> {
-    let claude = |key: String| -> Arc<dyn SpeakTranslator> {
-        Arc::new(ClaudeSpeakTranslator {
-            client: ClaudeTranslator::new(key, s.translation_model.clone()),
-            model: s.translation_model.clone(),
-        })
+    let claude_translator = |client: ClaudeTranslator| -> Arc<dyn SpeakTranslator> {
+        Arc::new(ClaudeSpeakTranslator { client, model: s.translation_model.clone() })
     };
+    let claude_client = claude.client(&s.translation_model);
     if s.translation_provider == settings::TRANSLATION_GOOGLE {
         if !google_allowed {
             return Err(ERR_NO_GOOGLE_CONSENT.to_string());
         }
         let key = google_key.ok_or(ERR_NO_GOOGLE_KEY)?;
-        let fallback = claude_key.filter(|_| claude_allowed).map(claude);
+        let fallback = claude_client.filter(|_| claude_allowed).map(claude_translator);
         return Ok(Arc::new(google::GoogleSpeakTranslator::new(key, google_base_url.to_string(), fallback)));
     }
     if !claude_allowed {
         return Err(crate::translation::session::ERR_NO_CONSENT.to_string());
     }
-    Ok(claude(claude_key.ok_or(crate::translation::session::ERR_NO_API_KEY)?))
+    Ok(claude_translator(claude_client.ok_or(crate::translation::session::ERR_NO_API_KEY)?))
 }
 
 /// Saves the Google Cloud Translation key (blank clears it). It is never read back.
@@ -332,16 +330,11 @@ async fn build_running<R: Runtime>(
     let claude_allowed =
         consent.get(crate::translation::session::CLAUDE_TRANSLATION_CONSENT_KEY).copied().unwrap_or(false);
     let eleven_key = tts::load_api_key(&pool).await?;
-    let claude_key = crate::database::repositories::setting::SettingsRepository::get_api_key(&pool, "claude")
-        .await
-        .ok()
-        .flatten()
-        .map(|k| k.trim().to_string())
-        .filter(|k| !k.is_empty());
+    let claude_routes = crate::translation::routes::load_claude_routes(&pool).await?;
     let translator = choose_translator(
         &s,
         claude_allowed,
-        claude_key,
+        claude_routes,
         consent.get(google::GOOGLE_TRANSLATE_CONSENT_KEY).copied().unwrap_or(false),
         settings::load_google_key(&pool).await?,
         google::GOOGLE_TRANSLATE_BASE_URL,
@@ -735,8 +728,9 @@ mod tests {
         let claude = SpeakSettings::defaults();
         let google = SpeakSettings { translation_provider: "google".into(), ..SpeakSettings::defaults() };
         let k = || Some("k".to_string());
+        let routes = |key: Option<String>| crate::translation::routes::ClaudeRoutes { direct_key: key, omniroute: None };
         let pick = |s: &SpeakSettings, ca: bool, ck: Option<String>, ga: bool, gk: Option<String>| {
-            choose_translator(s, ca, ck, ga, gk, "http://127.0.0.1:9").map(|_| ())
+            choose_translator(s, ca, routes(ck), ga, gk, "http://127.0.0.1:9").map(|_| ())
         };
         assert_eq!(pick(&claude, true, k(), false, None), Ok(()));
         assert_eq!(pick(&claude, false, k(), true, k()), Err(crate::translation::session::ERR_NO_CONSENT.to_string()));
@@ -746,7 +740,7 @@ mod tests {
         assert_eq!(pick(&google, true, k(), false, k()), Err(ERR_NO_GOOGLE_CONSENT.to_string()));
         assert_eq!(pick(&google, true, k(), true, None), Err(ERR_NO_GOOGLE_KEY.to_string()));
         // Without Claude, a suggestion says what it needs instead of failing silently.
-        let t = choose_translator(&google, false, k(), true, k(), "http://127.0.0.1:9").unwrap();
+        let t = choose_translator(&google, false, routes(k()), true, k(), "http://127.0.0.1:9").unwrap();
         assert_eq!(t.complete("s".into(), "u".into()).await, Err(google::ERR_NEEDS_CLAUDE.to_string()));
     }
 

@@ -5,6 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import { Switch } from '@/components/ui/switch';
 import { ConsentDialog } from '@/components/ConsentDialog';
+import { ClaudeRoutesSettings } from '@/components/ClaudeRoutesSettings';
 import {
   CLAUDE_TRANSLATION_CONSENT_TEXT,
   CLAUDE_TRANSLATION_CONSENT_TITLE,
@@ -140,6 +141,8 @@ export function TranslationSettings() {
         <h3 className="text-base font-semibold text-gray-900">Translation</h3>
         <p className="text-sm text-gray-600">Show an Arabic translation under English transcript lines.</p>
       </div>
+
+      <ClaudeRoutesSettings />
 
       <label className="block space-y-1 text-sm">
         <span className="font-medium">Provider</span>

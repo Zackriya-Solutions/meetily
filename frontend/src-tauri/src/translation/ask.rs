@@ -145,15 +145,8 @@ pub async fn ask_meeting<R: Runtime>(
     if !consent.get(super::session::CLAUDE_TRANSLATION_CONSENT_KEY).copied().unwrap_or(false) {
         return Err(super::session::ERR_NO_CONSENT.to_string());
     }
-    let key = crate::database::repositories::setting::SettingsRepository::get_api_key(&pool, "claude")
-        .await
-        .ok()
-        .flatten()
-        .map(|k| k.trim().to_string())
-        .filter(|k| !k.is_empty())
-        .ok_or(super::session::ERR_NO_API_KEY)?;
     let model = ASK_MODEL.to_string();
-    let client = ClaudeTranslator::new(key, model.clone());
+    let client = super::routes::claude_client(&pool, &model).await?;
     let body = build_ask_request(&model, &transcript, &question);
     let emit = |text: &str, done: bool| {
         let _ = app.emit(ASK_EVENT, serde_json::json!({ "id": id, "text": text, "done": done }));

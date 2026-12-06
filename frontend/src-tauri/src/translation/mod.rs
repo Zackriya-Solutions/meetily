@@ -10,6 +10,7 @@ pub mod enhancement;
 pub mod enrich;
 pub mod meeting;
 pub mod prompt;
+pub mod routes;
 pub mod rolling_summary;
 pub mod session;
 pub mod settings;

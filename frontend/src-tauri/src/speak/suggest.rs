@@ -238,16 +238,9 @@ pub async fn speak_suggest(
     if !consent.get(crate::translation::session::CLAUDE_TRANSLATION_CONSENT_KEY).copied().unwrap_or(false) {
         return Err(crate::translation::session::ERR_NO_CONSENT.to_string());
     }
-    let key = crate::database::repositories::setting::SettingsRepository::get_api_key(pool, "claude")
-        .await
-        .ok()
-        .flatten()
-        .map(|k| k.trim().to_string())
-        .filter(|k| !k.is_empty())
-        .ok_or(crate::translation::session::ERR_NO_API_KEY)?;
     let model = super::settings::load_speak_settings(pool).await?.translation_model;
+    let client = crate::translation::routes::claude_client(pool, &model).await?;
     let ctx = tokio::task::spawn_blocking(current_context).await.map_err(|e| e.to_string())?;
-    let client = ClaudeTranslator::new(key, model.clone());
     suggest(&client, &model, &ctx, &text).await.map_err(|e| {
         log::warn!("Speak suggestion failed: {}", match &e {
             TranslateError::UsageLimit { .. } => "usage limit",
