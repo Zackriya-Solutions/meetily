@@ -53,8 +53,12 @@ export type UtteranceStatus =
 /** Wall-clock ms when the sentence passed each stage (null: not yet). */
 export interface Stages {
   heard: number | null;
+  /** The voice sentence's text came back from speech-to-text (absent for typed text). */
+  transcribed?: number | null;
   translated: number | null;
   sent: number | null;
+  /** The first audio was played on the meeting device. */
+  voice?: number | null;
   /** The last sample was played on the meeting device. */
   reached: number | null;
 }
@@ -196,6 +200,28 @@ export function stageLine(u: Pick<Utterance, 'status' | 'stages'>): { text: stri
   if (s.reached == null || u.status !== 'spoken') return { text: `${steps} → …`, done: false };
   const ms = Math.max(0, (s.translated ?? s.sent) - (s.heard ?? s.translated ?? s.sent)) + Math.max(0, s.reached - s.sent);
   return { text: `${steps} → Reached Meet ✓ · ${(ms / 1000).toFixed(1)} s`, done: true };
+}
+
+const secs = (ms: number) => `${(Math.max(0, ms) / 1000).toFixed(1)} s`;
+
+/**
+ * Where the time went once the sentence reached the meeting:
+ * `Text {a} s · Translation {b} s · Voice {c} s · Speaking {d} s`. Text is the
+ * speech-to-text wait (voice only), Voice the wait for the first audio after Send,
+ * Speaking how long it played. The wait for review is never counted. Null until reached.
+ */
+export function stageTimings(u: Pick<Utterance, 'status' | 'stages'>): string | null {
+  const s = u.stages;
+  if (!s || u.status !== 'spoken' || s.reached == null || s.sent == null || s.translated == null) return null;
+  const parts: string[] = [];
+  if (s.transcribed != null && s.heard != null) parts.push(`Text ${secs(s.transcribed - s.heard)}`);
+  const from = s.transcribed ?? s.heard;
+  if (from != null) parts.push(`Translation ${secs(s.translated - from)}`);
+  if (s.voice != null) {
+    parts.push(`Voice ${secs(s.voice - s.sent)}`);
+    parts.push(`Speaking ${secs(s.reached - s.voice)}`);
+  }
+  return parts.length ? parts.join(' · ') : null;
 }
 
 /** A `speak-notice` worth a toast in the main window (a sentence failure is on its card). */

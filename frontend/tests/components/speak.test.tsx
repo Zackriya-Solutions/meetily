@@ -6,7 +6,7 @@ import { SpeakSettings } from '../../src/components/Speak/SpeakSettings';
 import { SpeakWidgetControls } from '../../src/components/Speak/SpeakWidgetControls';
 import { Switch } from '../../src/components/ui/switch';
 import type { SpeakApi, SpeakSettingsData, Utterance } from '../../src/lib/speak';
-import { speakClock, formatSpeakCost, MEET_SILENT_HINT, speakWidgetStatus, stageLine, SPEAK_EDIT_EVENT, requestCardEdit } from '../../src/lib/speak';
+import { speakClock, formatSpeakCost, MEET_SILENT_HINT, speakWidgetStatus, stageLine, stageTimings, SPEAK_EDIT_EVENT, requestCardEdit } from '../../src/lib/speak';
 import { SpeakTypeBox } from '../../src/components/Speak/SpeakTypeBox';
 import { RecordingWidget } from '../../src/components/RecordingWidget/RecordingWidget';
 
@@ -547,6 +547,15 @@ describe('combined screen feedback', () => {
     f.fire('speak-partial', { text: 'كلام' });
     f.fire('speak-state', { state: 'paused' });
     expect(all()).not.toContain('يسمع:');
+  });
+
+  test('stage timings show where the time went', () => {
+    const stages = { heard: 1000, transcribed: 1600, translated: 2700, sent: 9000, voice: 9400, reached: 11700 };
+    expect(stageTimings({ status: 'spoken', stages } as any)).toBe('Text 0.6 s · Translation 1.1 s · Voice 0.4 s · Speaking 2.3 s');
+    // Typed text: no speech-to-text step; translation counts from when it was typed.
+    expect(stageTimings({ status: 'spoken', stages: { ...stages, transcribed: null } } as any)).toBe('Translation 1.7 s · Voice 0.4 s · Speaking 2.3 s');
+    expect(stageTimings({ status: 'speaking', stages: { ...stages, reached: null } } as any)).toBeNull();
+    expect(stageTimings({ status: 'pending_review', stages: { ...stages, sent: null, voice: null, reached: null } } as any)).toBeNull();
   });
 
   test('stage line shows times through Reached Meet', async () => {

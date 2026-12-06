@@ -103,14 +103,20 @@ pub enum UtteranceStatus {
 }
 
 /// When a sentence passed each stage (wall clock, ms since the epoch): `heard` = the
-/// speech ended (or the text was typed), `translated` = the English was complete,
-/// `sent` = handed to the voice, `reached` = its last sample was played on the meeting
-/// device. A new translation clears the later stages; a new send clears `reached`.
+/// speech ended (or the text was typed), `transcribed` = its text came back from
+/// speech-to-text (voice only), `translated` = the English was complete, `sent` = handed
+/// to the voice, `voice` = its first audio was played on the meeting device, `reached` =
+/// its last sample was played there. A new translation clears the later stages; a new
+/// send clears `voice` and `reached`.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stages {
     pub heard: Option<u64>,
+    #[serde(default)]
+    pub transcribed: Option<u64>,
     pub translated: Option<u64>,
     pub sent: Option<u64>,
+    #[serde(default)]
+    pub voice: Option<u64>,
     pub reached: Option<u64>,
 }
 
@@ -1162,7 +1168,7 @@ impl Actor {
         utt.u.improved = None;
         utt.u.enrichments.clear();
         utt.u.error = None;
-        utt.u.stages = Stages { heard: utt.u.stages.heard, ..Stages::default() };
+        utt.u.stages = Stages { heard: utt.u.stages.heard, transcribed: utt.u.stages.transcribed, ..Stages::default() };
         utt.english_input = crate::translation::detect::needs_translation(&utt.u.said);
         if utt.english_input && utt.u.source == UtteranceSource::Voice {
             utt.manual = true;
@@ -1228,6 +1234,9 @@ impl Actor {
     fn on_transcribed(&mut self, id: u64, result: Result<String, String>, pcm: Vec<f32>) {
         if self.status(id) != Some(UtteranceStatus::Transcribing) {
             return; // discarded meanwhile
+        }
+        if let Some(u) = self.utts.get_mut(&id) {
+            u.u.stages.transcribed = Some(now_ms());
         }
         match result {
             Ok(text) => match non_empty(text) {
@@ -1380,6 +1389,7 @@ impl Actor {
         utt.u.status = UtteranceStatus::Queued;
         utt.u.error = None;
         utt.u.stages.sent = Some(now_ms());
+        utt.u.stages.voice = None;
         utt.u.stages.reached = None;
         let accepted: Vec<String> = utt
             .u
@@ -1480,6 +1490,9 @@ impl Actor {
                     if self.status(id) == Some(UtteranceStatus::Queued) {
                         if let Some(at) = self.meeting.now() {
                             self.started_at.entry(id).or_insert(at);
+                        }
+                        if let Some(u) = self.utts.get_mut(&id) {
+                            u.u.stages.voice = Some(now_ms());
                         }
                         self.set_status(id, UtteranceStatus::Speaking);
                     }
@@ -1833,7 +1846,12 @@ impl Actor {
                     utt.u.heard = Some(english);
                     utt.u.back = None;
                     utt.u.enrichments.clear();
-                    utt.u.stages = Stages { heard: utt.u.stages.heard, translated: Some(now_ms()), ..Stages::default() };
+                    utt.u.stages = Stages {
+                        heard: utt.u.stages.heard,
+                        transcribed: utt.u.stages.transcribed,
+                        translated: Some(now_ms()),
+                        ..Stages::default()
+                    };
                     self.forget_additions(id);
                     self.set_status(id, UtteranceStatus::PendingReview);
                     self.release_auto();
@@ -1868,6 +1886,7 @@ impl Actor {
                 } else if utt.ready && utt.u.heard.is_some() {
                     // The translation was fine; speaking failed: send it again after review.
                     utt.u.stages.sent = None;
+                    utt.u.stages.voice = None;
                     utt.u.stages.reached = None;
                     self.set_status(id, UtteranceStatus::PendingReview);
                 } else {
@@ -2972,6 +2991,8 @@ mod tests {
         h.session.send(a).await.unwrap();
         let u = wait_status(&h, a, UtteranceStatus::Speaking).await;
         assert!(u.stages.sent.expect("sent") >= translated);
+        assert!(u.stages.voice.expect("first audio played") >= u.stages.sent.unwrap());
+        assert_eq!(u.stages.transcribed, None, "typed: no speech-to-text");
         assert_eq!(u.stages.reached, None, "still playing: not reached");
         h.session.stop_audio().await.unwrap();
         let u = wait_status(&h, a, UtteranceStatus::Interrupted).await;
@@ -2982,10 +3003,21 @@ mod tests {
         h.session.send(b).await.unwrap();
         let u = wait_status(&h, b, UtteranceStatus::Spoken).await;
         let s = u.stages;
-        let (h0, t, se, r) = (s.heard.unwrap(), s.translated.unwrap(), s.sent.unwrap(), s.reached.expect("reached"));
-        assert!(h0 <= t && t <= se && se <= r, "{s:?}");
+        let (h0, t, se, vo, r) =
+            (s.heard.unwrap(), s.translated.unwrap(), s.sent.unwrap(), s.voice.expect("voice"), s.reached.expect("reached"));
+        assert!(h0 <= t && t <= se && se <= vo && vo <= r, "{s:?}");
         let v = serde_json::to_value(&u).unwrap();
         assert!(v["stages"]["reached"].is_u64(), "{v}");
+    }
+
+    #[tokio::test]
+    async fn voice_sentence_records_when_its_text_came_back() {
+        let h = harness("review", "correct");
+        h.session.capture_event(CaptureEvent::Segment(vec![0.2; 1600]));
+        let u = wait_status(&h, 1, UtteranceStatus::PendingReview).await;
+        let s = u.stages;
+        let (heard, text, translated) = (s.heard.unwrap(), s.transcribed.expect("transcribed"), s.translated.unwrap());
+        assert!(heard <= text && text <= translated, "{s:?}");
     }
 
     #[tokio::test]
@@ -3489,7 +3521,7 @@ mod tests {
         let v = serde_json::to_value(&u).unwrap();
         assert!(v.get("audioClip").is_none());
         assert_eq!(v["maybeOther"], false);
-        assert_eq!(v["stages"], serde_json::json!({ "heard": null, "translated": null, "sent": null, "reached": null }));
+        assert_eq!(v["stages"], serde_json::json!({ "heard": null, "transcribed": null, "translated": null, "sent": null, "voice": null, "reached": null }));
         assert_eq!(v["status"], "pending_review");
         assert_eq!(v["source"], "typed");
         assert!(v.get("error").is_none());

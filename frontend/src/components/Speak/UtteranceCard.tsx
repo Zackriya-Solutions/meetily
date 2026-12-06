@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { MAYBE_OTHER_LABEL, speakClock, STATUS_LABEL, stageLine, takeCardClick, type Utterance } from '@/lib/speak';
+import { MAYBE_OTHER_LABEL, speakClock, STATUS_LABEL, stageLine, stageTimings, takeCardClick, type Utterance } from '@/lib/speak';
 import type { SpeakController } from '@/lib/speak';
 import { ClipButton } from './ClipButton';
 
@@ -73,6 +73,7 @@ export function UtteranceCard({ utterance: u, actions, compact = false, onEdit, 
 
   const additions = u.enrichments.filter(e => e.status !== 'rejected');
   const stage = stageLine(u);
+  const timings = stageTimings(u);
   // Clicks in the widget must never move focus away from the meeting app.
   const keepFocus = compact ? (e: { preventDefault(): void }) => e.preventDefault() : undefined;
 
@@ -155,6 +156,7 @@ export function UtteranceCard({ utterance: u, actions, compact = false, onEdit, 
         <div className="flex items-center gap-2">
           {!compact && u.audioClipPath && <ClipButton clip={{ path: u.audioClipPath }} />}
           {stage && <p className={`${tag} ${stage.done ? 'text-green-700' : 'text-blue-700'}`}>{stage.text}</p>}
+          {timings && <p data-testid="stage-timings" className={`${tag} text-gray-500`}>{timings}</p>}
         </div>
       ) : null}
 
