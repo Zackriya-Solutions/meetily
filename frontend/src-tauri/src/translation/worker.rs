@@ -116,18 +116,24 @@ pub enum TranslateError {
     Transient(String),
     /// A coalesced reply could not be split back into one text per line.
     BadShape,
+    /// Another translation service refused the request; the text is our own message for
+    /// the user (never the provider's reply).
+    Service(String),
 }
 
 impl TranslateError {
     /// Retrying cannot help: translation is switched off with one message.
     pub fn is_fatal(&self) -> bool {
-        matches!(self, Self::Auth | Self::Forbidden | Self::Rejected | Self::UsageLimit { .. })
+        matches!(self, Self::Auth | Self::Forbidden | Self::Rejected | Self::UsageLimit { .. } | Self::Service(_))
     }
 
     /// The message shown once when a fatal error switches translation off.
     pub fn fatal_message(&self) -> String {
         if let Self::UsageLimit { until } = self {
             return format!("Translation stopped: {}", usage_limit_text(until.as_deref()));
+        }
+        if let Self::Service(message) = self {
+            return message.clone();
         }
         match self {
             Self::Forbidden => "Translation stopped: the API key lacks access to this model. Choose another model in settings.".to_string(),

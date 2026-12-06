@@ -452,7 +452,11 @@ pub fn level_for(setting: &str) -> EnhanceLevel {
 /// User-facing reason for a failed translation (never the provider's text).
 pub fn translate_error_message(e: &TranslateError) -> String {
     match e {
-        TranslateError::Auth | TranslateError::Forbidden | TranslateError::Rejected | TranslateError::UsageLimit { .. } => e.fatal_message(),
+        TranslateError::Auth
+        | TranslateError::Forbidden
+        | TranslateError::Rejected
+        | TranslateError::UsageLimit { .. }
+        | TranslateError::Service(_) => e.fatal_message(),
         TranslateError::Refusal => "Claude declined to translate this sentence.".to_string(),
         TranslateError::Transient(_) => "Translation failed (network or service busy). Retry.".to_string(),
         TranslateError::BadShape => "The translation came back incomplete. Retry.".to_string(),

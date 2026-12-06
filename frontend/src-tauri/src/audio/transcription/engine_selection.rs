@@ -228,7 +228,7 @@ pub async fn save_engine_settings(pool: &SqlitePool, s: &EngineSettings) -> Resu
 /// Keys `set_cloud_consent` accepts: cloud transcription providers plus the
 /// translation consent (`translation::session::CLAUDE_TRANSLATION_CONSENT_KEY`).
 const CONSENT_KEYS: &[&str] =
-    &["deepgram", "openai", "speechmatics", "custom-openai", "elevenlabs", "claude-translation"];
+    &["deepgram", "openai", "speechmatics", "custom-openai", "elevenlabs", "claude-translation", "google-translate"];
 
 /// Grant or withdraw one consent without touching the others.
 pub async fn set_cloud_consent(pool: &SqlitePool, key: &str, granted: bool) -> Result<(), String> {

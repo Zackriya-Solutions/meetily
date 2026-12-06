@@ -192,6 +192,7 @@ pub fn suggest_error_message(e: &TranslateError) -> String {
         TranslateError::Refusal => "Claude declined to suggest wording for this text.".to_string(),
         TranslateError::Transient(_) => "Suggestions failed (network or service busy). Try again.".to_string(),
         TranslateError::BadShape => "The suggestions came back incomplete. Try again.".to_string(),
+        TranslateError::Service(message) => message.clone(),
     }
 }
 
@@ -256,6 +257,7 @@ pub async fn speak_suggest(
             TranslateError::Refusal => "refusal",
             TranslateError::Transient(_) => "transient",
             TranslateError::BadShape => "bad shape",
+            TranslateError::Service(_) => "service",
         });
         suggest_error_message(&e)
     })

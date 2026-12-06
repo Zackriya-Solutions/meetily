@@ -25,6 +25,8 @@ pub struct SpeakSettings {
     pub stt_provider: String,
     pub stt_model: String,
     pub translation_model: String,
+    /// "claude" (default) | "google" (Google Cloud Translation: faster, word for word).
+    pub translation_provider: String,
     pub tts_provider: String,
     pub tts_model: String,
     pub voice_id: String,
@@ -45,6 +47,10 @@ pub const STT_AR_EN: &str = "ar-en";
 pub const STT_EN: &str = "en";
 const KNOWN_STT_LANGUAGES: &[&str] = &[STT_AR, STT_AR_EN, STT_EN];
 
+pub const TRANSLATION_CLAUDE: &str = "claude";
+pub const TRANSLATION_GOOGLE: &str = "google";
+const KNOWN_TRANSLATION_PROVIDERS: &[&str] = &[TRANSLATION_CLAUDE, TRANSLATION_GOOGLE];
+
 impl SpeakSettings {
     pub fn defaults() -> Self {
         Self {
@@ -56,6 +62,7 @@ impl SpeakSettings {
             stt_provider: "elevenlabs".to_string(),
             stt_model: "scribe_v3_live".to_string(),
             translation_model: crate::translation::settings::DEFAULT_TRANSLATION_MODEL.to_string(),
+            translation_provider: TRANSLATION_CLAUDE.to_string(),
             tts_provider: "elevenlabs".to_string(),
             tts_model: "eleven_flash_v2_5".to_string(),
             voice_id: String::new(),
@@ -87,6 +94,9 @@ impl SpeakSettings {
         }
         if !KNOWN_STT_LANGUAGES.contains(&self.stt_language.as_str()) {
             return Err(format!("Unknown voice language: {}", self.stt_language));
+        }
+        if !KNOWN_TRANSLATION_PROVIDERS.contains(&self.translation_provider.as_str()) {
+            return Err(format!("Unknown translation service: {}", self.translation_provider));
         }
         if let Some(input) = self.input_device.as_deref() {
             if is_loopback_input(input, self.output_device.as_deref()) {
@@ -123,7 +133,7 @@ pub async fn load_speak_settings(pool: &SqlitePool) -> Result<SpeakSettings, Str
     let row = sqlx::query(
         "SELECT enabled, mode, level, inputDevice, outputDevice, sttProvider, sttModel, \
          translationModel, ttsProvider, ttsModel, voiceId, passThroughWhenPaused, monitor, \
-         micOpenAtStart, alsoSpeakEnglish, sttLanguage \
+         micOpenAtStart, alsoSpeakEnglish, sttLanguage, translationProvider \
          FROM speak_settings WHERE id = 1",
     )
     .fetch_optional(pool)
@@ -137,6 +147,7 @@ pub async fn load_speak_settings(pool: &SqlitePool) -> Result<SpeakSettings, Str
     let mode: String = r.try_get("mode").map_err(e)?;
     let level: String = r.try_get("level").map_err(e)?;
     let stt_language: String = r.try_get("sttLanguage").map_err(e)?;
+    let provider: String = r.try_get("translationProvider").map_err(e)?;
     let non_empty = |v: String, fallback: String| if v.is_empty() { fallback } else { v };
     Ok(SpeakSettings {
         enabled: r.try_get::<i64, _>("enabled").map_err(e)? != 0,
@@ -147,6 +158,7 @@ pub async fn load_speak_settings(pool: &SqlitePool) -> Result<SpeakSettings, Str
         stt_provider: non_empty(r.try_get("sttProvider").map_err(e)?, d.stt_provider),
         stt_model: non_empty(r.try_get("sttModel").map_err(e)?, d.stt_model),
         translation_model: non_empty(r.try_get("translationModel").map_err(e)?, d.translation_model),
+        translation_provider: if KNOWN_TRANSLATION_PROVIDERS.contains(&provider.as_str()) { provider } else { d.translation_provider },
         tts_provider: non_empty(r.try_get("ttsProvider").map_err(e)?, d.tts_provider),
         tts_model: non_empty(r.try_get("ttsModel").map_err(e)?, d.tts_model),
         voice_id: r.try_get("voiceId").map_err(e)?,
@@ -158,6 +170,30 @@ pub async fn load_speak_settings(pool: &SqlitePool) -> Result<SpeakSettings, Str
     })
 }
 
+/// Saves (or clears, when blank) the Google Cloud Translation key. It never goes back to
+/// the UI: `has_google_key` answers whether one is saved.
+pub async fn save_google_key(pool: &SqlitePool, key: &str) -> Result<(), String> {
+    let key = key.trim();
+    sqlx::query(
+        "INSERT INTO speak_settings (id, googleTranslateApiKey) VALUES (1, $1) \
+         ON CONFLICT(id) DO UPDATE SET googleTranslateApiKey = excluded.googleTranslateApiKey",
+    )
+    .bind(if key.is_empty() { None } else { Some(key) })
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The saved Google key, if any.
+pub async fn load_google_key(pool: &SqlitePool) -> Result<Option<String>, String> {
+    let key: Option<Option<String>> = sqlx::query_scalar("SELECT googleTranslateApiKey FROM speak_settings WHERE id = 1")
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(key.flatten().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()))
+}
+
 /// Saves after the hardware-free checks (mode, level, loopback microphone). Checks that
 /// need the device list (`validate`) are done by the command and at start.
 pub async fn save_speak_settings(pool: &SqlitePool, s: &SpeakSettings) -> Result<(), String> {
@@ -167,8 +203,8 @@ pub async fn save_speak_settings(pool: &SqlitePool, s: &SpeakSettings) -> Result
         INSERT INTO speak_settings
             (id, enabled, mode, level, inputDevice, outputDevice, sttProvider, sttModel,
              translationModel, ttsProvider, ttsModel, voiceId, passThroughWhenPaused, monitor,
-             micOpenAtStart, alsoSpeakEnglish, sttLanguage)
-        VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+             micOpenAtStart, alsoSpeakEnglish, sttLanguage, translationProvider)
+        VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
         ON CONFLICT(id) DO UPDATE SET
             enabled = excluded.enabled, mode = excluded.mode, level = excluded.level,
             inputDevice = excluded.inputDevice, outputDevice = excluded.outputDevice,
@@ -177,7 +213,7 @@ pub async fn save_speak_settings(pool: &SqlitePool, s: &SpeakSettings) -> Result
             ttsModel = excluded.ttsModel, voiceId = excluded.voiceId,
             passThroughWhenPaused = excluded.passThroughWhenPaused, monitor = excluded.monitor,
             micOpenAtStart = excluded.micOpenAtStart, alsoSpeakEnglish = excluded.alsoSpeakEnglish,
-            sttLanguage = excluded.sttLanguage
+            sttLanguage = excluded.sttLanguage, translationProvider = excluded.translationProvider
         "#,
     )
     .bind(s.enabled as i64)
@@ -196,6 +232,7 @@ pub async fn save_speak_settings(pool: &SqlitePool, s: &SpeakSettings) -> Result
     .bind(s.mic_open_at_start as i64)
     .bind(s.also_speak_english as i64)
     .bind(&s.stt_language)
+    .bind(&s.translation_provider)
     .execute(pool)
     .await
     .map_err(|e| e.to_string())?;
@@ -259,6 +296,25 @@ mod tests {
             assert_eq!(load_speak_settings(&pool).await.unwrap().stt_language, code);
         }
         let bad = SpeakSettings { stt_language: "fr".into(), ..SpeakSettings::defaults() };
+        assert!(save_speak_settings(&pool, &bad).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn translation_service_and_google_key_round_trip_and_the_key_stays_out_of_the_settings() {
+        let pool = pool().await;
+        assert_eq!(load_speak_settings(&pool).await.unwrap().translation_provider, "claude");
+        assert_eq!(load_google_key(&pool).await.unwrap(), None);
+        save_google_key(&pool, "  g-secret ").await.unwrap();
+        let s = SpeakSettings { translation_provider: "google".into(), ..SpeakSettings::defaults() };
+        save_speak_settings(&pool, &s).await.unwrap();
+        let loaded = load_speak_settings(&pool).await.unwrap();
+        assert_eq!(loaded.translation_provider, "google");
+        // Saving the settings never touches the key; the key never reaches the wire.
+        assert_eq!(load_google_key(&pool).await.unwrap().as_deref(), Some("g-secret"));
+        assert!(!serde_json::to_string(&loaded).unwrap().contains("g-secret"));
+        save_google_key(&pool, " ").await.unwrap();
+        assert_eq!(load_google_key(&pool).await.unwrap(), None);
+        let bad = SpeakSettings { translation_provider: "deepl".into(), ..SpeakSettings::defaults() };
         assert!(save_speak_settings(&pool, &bad).await.is_err());
     }
 
@@ -343,5 +399,6 @@ mod tests {
         assert_eq!(v["passThroughWhenPaused"], true);
         assert_eq!(v["voiceId"], "");
         assert_eq!(v["sttModel"], "scribe_v3_live");
+        assert_eq!(v["translationProvider"], "claude");
     }
 }

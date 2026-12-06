@@ -22,7 +22,7 @@ use super::session::{
 };
 use super::settings::{self, SpeakSettings};
 use super::translate::{build_speak_request, translate_streaming, SpeakContext, TranslationStream};
-use super::{realtime, shortcuts, tts};
+use super::{google, realtime, shortcuts, tts};
 use crate::audio::transcription::cloud::elevenlabs::{self, ScribeLiveSession};
 use crate::translation::client::ClaudeTranslator;
 use crate::translation::prompt::EnhanceLevel;
@@ -197,6 +197,61 @@ impl SpeakTranslator for ClaudeSpeakTranslator {
 // Session management
 // ---------------------------------------------------------------------------------------
 
+pub const ERR_NO_GOOGLE_KEY: &str = "Add your Google Cloud Translation API key in the speak settings first.";
+pub const ERR_NO_GOOGLE_CONSENT: &str = "Allow sending your sentences to Google Translate in the speak settings first.";
+
+/// The translator for a session: Claude, or Google with Claude (when set up) for
+/// suggestions and additions. Each needs its key and the user's consent.
+pub fn choose_translator(
+    s: &SpeakSettings,
+    claude_allowed: bool,
+    claude_key: Option<String>,
+    google_allowed: bool,
+    google_key: Option<String>,
+    google_base_url: &str,
+) -> Result<Arc<dyn SpeakTranslator>, String> {
+    let claude = |key: String| -> Arc<dyn SpeakTranslator> {
+        Arc::new(ClaudeSpeakTranslator {
+            client: ClaudeTranslator::new(key, s.translation_model.clone()),
+            model: s.translation_model.clone(),
+        })
+    };
+    if s.translation_provider == settings::TRANSLATION_GOOGLE {
+        if !google_allowed {
+            return Err(ERR_NO_GOOGLE_CONSENT.to_string());
+        }
+        let key = google_key.ok_or(ERR_NO_GOOGLE_KEY)?;
+        let fallback = claude_key.filter(|_| claude_allowed).map(claude);
+        return Ok(Arc::new(google::GoogleSpeakTranslator::new(key, google_base_url.to_string(), fallback)));
+    }
+    if !claude_allowed {
+        return Err(crate::translation::session::ERR_NO_CONSENT.to_string());
+    }
+    Ok(claude(claude_key.ok_or(crate::translation::session::ERR_NO_API_KEY)?))
+}
+
+/// Saves the Google Cloud Translation key (blank clears it). It is never read back.
+#[tauri::command]
+pub async fn speak_save_google_key(
+    state: tauri::State<'_, crate::state::AppState>,
+    key: String,
+) -> Result<(), String> {
+    settings::save_google_key(state.db_manager.pool(), &key).await
+}
+
+/// Whether a Google key is saved (the key itself never reaches the UI).
+#[tauri::command]
+pub async fn speak_has_google_key(state: tauri::State<'_, crate::state::AppState>) -> Result<bool, String> {
+    Ok(settings::load_google_key(state.db_manager.pool()).await?.is_some())
+}
+
+/// Translates one word with the saved key: the settings' "Test" button.
+#[tauri::command]
+pub async fn speak_test_google_key(state: tauri::State<'_, crate::state::AppState>) -> Result<(), String> {
+    let key = settings::load_google_key(state.db_manager.pool()).await?.ok_or(ERR_NO_GOOGLE_KEY)?;
+    google::GoogleSpeakTranslator::new(key, google::GOOGLE_TRANSLATE_BASE_URL.to_string(), None).check_key().await
+}
+
 const ERR_NOT_STARTED: &str = "Start speak translated first.";
 const ERR_NO_STT_CONSENT: &str = "Allow sending audio to ElevenLabs in the transcription settings first.";
 
@@ -274,17 +329,23 @@ async fn build_running<R: Runtime>(
     if !consent.get(elevenlabs::PROVIDER_ID).copied().unwrap_or(false) {
         return Err(ERR_NO_STT_CONSENT.to_string());
     }
-    if !consent.get(crate::translation::session::CLAUDE_TRANSLATION_CONSENT_KEY).copied().unwrap_or(false) {
-        return Err(crate::translation::session::ERR_NO_CONSENT.to_string());
-    }
+    let claude_allowed =
+        consent.get(crate::translation::session::CLAUDE_TRANSLATION_CONSENT_KEY).copied().unwrap_or(false);
     let eleven_key = tts::load_api_key(&pool).await?;
     let claude_key = crate::database::repositories::setting::SettingsRepository::get_api_key(&pool, "claude")
         .await
         .ok()
         .flatten()
         .map(|k| k.trim().to_string())
-        .filter(|k| !k.is_empty())
-        .ok_or(crate::translation::session::ERR_NO_API_KEY)?;
+        .filter(|k| !k.is_empty());
+    let translator = choose_translator(
+        &s,
+        claude_allowed,
+        claude_key,
+        consent.get(google::GOOGLE_TRANSLATE_CONSENT_KEY).copied().unwrap_or(false),
+        settings::load_google_key(&pool).await?,
+        google::GOOGLE_TRANSLATE_BASE_URL,
+    )?;
 
     let device = s.output_device.clone().unwrap_or_default();
     let monitor = s.monitor;
@@ -297,10 +358,7 @@ async fn build_running<R: Runtime>(
     let session = SpeakSession::start(
         SessionDeps {
             stt: Arc::new(ScribeStt(scribe_session(eleven_key.clone(), &s))),
-            translator: Arc::new(ClaudeSpeakTranslator {
-                client: ClaudeTranslator::new(claude_key, s.translation_model.clone()),
-                model: s.translation_model.clone(),
-            }),
+            translator,
             tts: Arc::new(tts::ElevenLabsTts::new(
                 eleven_key,
                 s.voice_id.clone(),
@@ -671,6 +729,26 @@ pub async fn test_realtime_translation_access(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn translator_choice_needs_each_services_key_and_consent() {
+        let claude = SpeakSettings::defaults();
+        let google = SpeakSettings { translation_provider: "google".into(), ..SpeakSettings::defaults() };
+        let k = || Some("k".to_string());
+        let pick = |s: &SpeakSettings, ca: bool, ck: Option<String>, ga: bool, gk: Option<String>| {
+            choose_translator(s, ca, ck, ga, gk, "http://127.0.0.1:9").map(|_| ())
+        };
+        assert_eq!(pick(&claude, true, k(), false, None), Ok(()));
+        assert_eq!(pick(&claude, false, k(), true, k()), Err(crate::translation::session::ERR_NO_CONSENT.to_string()));
+        assert_eq!(pick(&claude, true, None, true, k()), Err(crate::translation::session::ERR_NO_API_KEY.to_string()));
+        // Google needs only its own key and consent; Claude is optional (suggestions).
+        assert_eq!(pick(&google, false, None, true, k()), Ok(()));
+        assert_eq!(pick(&google, true, k(), false, k()), Err(ERR_NO_GOOGLE_CONSENT.to_string()));
+        assert_eq!(pick(&google, true, k(), true, None), Err(ERR_NO_GOOGLE_KEY.to_string()));
+        // Without Claude, a suggestion says what it needs instead of failing silently.
+        let t = choose_translator(&google, false, k(), true, k(), "http://127.0.0.1:9").unwrap();
+        assert_eq!(t.complete("s".into(), "u".into()).await, Err(google::ERR_NEEDS_CLAUDE.to_string()));
+    }
 
     #[test]
     fn scribe_session_uses_the_voice_language_not_the_meetings() {

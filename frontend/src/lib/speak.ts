@@ -18,6 +18,8 @@ export interface SpeakSettingsData {
   sttProvider: string;
   sttModel: string;
   translationModel: string;
+  /** "claude" (default) or "google" (Google Cloud Translation: fast, word for word). */
+  translationProvider?: TranslationProvider;
   ttsProvider: string;
   ttsModel: string;
   voiceId: string;
@@ -30,6 +32,14 @@ export interface SpeakSettingsData {
   /** Language of the user's own voice (independent of the meeting's): Arabic by default. */
   sttLanguage: SttLanguage;
 }
+
+export type TranslationProvider = 'claude' | 'google';
+export const GOOGLE_TRANSLATE_CONSENT_KEY = 'google-translate';
+export const GOOGLE_TRANSLATE_CONSENT_TITLE = 'Send your sentences to Google?';
+export const GOOGLE_TRANSLATE_CONSENT_TEXT =
+  'What you say or type in Speak translated will be sent to Google Cloud Translation to be translated into English and back.';
+export const GOOGLE_TRANSLATE_NOTE =
+  'Google translates each sentence as it is: the improvement level, your glossary and the meeting context are not used. ✨ Suggest and additions still use Claude when it is set up.';
 
 export type SttLanguage = 'ar' | 'ar-en' | 'en';
 export const STT_LANGUAGE_LABELS: Record<SttLanguage, string> = {

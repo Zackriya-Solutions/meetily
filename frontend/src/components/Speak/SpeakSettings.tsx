@@ -15,6 +15,7 @@ import {
 } from '@/lib/speak';
 import { BlackHoleSetupHint } from './BlackHoleSetupHint';
 import { SpeakShortcuts } from './Shortcuts';
+import { TranslationServiceSettings } from './TranslationServiceSettings';
 
 const SELECT = 'h-9 rounded-md border border-gray-300 bg-white px-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500';
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -121,7 +122,7 @@ export function SpeakSettings({ api = defaultSpeakApi }: { api?: SpeakApi }) {
         <h3 className="text-base font-semibold text-gray-900">Speak translated</h3>
         <p className="text-sm text-gray-600">
           Speak Arabic, and the meeting hears it in English. Your speech goes to ElevenLabs (transcription and voice),
-          and the text to Claude for translation.
+          and the text to the translation service you choose below (Claude or Google Translate).
         </p>
       </div>
 
@@ -179,11 +180,7 @@ export function SpeakSettings({ api = defaultSpeakApi }: { api?: SpeakApi }) {
           <input ref={voiceRef} aria-label="Voice ID" className="block h-9 w-full max-w-md rounded-md border border-gray-300 px-3 text-sm"
             value={draft.voiceId} onChange={e => patch({ voiceId: e.target.value })} />
         </label>
-        <label className="space-y-1 text-sm font-medium text-gray-700">
-          <span>Translation model</span>
-          <input aria-label="Translation model" className="block h-9 w-full max-w-md rounded-md border border-gray-300 px-3 text-sm"
-            value={draft.translationModel} onChange={e => patch({ translationModel: e.target.value })} />
-        </label>
+        <TranslationServiceSettings api={api} draft={draft} patch={patch} />
         <div className="flex items-center gap-3">
           <Button type="button" size="sm" variant="outline" onClick={() => void tryVoice()}>Try voice</Button>
           {voiceStatus && <span role="status" className={`text-sm ${voiceStatus.ok ? 'text-green-700' : 'text-red-600'}`}>{voiceStatus.message}</span>}
