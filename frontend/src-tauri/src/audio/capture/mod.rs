@@ -7,6 +7,9 @@ pub mod backend_config;
 #[cfg(target_os = "macos")]
 pub mod core_audio;
 
+#[cfg(any(target_os = "macos", test))]
+mod sample_buffer;
+
 #[cfg(target_os = "linux")]
 pub mod pulse_linux;
 
