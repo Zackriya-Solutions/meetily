@@ -1,7 +1,8 @@
 use crate::database::repositories::{
     meeting::MeetingsRepository, setting::SettingsRepository, summary::SummaryProcessesRepository,
 };
-use crate::summary::llm_client::LLMProvider;
+use crate::summary::headline;
+use crate::summary::llm_client::{generate_summary_capped, LLMProvider};
 use crate::summary::language_detection::detect_summary_language;
 use crate::summary::metadata::read_detected_summary_language_from_metadata;
 use crate::summary::processor::{
@@ -586,7 +587,7 @@ impl SummaryService {
                     "✓ Successfully processed {} chunks for meeting_id: {}. Duration: {:.2}s",
                     generated.successful_chunk_count, meeting_id, duration
                 );
-                let result_json = match build_summary_result_json(
+                let mut result_json = match build_summary_result_json(
                     &generated.final_markdown,
                     &generated.english_markdown,
                     cache_source,
@@ -601,6 +602,35 @@ impl SummaryService {
                         return;
                     }
                 };
+
+                // A ten-word line for the recording card, by the same provider and model.
+                // Optional: a failure leaves the card to show the summary's first words.
+                if !cancellation_token.is_cancelled() {
+                    if let Some(markdown) = result_json.get("markdown").and_then(|m| m.as_str()).map(str::to_owned) {
+                        let headline = generate_summary_capped(
+                            &client,
+                            &provider,
+                            &model_name,
+                            &final_api_key,
+                            headline::HEADLINE_SYSTEM_PROMPT,
+                            &headline::headline_user_prompt(&markdown),
+                            ollama_endpoint.as_deref(),
+                            custom_openai_endpoint.as_deref(),
+                            custom_openai_max_tokens,
+                            custom_openai_temperature,
+                            custom_openai_top_p,
+                            app_data_dir.as_ref(),
+                            Some(&cancellation_token),
+                            Some(headline::HEADLINE_OUTPUT_TOKENS),
+                        )
+                        .await;
+                        match headline.map(|c| headline::clean_headline(&c.content)) {
+                            Ok(Some(line)) => result_json["headline"] = serde_json::Value::String(line),
+                            Ok(None) => warn!("Summary headline came back empty for meeting_id: {}", meeting_id),
+                            Err(_) => warn!("Summary headline failed for meeting_id: {}", meeting_id),
+                        }
+                    }
+                }
 
                 match SummaryProcessesRepository::update_process_completed(
                     &pool,

@@ -3,6 +3,7 @@
 use crate::api::api::recording_duration_from_folder;
 use crate::attachments::store;
 use crate::state::AppState;
+use crate::summary::headline::{first_words, HEADLINE_MAX_WORDS};
 use serde::Serialize;
 use sqlx::SqlitePool;
 use std::path::Path;
@@ -137,7 +138,16 @@ fn stored_summary(result: Option<&str>) -> Option<Option<String>> {
     .map(str::trim)
     .filter(|m| !m.is_empty());
     if let Some(md) = markdown {
-        return Some(extract_quick_summary(md, QUICK_SUMMARY_MAX_CHARS));
+        // The model's ten-word line when there is one, else the summary's first ten words.
+        let headline = obj
+            .get("headline")
+            .and_then(|h| h.as_str())
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(|h| first_words(h, HEADLINE_MAX_WORDS));
+        return Some(headline.or_else(|| {
+            extract_quick_summary(md, QUICK_SUMMARY_MAX_CHARS).map(|p| first_words(p.trim_end_matches('…'), HEADLINE_MAX_WORDS))
+        }));
     }
     // Legacy block-based summaries carry content under other keys.
     let legacy = obj.get("markdown").is_none()
@@ -247,6 +257,19 @@ mod tests {
         let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         pool
+    }
+
+    #[test]
+    fn cards_show_the_headline_or_the_first_ten_words() {
+        let with = r###"{"markdown":"## Summary\n\nLong text here.","headline":"اعتماد الميزانية وتأجيل الإطلاق"}"###;
+        assert_eq!(summarize_row(Some("completed"), Some(with)).1.as_deref(), Some("اعتماد الميزانية وتأجيل الإطلاق"));
+        let without = r###"{"markdown":"## Summary\n\none two three four five six seven eight nine ten eleven twelve."}"###;
+        assert_eq!(
+            summarize_row(Some("completed"), Some(without)).1.as_deref(),
+            Some("one two three four five six seven eight nine ten…")
+        );
+        let blank = r###"{"markdown":"## Summary\n\nShort one.","headline":"  "}"###;
+        assert_eq!(summarize_row(Some("completed"), Some(blank)).1.as_deref(), Some("Short one."));
     }
 
     #[test]
