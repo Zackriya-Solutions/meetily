@@ -1,6 +1,6 @@
 {
     "name": "meetily",
-    "version": "0.5.5",
+    "version": "0.5.7",
     "private": true,
     "main": "electron/main.js",
     "scripts": {
