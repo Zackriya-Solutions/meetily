@@ -1,26 +1,21 @@
 // Core Audio implementation for macOS system audio capture
 
-#[cfg(target_os = "macos")]
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use anyhow::Result;
-use futures_util::Stream;
+use futures_util::{task::AtomicWaker, Stream};
 use ringbuf::{
-    traits::{Consumer, Producer, Split},
+    traits::{Consumer, Split},
     HeapCons, HeapProd, HeapRb,
 };
 use log::{error, info, warn};
 
 #[cfg(target_os = "macos")]
+use super::sample_buffer::{enqueue_samples, poll_sample};
+#[cfg(target_os = "macos")]
 use cidre::{arc, av, cat, cf, core_audio as ca, os};
-
-/// Waker state for async polling
-struct WakerState {
-    waker: Option<Waker>,
-    has_data: bool,
-}
 
 /// Core Audio speaker input using aggregate device + tap
 #[cfg(target_os = "macos")]
@@ -33,10 +28,11 @@ pub struct CoreAudioCapture {
 #[cfg(target_os = "macos")]
 pub struct CoreAudioStream {
     consumer: HeapCons<f32>,
+    // Stop the device before freeing the I/O callback context.
     _device: ca::hardware::StartedDevice<ca::AggregateDevice>,
     _ctx: Box<AudioContext>,
     _tap: ca::TapGuard,
-    waker_state: Arc<Mutex<WakerState>>,
+    waker: Arc<AtomicWaker>,
     current_sample_rate: Arc<AtomicU32>,
 }
 
@@ -45,10 +41,8 @@ pub struct CoreAudioStream {
 struct AudioContext {
     format: arc::R<av::AudioFormat>,
     producer: HeapProd<f32>,
-    waker_state: Arc<Mutex<WakerState>>,
+    waker: Arc<AtomicWaker>,
     current_sample_rate: Arc<AtomicU32>,
-    consecutive_drops: Arc<AtomicU32>,
-    should_terminate: Arc<AtomicBool>,
 }
 
 #[cfg(target_os = "macos")]
@@ -181,7 +175,7 @@ impl CoreAudioCapture {
                 av::AudioPcmBuf::with_buf_list_no_copy(&ctx.format, input_data, None)
             {
                 if let Some(data) = view.data_f32_at(0) {
-                    process_audio_data(ctx, data);
+                    enqueue_samples(&mut ctx.producer, &ctx.waker, data);
                 }
             } else if ctx.format.common_format() == av::audio::CommonFormat::PcmF32 {
                 // Fallback: manual extraction if AudioPcmBuf fails
@@ -193,7 +187,7 @@ impl CoreAudioCapture {
                     let data = unsafe {
                         std::slice::from_raw_parts(first_buffer.data as *const f32, float_count)
                     };
-                    process_audio_data(ctx, data);
+                    enqueue_samples(&mut ctx.producer, &ctx.waker, data);
                 }
             }
 
@@ -258,14 +252,9 @@ impl CoreAudioCapture {
         info!("✅ CoreAudio: Tap audio format: {} Hz, {} channels", asbd.sample_rate, asbd.channels_per_frame);
 
         // Create ring buffer for lock-free audio transfer
-        let buffer_size = 1024 * 128; // 128KB buffer
-        let rb = HeapRb::<f32>::new(buffer_size);
+        let rb = HeapRb::<f32>::new(128 * 1024); // Capacity in mono samples.
         let (producer, consumer) = rb.split();
-
-        let waker_state = Arc::new(Mutex::new(WakerState {
-            waker: None,
-            has_data: false,
-        }));
+        let waker = Arc::new(AtomicWaker::new());
 
         let current_sample_rate = Arc::new(AtomicU32::new(asbd.sample_rate as u32));
         info!("✅ CoreAudio: Initial sample rate: {} Hz", asbd.sample_rate);
@@ -273,10 +262,8 @@ impl CoreAudioCapture {
         let mut ctx = Box::new(AudioContext {
             format,
             producer,
-            waker_state: waker_state.clone(),
+            waker: waker.clone(),
             current_sample_rate: current_sample_rate.clone(),
-            consecutive_drops: Arc::new(AtomicU32::new(0)),
-            should_terminate: Arc::new(AtomicBool::new(false)),
         });
 
         info!("🎙️ CoreAudio: Starting audio device...");
@@ -289,45 +276,9 @@ impl CoreAudioCapture {
             _device: device,
             _ctx: ctx,
             _tap: self.tap,
-            waker_state,
+            waker,
             current_sample_rate,
         })
-    }
-}
-
-/// Process audio data from the IO proc callback
-#[cfg(target_os = "macos")]
-fn process_audio_data(ctx: &mut AudioContext, data: &[f32]) {
-    // Push raw samples directly to ring buffer
-    // Let the pipeline handle all gain adjustments (post-mix 3x gain + mic normalization)
-    let buffer_size = data.len();
-    let pushed = ctx.producer.push_slice(data);
-
-    if pushed < buffer_size {
-        let consecutive = ctx.consecutive_drops.fetch_add(1, Ordering::AcqRel) + 1;
-
-        if consecutive > 10 {
-            ctx.should_terminate.store(true, Ordering::Release);
-            return;
-        }
-    } else {
-        ctx.consecutive_drops.store(0, Ordering::Release);
-    }
-
-    if pushed > 0 {
-        let should_wake = {
-            let mut waker_state = ctx.waker_state.lock().unwrap();
-            if !waker_state.has_data {
-                waker_state.has_data = true;
-                waker_state.waker.take()
-            } else {
-                None
-            }
-        };
-
-        if let Some(waker) = should_wake {
-            waker.wake();
-        }
     }
 }
 
@@ -344,39 +295,11 @@ impl Stream for CoreAudioStream {
     type Item = f32;
 
     fn poll_next(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
-        // Try to pop a sample from the ring buffer
-        if let Some(sample) = self.consumer.try_pop() {
-            return Poll::Ready(Some(sample));
-        }
-
-        // Check if we should terminate
-        if self._ctx.should_terminate.load(Ordering::Acquire) {
-            warn!("Stream terminating due to buffer pressure");
-            return match self.consumer.try_pop() {
-                Some(sample) => Poll::Ready(Some(sample)),
-                None => Poll::Ready(None),
-            };
-        }
-
-        // No data available, register waker and return pending
-        {
-            let mut state = self.waker_state.lock().unwrap();
-            state.has_data = false;
-            state.waker = Some(cx.waker().clone());
-        }
-
-        Poll::Pending
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for CoreAudioStream {
-    fn drop(&mut self) {
-        info!("CoreAudioStream dropped, signaling termination");
-        self._ctx.should_terminate.store(true, Ordering::Release);
+        let stream = self.get_mut();
+        poll_sample(&stream.waker, cx, || stream.consumer.try_pop())
     }
 }
 
