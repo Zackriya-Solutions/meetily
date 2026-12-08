@@ -43,6 +43,8 @@ pub mod config;
 pub mod console_utils;
 pub mod database;
 pub mod doodle;
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+mod host_open;
 pub mod notifications;
 pub mod ollama;
 pub mod onboarding;

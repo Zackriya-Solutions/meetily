@@ -267,8 +267,7 @@ pub async fn open_database_folder(app: AppHandle) -> Result<(), String> {
 
     #[cfg(target_os = "linux")]
     {
-        std::process::Command::new("xdg-open")
-            .arg(&folder_path)
+        crate::host_open::xdg_open(&app_data_dir)
             .spawn()
             .map_err(|e| format!("Failed to open folder: {}", e))?;
     }
