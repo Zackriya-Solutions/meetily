@@ -566,8 +566,7 @@ pub async fn open_parakeet_models_folder() -> Result<(), String> {
 
     #[cfg(target_os = "linux")]
     {
-        std::process::Command::new("xdg-open")
-            .arg(&folder_path)
+        crate::host_open::xdg_open(&models_dir)
             .spawn()
             .map_err(|e| format!("Failed to open folder: {}", e))?;
     }

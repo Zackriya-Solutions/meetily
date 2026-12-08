@@ -464,8 +464,7 @@ pub async fn open_recordings_folder<R: Runtime>(app: AppHandle<R>) -> Result<(),
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        std::process::Command::new("xdg-open")
-            .arg(&folder_path)
+        crate::host_open::xdg_open(&preferences.save_folder)
             .spawn()
             .map_err(|e| format!("Failed to open folder: {}", e))?;
     }

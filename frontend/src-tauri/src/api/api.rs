@@ -1059,8 +1059,7 @@ pub async fn open_meeting_folder<R: Runtime>(
 
                 #[cfg(target_os = "linux")]
                 {
-                    std::process::Command::new("xdg-open")
-                        .arg(&folder_path)
+                    crate::host_open::xdg_open(path)
                         .spawn()
                         .map_err(|e| format!("Failed to open folder: {}", e))?;
                 }
@@ -1171,7 +1170,13 @@ pub async fn open_external_url(url: String) -> Result<(), String> {
         // This feature uses ShellExecute on Windows, not cmd /C start.
         #[cfg(windows)]
         let result = open::that_detached(url.as_str());
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        let result = if let Some(appdir) = crate::host_open::appimage_dir() {
+            crate::host_open::open_with(open::commands(url.as_str()), &appdir)
+        } else {
+            open::that(url.as_str())
+        };
+        #[cfg(not(any(windows, target_os = "linux")))]
         let result = open::that(url.as_str());
         result.map_err(|error| format!("Failed to open URL: {error}"))
     })
