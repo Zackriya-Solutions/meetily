@@ -215,6 +215,21 @@ Acceleration depends on the platform and build you use:
 
 CUDA is available through an appropriately configured NVIDIA source build; the standard Windows installer does not select it automatically.
 
+### 🗣️ Speaker Identification
+
+Meetily labels who said what, on your own computer, with no cloud service.
+
+- **Calls:** your microphone and the call audio are transcribed separately, so your lines carry your name (set it in **Settings → Speakers**). While the call runs, the other side shows as **Others**.
+- **After the meeting:** a speaker pass runs on the call audio and gives each remote person a label (Speaker 1, Speaker 2, ...). It takes about 3 minutes of CPU per hour of audio. If you give the number of people, it uses that count.
+- **In-person meetings:** the whole recording is split into speakers.
+- **Names you teach it:** rename a speaker once and Meetily saves their voice, so later meetings name them automatically. It does this only when the match is clear.
+- **Summaries wait for the labels,** so the AI summary uses the right names. Auto summary can be turned off in **Settings → Summary**.
+- **Engine:** a Rust port of the pyannote 3.1 pipeline (segmentation-3.0 + WeSpeaker ResNet34-LM embeddings, int8). On six AMI test meetings its diarization error rate is about 17%, the same as pyannote 3.1.
+
+### 🗑️ Delete a Recording
+
+After you are happy with the transcript and summary, **Delete** on the meeting page moves that meeting's audio to the Recycle Bin (Trash on macOS and Linux). The transcript, speaker names, notes and summary stay. Playback, Enhance and Identify speakers are then turned off for that meeting.
+
 ## System Architecture
 
 Meetily is a single, self-contained application built with [Tauri](https://tauri.app/). It uses a Rust-based backend to handle all the core logic, and a Next.js frontend for the user interface.
@@ -282,6 +297,7 @@ MIT License - Feel free to use this project for your own purposes.
 - We borrowed some code from [transcribe-rs](https://crates.io/crates/transcribe-rs).
 - Thanks to **NVIDIA** for developing the **Parakeet** model.
 - Thanks to [istupakov](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx) for providing the **ONNX conversion** of the Parakeet model.
+- Speaker identification is based on [pyannote.audio](https://github.com/pyannote/pyannote-audio) (segmentation-3.0, MIT) and the [WeSpeaker](https://github.com/wenet-e2e/wespeaker) ResNet34-LM speaker model (CC-BY-4.0). The ONNX export used by the app and its changes are described in `frontend/src-tauri/resources/diarization/NOTICE.txt`.
 
 ## Star History
 
