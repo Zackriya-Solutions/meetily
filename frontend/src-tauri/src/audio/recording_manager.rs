@@ -10,7 +10,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use super::devices::AudioDevice;
 
 use super::recording_state::{RecordingState, AudioChunk};
-use super::pipeline::AudioPipelineManager;
+use super::pipeline::{AudioPipelineManager, PipelineSources};
 use super::stream::AudioStreamManager;
 use super::recording_saver::RecordingSaver;
 use super::device_monitor::{AudioDeviceMonitor, DeviceEvent};
@@ -258,9 +258,23 @@ impl RecordingManager {
             ("No System Audio".to_string(), super::device_detection::InputDeviceKind::Unknown)
         };
 
+        // The call track (system-only audio, saved next to the recording) exists only when there is
+        // a system device and audio is being saved.
+        let (call_track_sender, call_track_receiver) = if system_device.is_some() && auto_save {
+            let (sender, receiver) = mpsc::unbounded_channel::<AudioChunk>();
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
+        };
+        let sources = PipelineSources {
+            microphone: microphone_device.is_some(),
+            system: system_device.is_some(),
+        };
+
         // Start the audio processing pipeline with FFmpeg adaptive mixer
         // Pipeline will: 1) Mix mic+system audio with adaptive buffering, 2) Send mixed to recording_sender,
-        // 3) Apply VAD and send speech segments to transcription
+        // 3) Apply a separate VAD to each stream and send its speech segments to transcription,
+        // 4) Send the system-only audio to the call track
         if let Err(error) = self.pipeline_manager.start(
             self.state.clone(),
             transcription_sender,
@@ -271,12 +285,17 @@ impl RecordingManager {
             mic_kind,
             sys_name,
             sys_kind,
+            sources,
+            call_track_sender,
         ) {
             self.state.stop_recording();
             return Err(RecordingStartError::TranscriptionRuntime(error));
         }
 
         self.recording_saver.start_accumulation(auto_save, recording_receiver);
+        if let Some(receiver) = call_track_receiver {
+            self.recording_saver.start_call_track(receiver);
+        }
         self.recording_saver.set_device_info(
             microphone_device.as_ref().map(|d| d.name.clone()),
             system_device.as_ref().map(|d| d.name.clone())
@@ -711,7 +730,7 @@ mod linux_shutdown_tests {
                 assert!(both.0.load(Ordering::Acquire) && both.1.load(Ordering::Acquire));
                 assert!(state.is_recording());
                 state.send_audio_chunk(AudioChunk { data: vec![1.0], sample_rate: 48000,
-                    timestamp: 0.0, chunk_id: 0, device_type: DeviceType::Microphone }).unwrap();
+                    timestamp: 0.0, chunk_id: 0, device_type: DeviceType::Microphone, speaker_source: None }).unwrap();
             });
             let stream = test_stream(if microphone { "mic" } else { "system" }, finish, task);
             if microphone { manager.stream_manager.set_mic_stream(stream); }

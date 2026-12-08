@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use super::recording_state::AudioChunk;
 use super::audio_processing::create_meeting_folder;
 use super::incremental_saver::IncrementalAudioSaver;
+use super::call_track::{call_track_path, CallTrackWriter};
 
 /// Structured transcript segment for JSON export
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,6 +23,12 @@ pub struct TranscriptSegment {
     pub display_time: String,   // Formatted time for display like "[02:15]"
     pub confidence: f32,
     pub sequence_id: u64,
+    /// Display label of who spoke (set live from the stream the speech was found on and voice matching)
+    #[serde(default)]
+    pub speaker: Option<String>,
+    /// "mic" or "system": the stream the speech was found on (see `source_tagging`)
+    #[serde(default)]
+    pub speaker_source: Option<String>,
 }
 
 /// Meeting metadata structure
@@ -54,6 +61,8 @@ pub struct RecordingSaver {
     metadata: Option<MeetingMetadata>,
     transcript_segments: Arc<Mutex<Vec<TranscriptSegment>>>,
     is_saving: Arc<Mutex<bool>>,
+    /// Writer thread of the call track (system-only audio); finishes when the pipeline drops its sender
+    call_track_task: Option<tokio::task::JoinHandle<std::io::Result<u64>>>,
 }
 
 impl RecordingSaver {
@@ -65,6 +74,7 @@ impl RecordingSaver {
             metadata: None,
             transcript_segments: Arc::new(Mutex::new(Vec::new())),
             is_saving: Arc::new(Mutex::new(false)),
+            call_track_task: None,
         }
     }
 
@@ -127,6 +137,8 @@ impl RecordingSaver {
             display_time: "[00:00]".to_string(),
             confidence: 1.0,
             sequence_id: 0,
+            speaker: None,
+            speaker_source: None,
         };
         self.add_transcript_segment(segment);
     }
@@ -213,6 +225,48 @@ impl RecordingSaver {
         // Set saving flag
         if let Ok(mut is_saving) = self.is_saving.lock() {
             *is_saving = true;
+        }
+    }
+
+    /// Stream the system-only audio (16 kHz mono chunks from the pipeline) to
+    /// `<meeting folder>/call_audio.wav`. Call after [`Self::start_accumulation`], which creates the
+    /// meeting folder; without a folder the audio is discarded.
+    ///
+    /// The writer runs on its own blocking thread and finalizes the WAV header when the pipeline
+    /// closes its end of the channel, which is after the pipeline has flushed on shutdown.
+    pub fn start_call_track(&mut self, mut receiver: mpsc::UnboundedReceiver<AudioChunk>) {
+        let Some(folder) = self.meeting_folder.clone() else {
+            warn!("No meeting folder; call track will not be saved");
+            return;
+        };
+        let path = call_track_path(&folder);
+        let mut writer = match CallTrackWriter::create(&path) {
+            Ok(writer) => writer,
+            Err(e) => {
+                warn!("Could not create the call track file: {}", e);
+                return;
+            }
+        };
+        info!("Call track recording started");
+        self.call_track_task = Some(tokio::task::spawn_blocking(move || {
+            while let Some(chunk) = receiver.blocking_recv() {
+                if let Err(e) = writer.write_samples(&chunk.data) {
+                    error!("Failed to write the call track: {}", e);
+                    break;
+                }
+            }
+            writer.finalize()
+        }));
+    }
+
+    /// Wait (briefly) for the call-track writer to finish and finalize its header.
+    async fn finish_call_track(&mut self) {
+        let Some(task) = self.call_track_task.take() else { return };
+        match tokio::time::timeout(tokio::time::Duration::from_secs(5), task).await {
+            Ok(Ok(Ok(samples))) => info!("Call track finalized ({:.1}s of audio)", samples as f64 / 16000.0),
+            Ok(Ok(Err(e))) => warn!("Call track could not be finalized: {}", e),
+            Ok(Err(e)) => warn!("Call track writer failed: {}", e),
+            Err(_) => warn!("Timed out waiting for the call track writer; it finalizes on its own when the pipeline closes"),
         }
     }
 
@@ -363,6 +417,8 @@ impl RecordingSaver {
         // Give time for final chunks
         tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
 
+        self.finish_call_track().await;
+
         // Check if incremental saver exists (indicates auto_save was enabled)
         let should_save_audio = self.incremental_saver.is_some();
 
@@ -474,5 +530,56 @@ impl RecordingSaver {
 impl Default for RecordingSaver {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod call_track_tests {
+    use super::*;
+    use crate::audio::call_track::call_track_path;
+    use crate::audio::recording_state::DeviceType;
+
+    fn system_chunk(data: Vec<f32>, id: u64) -> AudioChunk {
+        AudioChunk {
+            data,
+            sample_rate: 16_000,
+            timestamp: 0.0,
+            chunk_id: id,
+            device_type: DeviceType::System,
+            speaker_source: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn call_track_streams_to_the_meeting_folder_and_finalizes_when_the_pipeline_closes() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut saver = RecordingSaver::new();
+        saver.meeting_folder = Some(folder.path().to_path_buf());
+        let (sender, receiver) = mpsc::unbounded_channel();
+        saver.start_call_track(receiver);
+
+        for id in 0..5u64 {
+            sender.send(system_chunk(vec![0.5; 9_600], id)).unwrap();
+        }
+        drop(sender); // the pipeline ending closes the channel
+        saver.finish_call_track().await;
+
+        let bytes = std::fs::read(call_track_path(folder.path())).unwrap();
+        let data_len = 5 * 9_600 * 2;
+        assert_eq!(bytes.len(), 44 + data_len);
+        assert_eq!(u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize, data_len);
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize, 36 + data_len);
+        assert_eq!(i16::from_le_bytes(bytes[44..46].try_into().unwrap()), 16384);
+        assert!(saver.call_track_task.is_none());
+    }
+
+    #[tokio::test]
+    async fn no_call_track_file_without_a_meeting_folder() {
+        let mut saver = RecordingSaver::new();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        saver.start_call_track(receiver);
+        assert!(saver.call_track_task.is_none());
+        assert!(sender.send(system_chunk(vec![0.0; 10], 0)).is_err(), "receiver dropped, nothing listens");
+        saver.finish_call_track().await; // no-op
     }
 }

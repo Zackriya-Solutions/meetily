@@ -36,6 +36,8 @@ interface SummaryGeneratorButtonGroupProps {
   hasSummary?: boolean;
   isModelConfigLoading?: boolean;
   onOpenModelSettings?: (openFn: () => void) => void;
+  /** When set, generating is paused and this is shown as the tooltip (e.g. speakers are being labelled). */
+  generateLockedReason?: string | null;
 }
 
 export function SummaryGeneratorButtonGroup({
@@ -53,7 +55,8 @@ export function SummaryGeneratorButtonGroup({
   hasSummary = false,
   isModelConfigLoading = false,
   onOpenModelSettings,
-  languageSlot
+  languageSlot,
+  generateLockedReason = null,
 }: SummaryGeneratorButtonGroupProps) {
   const [settingsDialogOpen, setSettingsDialogOpen] = useState(false);
 
@@ -106,9 +109,11 @@ export function SummaryGeneratorButtonGroup({
             Analytics.trackButtonClick('generate_summary', 'meeting_details');
             void onGenerateSummary(customPrompt);
           }}
-          disabled={isModelConfigLoading}
+          disabled={isModelConfigLoading || !!generateLockedReason}
           title={
-            isModelConfigLoading
+            generateLockedReason
+              ? generateLockedReason
+              : isModelConfigLoading
               ? 'Loading model configuration...'
               : hasSummary ? 'Regenerate AI Summary' : 'Generate AI Summary'
           }

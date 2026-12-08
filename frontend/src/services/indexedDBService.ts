@@ -26,6 +26,8 @@ export interface StoredTranscript {
   audio_start_time?: number;  // Recording-relative start time in seconds
   audio_end_time?: number;    // Recording-relative end time in seconds
   duration?: number;          // Duration in seconds
+  speaker?: string | null;    // Live speaker label
+  speaker_source?: 'mic' | 'system' | null; // Audio stream the line came from
   [key: string]: any;         // Allow additional fields from TranscriptUpdate
 }
 

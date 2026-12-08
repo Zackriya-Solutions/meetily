@@ -6,7 +6,7 @@ use std::time::Duration;
 
 /// Silero VAD only operates at 16kHz; input is resampled to this rate, and every
 /// sample count and timestamp inside this module is expressed in it.
-const VAD_SAMPLE_RATE: u32 = 16000;
+pub const VAD_SAMPLE_RATE: u32 = 16000;
 
 /// Represents a complete speech segment detected by VAD
 #[derive(Debug, Clone)]
@@ -75,7 +75,7 @@ impl ContinuousVadProcessor {
         Ok(Self {
             session,
             chunk_size: vad_chunk_size,
-            sample_rate: input_sample_rate, // Store input rate for resampling ratio in resample_to_16k()
+            sample_rate: input_sample_rate, // Store input rate for resampling ratio in resample_to_16k_into()
             buffer: Vec::with_capacity(vad_chunk_size * 2),
             speech_segments: VecDeque::new(),
             current_speech: Vec::new(),
@@ -91,13 +91,21 @@ impl ContinuousVadProcessor {
     /// Handles resampling from input sample rate to 16kHz for VAD processing
     pub fn process_audio(&mut self, samples: &[f32]) -> Result<Vec<SpeechSegment>> {
         // Resample to 16kHz if needed
-        let resampled_audio = if self.sample_rate == 16000 {
-            samples.to_vec()
-        } else {
-            self.resample_to_16k(samples)?
-        };
+        if self.sample_rate == VAD_SAMPLE_RATE {
+            return self.process_audio_16k(samples);
+        }
+        let mut resampled_audio = Vec::new();
+        resample_to_16k_into(samples, self.sample_rate, &mut resampled_audio);
+        self.process_audio_16k(&resampled_audio)
+    }
 
-        self.buffer.extend_from_slice(&resampled_audio);
+    /// Process audio that is already at 16kHz (see [`resample_to_16k_into`]).
+    ///
+    /// Lets a caller that needs the 16kHz signal for something else too (the call-track
+    /// recording) resample once and share the result. Output is identical to feeding the
+    /// original-rate audio to [`Self::process_audio`].
+    pub fn process_audio_16k(&mut self, resampled_audio: &[f32]) -> Result<Vec<SpeechSegment>> {
+        self.buffer.extend_from_slice(resampled_audio);
         let mut completed_segments = Vec::new();
 
         // Process complete 30ms chunks (480 samples at 16kHz)
@@ -112,53 +120,6 @@ impl ContinuousVadProcessor {
         }
 
         Ok(completed_segments)
-    }
-
-    /// Improved resampling from input sample rate to 16kHz with anti-aliasing
-    /// Uses linear interpolation and basic low-pass filtering for better quality
-    fn resample_to_16k(&self, samples: &[f32]) -> Result<Vec<f32>> {
-        if self.sample_rate == 16000 {
-            return Ok(samples.to_vec());
-        }
-
-        // Calculate downsampling ratio
-        let ratio = self.sample_rate as f64 / 16000.0;
-        let output_len = (samples.len() as f64 / ratio) as usize;
-        let mut resampled = Vec::with_capacity(output_len);
-
-        // Apply simple low-pass filter before downsampling to reduce aliasing
-        let cutoff_freq = 0.4; // Normalized frequency (0.4 * Nyquist)
-        let mut filtered_samples = Vec::with_capacity(samples.len());
-        
-        // Simple moving average filter (basic low-pass)
-        let filter_size = (self.sample_rate as f64 / (cutoff_freq * self.sample_rate as f64)) as usize;
-        let filter_size = std::cmp::max(1, std::cmp::min(filter_size, 5)); // Limit filter size
-        
-        for i in 0..samples.len() {
-            let start = if i >= filter_size { i - filter_size } else { 0 };
-            let end = std::cmp::min(i + filter_size + 1, samples.len());
-            let sum: f32 = samples[start..end].iter().sum();
-            filtered_samples.push(sum / (end - start) as f32);
-        }
-
-        // Linear interpolation downsampling
-        for i in 0..output_len {
-            let source_pos = i as f64 * ratio;
-            let source_index = source_pos as usize;
-            let fraction = source_pos - source_index as f64;
-            
-            if source_index + 1 < filtered_samples.len() {
-                // Linear interpolation
-                let sample1 = filtered_samples[source_index];
-                let sample2 = filtered_samples[source_index + 1];
-                let interpolated = sample1 + (sample2 - sample1) * fraction as f32;
-                resampled.push(interpolated);
-            } else if source_index < filtered_samples.len() {
-                resampled.push(filtered_samples[source_index]);
-            }
-        }
-
-        Ok(resampled)
     }
 
     /// Flush any remaining audio and return final speech segments
@@ -306,6 +267,60 @@ impl ContinuousVadProcessor {
 
         self.processed_samples += chunk.len();
         Ok(())
+    }
+}
+
+/// Number of 16kHz samples [`resample_to_16k_into`] produces for `len` input samples.
+pub fn resampled_len_16k(len: usize, input_rate: u32) -> usize {
+    if input_rate == VAD_SAMPLE_RATE {
+        return len;
+    }
+    let ratio = input_rate as f64 / VAD_SAMPLE_RATE as f64;
+    (len as f64 / ratio) as usize
+}
+
+/// Resample mono audio from `input_rate` to the 16kHz the VAD (and Whisper) work at, replacing the
+/// contents of `out`.
+///
+/// Uses a short moving-average low-pass followed by linear interpolation. The low-pass value is
+/// computed on demand for just the two taps each output sample needs, so no intermediate
+/// full-length buffer is allocated; the arithmetic is the same as filtering the whole input first.
+pub fn resample_to_16k_into(samples: &[f32], input_rate: u32, out: &mut Vec<f32>) {
+    out.clear();
+    if input_rate == VAD_SAMPLE_RATE {
+        out.extend_from_slice(samples);
+        return;
+    }
+
+    let ratio = input_rate as f64 / VAD_SAMPLE_RATE as f64;
+    let output_len = resampled_len_16k(samples.len(), input_rate);
+    out.reserve(output_len);
+
+    // Simple moving average filter (basic low-pass)
+    let cutoff_freq = 0.4; // Normalized frequency (0.4 * Nyquist)
+    let filter_size = (input_rate as f64 / (cutoff_freq * input_rate as f64)) as usize;
+    let filter_size = std::cmp::max(1, std::cmp::min(filter_size, 5)); // Limit filter size
+
+    let filtered = |i: usize| -> f32 {
+        let start = if i >= filter_size { i - filter_size } else { 0 };
+        let end = std::cmp::min(i + filter_size + 1, samples.len());
+        let sum: f32 = samples[start..end].iter().sum();
+        sum / (end - start) as f32
+    };
+
+    // Linear interpolation downsampling
+    for i in 0..output_len {
+        let source_pos = i as f64 * ratio;
+        let source_index = source_pos as usize;
+        let fraction = source_pos - source_index as f64;
+
+        if source_index + 1 < samples.len() {
+            let sample1 = filtered(source_index);
+            let sample2 = filtered(source_index + 1);
+            out.push(sample1 + (sample2 - sample1) * fraction as f32);
+        } else if source_index < samples.len() {
+            out.push(filtered(source_index));
+        }
     }
 }
 
@@ -764,5 +779,82 @@ mod tests {
             processor.flush().expect("second flush failed").is_empty(),
             "flush() must not emit the same forced segment twice"
         );
+    }
+}
+
+#[cfg(test)]
+mod resample_tests {
+    use super::*;
+
+    /// The original implementation: filter the whole input into a temporary buffer, then
+    /// interpolate. `resample_to_16k_into` must stay bit-identical to it.
+    fn reference_resample(samples: &[f32], input_rate: u32) -> Vec<f32> {
+        let ratio = input_rate as f64 / 16000.0;
+        let output_len = (samples.len() as f64 / ratio) as usize;
+        let mut resampled = Vec::with_capacity(output_len);
+        let cutoff_freq = 0.4;
+        let mut filtered_samples = Vec::with_capacity(samples.len());
+        let filter_size = (input_rate as f64 / (cutoff_freq * input_rate as f64)) as usize;
+        let filter_size = std::cmp::max(1, std::cmp::min(filter_size, 5));
+        for i in 0..samples.len() {
+            let start = if i >= filter_size { i - filter_size } else { 0 };
+            let end = std::cmp::min(i + filter_size + 1, samples.len());
+            let sum: f32 = samples[start..end].iter().sum();
+            filtered_samples.push(sum / (end - start) as f32);
+        }
+        for i in 0..output_len {
+            let source_pos = i as f64 * ratio;
+            let source_index = source_pos as usize;
+            let fraction = source_pos - source_index as f64;
+            if source_index + 1 < filtered_samples.len() {
+                let sample1 = filtered_samples[source_index];
+                let sample2 = filtered_samples[source_index + 1];
+                resampled.push(sample1 + (sample2 - sample1) * fraction as f32);
+            } else if source_index < filtered_samples.len() {
+                resampled.push(filtered_samples[source_index]);
+            }
+        }
+        resampled
+    }
+
+    fn tone(len: usize) -> Vec<f32> {
+        (0..len).map(|i| ((i as f32) * 0.037).sin() * 0.4 + ((i as f32) * 0.51).sin() * 0.1).collect()
+    }
+
+    #[test]
+    fn resample_matches_reference_implementation() {
+        for rate in [48_000u32, 44_100, 32_000, 24_000, 16_000] {
+            for len in [0usize, 1, 2, 7, 479, 28_800, 28_801, 28_802] {
+                let input = tone(len);
+                let mut out = vec![9.0; 3]; // stale contents must be replaced
+                resample_to_16k_into(&input, rate, &mut out);
+                let expected = if rate == 16_000 { input.clone() } else { reference_resample(&input, rate) };
+                assert_eq!(out, expected, "rate {rate} len {len}");
+                assert_eq!(out.len(), resampled_len_16k(len, rate), "rate {rate} len {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn process_audio_16k_matches_process_audio() {
+        let input = tone(48_000 * 3);
+        let mut direct = ContinuousVadProcessor::new(48_000, 500).expect("vad");
+        let mut shared = ContinuousVadProcessor::new(48_000, 500).expect("vad");
+        let mut resampled = Vec::new();
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for window in input.chunks(28_800) {
+            a.extend(direct.process_audio(window).expect("process"));
+            resample_to_16k_into(window, 48_000, &mut resampled);
+            b.extend(shared.process_audio_16k(&resampled).expect("process_16k"));
+        }
+        a.extend(direct.flush().expect("flush"));
+        b.extend(shared.flush().expect("flush"));
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!(x.start_timestamp_ms, y.start_timestamp_ms);
+            assert_eq!(x.end_timestamp_ms, y.end_timestamp_ms);
+            assert_eq!(x.samples, y.samples);
+        }
     }
 }

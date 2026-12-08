@@ -40,10 +40,23 @@ pub fn create_meeting_folder(
     let timestamp = Utc::now().format("%Y-%m-%d_%H-%M").to_string();
     let sanitized_name = sanitize_filename(meeting_name);
     let folder_name = format!("{}_{}", sanitized_name, timestamp);
-    let meeting_folder = base_path.join(folder_name);
 
-    // Create main meeting folder
-    std::fs::create_dir_all(&meeting_folder)?;
+    // Create main meeting folder. Two meetings with the same name started in the same minute
+    // must not share a folder (their audio would overwrite each other), so an existing folder
+    // is never reused: `_2`, `_3`, ... is appended.
+    std::fs::create_dir_all(base_path)?;
+    let mut meeting_folder = base_path.join(&folder_name);
+    let mut suffix = 1u32;
+    loop {
+        match std::fs::create_dir(&meeting_folder) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && suffix < 10_000 => {
+                suffix += 1;
+                meeting_folder = base_path.join(format!("{folder_name}_{suffix}"));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
 
     // Only create .checkpoints subdirectory if requested (when auto_save is true)
     if create_checkpoints_dir {
@@ -736,4 +749,32 @@ pub fn write_transcript_json_to_file(
     std::fs::write(&file_path, json_string)?;
 
     Ok(file_path.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod meeting_folder_tests {
+    use super::*;
+
+    #[test]
+    fn a_second_meeting_with_the_same_name_gets_its_own_folder() {
+        let base = tempfile::tempdir().unwrap();
+        let base_path = base.path().to_path_buf();
+        // same name, same minute (the timestamp has minute resolution)
+        let a = create_meeting_folder(&base_path, "Standup", false).unwrap();
+        let b = create_meeting_folder(&base_path, "Standup", true).unwrap();
+        let c = create_meeting_folder(&base_path, "Standup", false).unwrap();
+        assert_ne!(a, b);
+        assert_ne!(b, c);
+        assert_ne!(a, c);
+        assert!(a.is_dir() && b.is_dir() && c.is_dir());
+        // a file already in the first folder is untouched, the others start empty
+        std::fs::write(a.join("audio.mp4"), b"x").unwrap();
+        assert!(!b.join("audio.mp4").exists());
+        // the later folders carry a numeric suffix, and checkpoints go to the right one
+        let name_b = b.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name_b.ends_with("_2"), "{name_b}");
+        assert!(c.file_name().unwrap().to_string_lossy().ends_with("_3"));
+        assert!(b.join(".checkpoints").is_dir());
+        assert!(!a.join(".checkpoints").exists());
+    }
 }

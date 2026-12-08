@@ -4,7 +4,14 @@ import { Transcript, TranscriptSegmentData } from '@/types';
 import { TranscriptView } from '@/components/TranscriptView';
 import { VirtualizedTranscriptView } from '@/components/VirtualizedTranscriptView';
 import { TranscriptButtonGroup } from './TranscriptButtonGroup';
-import { useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { resolveSpeakerColorKey, type SpeakerColorAliases } from '@/lib/speakers';
+import { transcriptToSegment } from '@/lib/transcript-segments';
+import { sortTranscriptsByTime } from '@/lib/transcript-order';
+import { useTranscriptPlayback } from '@/hooks/meeting-details/useTranscriptPlayback';
+import { useSpeakerIdentification } from '@/hooks/meeting-details/useSpeakerIdentification';
+import { useMeetingRecording } from '@/hooks/meeting-details/useMeetingRecording';
 
 interface TranscriptPanelProps {
   transcripts: Transcript[];
@@ -28,6 +35,10 @@ interface TranscriptPanelProps {
   meetingId?: string;
   meetingFolderPath?: string | null;
   onRefetchTranscripts?: () => Promise<void>;
+  /** Called after a speaker is renamed so loaded lines can be updated locally. */
+  onSpeakerRenamed?: (oldName: string, newName: string) => void;
+  /** Speaker-pass state owned by the page (it also pauses summary generation). Created here when absent. */
+  speakerIdentification?: ReturnType<typeof useSpeakerIdentification>;
 }
 
 export function TranscriptPanel({
@@ -48,21 +59,73 @@ export function TranscriptPanel({
   meetingId,
   meetingFolderPath,
   onRefetchTranscripts,
+  onSpeakerRenamed,
+  speakerIdentification: externalSpeakerIdentification,
 }: TranscriptPanelProps) {
+  // Renamed speakers keep the color of the name they replaced.
+  const segmentsRef = useRef<TranscriptSegmentData[]>([]);
+  const [speakerColorAliases, setSpeakerColorAliases] = useState<SpeakerColorAliases>({});
+  // Color aliases belong to one meeting; start fresh when switching meetings.
+  useEffect(() => { setSpeakerColorAliases({}); }, [meetingId]);
+
+  const handleRenameSpeaker = useCallback(async (oldName: string, newName: string) => {
+    if (!meetingId) return;
+    try {
+      await invoke<number>('rename_speaker', { meetingId, oldName, newName });
+    } catch (err) {
+      console.error('Failed to rename speaker:', err);
+      throw err;
+    }
+    const mergesIntoExisting = segmentsRef.current.some(s => s.speaker === newName);
+    setSpeakerColorAliases(prev => {
+      const root = resolveSpeakerColorKey(oldName, prev);
+      if (mergesIntoExisting || prev[newName] !== undefined || root === newName) return prev;
+      return { ...prev, [newName]: root };
+    });
+    onSpeakerRenamed?.(oldName, newName);
+  }, [meetingId, onSpeakerRenamed]);
+
+  // Refetch so the new speaker labels appear once identification finishes. The state lives here
+  // (not in the button group) because renaming speakers is paused while a pass runs.
+  const handleSpeakersIdentified = useCallback(async () => {
+    if (onRefetchTranscripts) {
+      await onRefetchTranscripts();
+    }
+  }, [onRefetchTranscripts]);
+  // When the page owns the hook, this instance stays idle (no meeting id -> no listeners).
+  const ownSpeakerIdentification = useSpeakerIdentification(
+    externalSpeakerIdentification ? undefined : meetingId,
+    handleSpeakersIdentified,
+  );
+  const speakerIdentification = externalSpeakerIdentification ?? ownSpeakerIdentification;
+
   // Convert transcripts to segments if pagination is not used but we want virtualization
   const convertedSegments = useMemo(() => {
     if (usePagination && segments) {
       return segments;
     }
     // Convert transcripts to segments for virtualization
-    return transcripts.map(t => ({
-      id: t.id,
-      timestamp: t.audio_start_time ?? 0,
-      endTime: t.audio_end_time,
-      text: t.text,
-      confidence: t.confidence,
-    }));
+    return sortTranscriptsByTime(transcripts).map(transcriptToSegment);
   }, [transcripts, usePagination, segments]);
+
+  // Does the meeting's audio still exist? (It can be deleted from the button group.) Only meetings
+  // with a recording folder are checked, and not while recording.
+  const recording = useMeetingRecording(meetingFolderPath && !isRecording ? meetingId : undefined);
+  const recordingDeleted = recording.status === 'deleted';
+
+  // Click a line time to hear it. Needs a saved recording (a meeting folder) that still has its audio.
+  const canPlayAudio = !!meetingId && !!meetingFolderPath && !recordingDeleted;
+  const audioPlayback = useTranscriptPlayback(canPlayAudio ? meetingId : undefined);
+  const { toggle: togglePlayback } = audioPlayback;
+  const handleTogglePlay = useCallback((segment: TranscriptSegmentData) => {
+    void togglePlayback({ id: segment.id, start: segment.timestamp, end: segment.endTime });
+  }, [togglePlayback]);
+  const playback = useMemo(() => canPlayAudio
+    ? { activeId: audioPlayback.activeId, isPlaying: audioPlayback.isPlaying, onToggle: handleTogglePlay }
+    : undefined,
+  [canPlayAudio, audioPlayback.activeId, audioPlayback.isPlaying, handleTogglePlay]);
+
+  segmentsRef.current = convertedSegments;
 
   return (
     <div className="flex h-full min-w-0 w-full bg-white flex-col relative @container">
@@ -75,6 +138,10 @@ export function TranscriptPanel({
           meetingId={meetingId}
           meetingFolderPath={meetingFolderPath}
           onRefetchTranscripts={onRefetchTranscripts}
+          speakerIdentification={speakerIdentification}
+          recording={recording}
+          isRecording={isRecording}
+          onBeforeDeleteRecording={audioPlayback.release}
         />
       </div>
 
@@ -94,6 +161,10 @@ export function TranscriptPanel({
           totalCount={totalCount}
           loadedCount={loadedCount}
           onLoadMore={onLoadMore}
+          speakerColorAliases={speakerColorAliases}
+          onRenameSpeaker={meetingId ? handleRenameSpeaker : undefined}
+          renameLocked={speakerIdentification.isRunning}
+          playback={playback}
         />
       </div>
 

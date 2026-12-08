@@ -42,6 +42,7 @@ pub mod audio;
 pub mod config;
 pub mod console_utils;
 pub mod database;
+pub mod diarization;
 pub mod doodle;
 pub mod notifications;
 pub mod ollama;
@@ -945,6 +946,23 @@ pub fn run() {
             audio::retranscription::start_retranscription_command,
             audio::retranscription::cancel_retranscription_command,
             audio::retranscription::is_retranscription_in_progress_command,
+            // Speaker identification (diarization) commands
+            diarization::commands::diarization_models_status,
+            diarization::commands::diarization_download_models,
+            diarization::commands::start_speaker_identification,
+            diarization::commands::cancel_speaker_identification,
+            diarization::commands::rename_speaker,
+            diarization::commands::is_speaker_identification_running,
+            diarization::commands::get_meeting_speakers,
+            diarization::commands::get_meeting_audio_path,
+            // Delete recording (audio to the Recycle Bin)
+            audio::recording_delete::delete_meeting_recording,
+            audio::recording_delete::get_meeting_recording_info,
+            diarization::voices::get_user_display_name,
+            diarization::voices::set_user_display_name,
+            diarization::voices::list_voice_profiles,
+            diarization::voices::rename_voice_profile,
+            diarization::voices::delete_voice_profile,
             // Import audio commands
             audio::import::select_and_validate_audio_command,
             audio::import::validate_audio_file_command,

@@ -22,6 +22,10 @@ pub struct AudioChunk {
     pub timestamp: f64,
     pub chunk_id: u64,
     pub device_type: DeviceType,
+    /// Which stream the speech came from: set by the pipeline on the speech chunks it sends to
+    /// transcription (each stream has its own VAD, see `source_tagging`); `None` for raw capture
+    /// and mixed recording chunks.
+    pub speaker_source: Option<super::source_tagging::SpeakerSource>,
 }
 
 /// Processed audio chunk (post-VAD) for recording
@@ -452,6 +456,7 @@ mod linux_capture_error_tests {
             timestamp: 1.0,
             chunk_id: 1,
             device_type: DeviceType::Microphone,
+            speaker_source: None,
         }
     }
 

@@ -244,6 +244,17 @@ pub async fn recover_audio_from_checkpoints(
     info!("Starting audio recovery");
 
     let folder_path = PathBuf::from(&meeting_folder);
+
+    // The call track (system-only audio) is a WAV streamed alongside the checkpoints. After a crash
+    // its header is up to ~10 s short; restore the full length. Best effort and independent of the
+    // checkpoint recovery below.
+    let call_track = super::call_track::call_track_path(&folder_path);
+    if call_track.exists() {
+        match super::call_track::repair_call_track(&call_track) {
+            Ok(samples) => info!("Repaired call track ({:.1}s of audio)", samples as f64 / 16000.0),
+            Err(e) => warn!("Could not repair the call track: {}", e),
+        }
+    }
     let checkpoints_dir = folder_path.join(".checkpoints");
 
     // Check if checkpoints directory exists
@@ -439,6 +450,7 @@ mod tests {
                 timestamp: i as f64 * 0.5,  // timestamp in seconds
                 chunk_id: i as u64,
                 device_type: DeviceType::Microphone,
+                speaker_source: None,
             };
             saver.add_chunk(chunk).unwrap();
         }

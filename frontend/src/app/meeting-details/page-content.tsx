@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { motion } from 'framer-motion';
 import { MeetingSummary, SummaryProcessResponse } from '@/types';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
@@ -18,6 +18,10 @@ import { useTemplates } from '@/hooks/meeting-details/useTemplates';
 import { useCopyOperations } from '@/hooks/meeting-details/useCopyOperations';
 import { useMeetingOperations } from '@/hooks/meeting-details/useMeetingOperations';
 import { useConfig } from '@/contexts/ConfigContext';
+import { useSpeakerIdentification } from '@/hooks/meeting-details/useSpeakerIdentification';
+import { useSpeakerLabelGate } from '@/hooks/meeting-details/useSpeakerLabelGate';
+import { meetingDurationSeconds } from '@/lib/speaker-gate';
+import { RENAME_LOCKED_TOOLTIP } from '@/components/SpeakerChip';
 
 export default function PageContent({
   meeting,
@@ -27,6 +31,7 @@ export default function PageContent({
   onAutoGenerateComplete,
   onMeetingUpdated,
   onRefetchTranscripts,
+  onSpeakerRenamed,
   // Pagination props for efficient transcript loading
   segments,
   hasMore,
@@ -42,6 +47,7 @@ export default function PageContent({
   onAutoGenerateComplete?: () => void;
   onMeetingUpdated?: () => Promise<void>;
   onRefetchTranscripts?: () => Promise<void>;
+  onSpeakerRenamed?: (oldName: string, newName: string) => void;
   // Pagination props
   segments?: any[];
   hasMore?: boolean;
@@ -116,6 +122,20 @@ export default function PageContent({
     }
   };
 
+  // Speaker labels: the page owns the pass state so summary generation can pause while it runs.
+  const handleSpeakersIdentified = useCallback(async () => {
+    await onRefetchTranscripts?.();
+  }, [onRefetchTranscripts]);
+  const speakerIdentification = useSpeakerIdentification(meeting.id, handleSpeakersIdentified);
+  // The automatic summary waits for the pass that follows a recording, then reads the final labels.
+  const speakerGate = useSpeakerLabelGate(
+    meeting.id,
+    shouldAutoGenerate,
+    onRefetchTranscripts,
+    meetingDurationSeconds(meetingData.transcripts),
+  );
+  const speakerBusy = speakerIdentification.isRunning || speakerGate.isWaiting;
+
   const summaryGeneration = useSummaryGeneration({
     initialSummary,
     meeting,
@@ -163,6 +183,7 @@ export default function PageContent({
       !shouldAutoGenerate
       || summaryGeneration.summaryStatus !== 'idle'
       || isModelConfigLoading
+      || speakerGate.isWaiting
       || meetingData.transcripts.length === 0
       || autoGenerationStartedMeetingIdRef.current === meeting.id
     ) {
@@ -178,6 +199,7 @@ export default function PageContent({
     meeting.id,
     meetingData.transcripts.length,
     isModelConfigLoading,
+    speakerGate.isWaiting,
     modelConfig.provider,
     modelConfig.model,
     summaryGeneration.handleGenerateSummary,
@@ -218,6 +240,8 @@ export default function PageContent({
               meetingId={meeting.id}
               meetingFolderPath={meeting.folder_path}
               onRefetchTranscripts={onRefetchTranscripts}
+              onSpeakerRenamed={onSpeakerRenamed}
+              speakerIdentification={speakerIdentification}
             />
           }
           summary={
@@ -249,6 +273,9 @@ export default function PageContent({
               onTemplateSelect={templates.handleTemplateSelection}
               isModelConfigLoading={isModelConfigLoading}
               onOpenModelSettings={handleRegisterModalOpen}
+              generateLockedReason={speakerBusy ? RENAME_LOCKED_TOOLTIP : null}
+              speakerWait={speakerGate.isWaiting ? { progress: speakerGate.progress } : null}
+              lateSpeakerLabels={speakerGate.labelsArrivedLate}
             />
           }
         />

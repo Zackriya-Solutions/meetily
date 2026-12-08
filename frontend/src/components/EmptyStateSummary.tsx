@@ -15,6 +15,8 @@ interface EmptyStateSummaryProps {
   hasModel: boolean;
   isGenerating?: boolean;
   error?: string | null;
+  /** When set, generating is paused and this is shown as the tooltip (e.g. speakers are being labelled). */
+  lockedReason?: string | null;
 }
 
 export function EmptyStateSummary({
@@ -22,6 +24,7 @@ export function EmptyStateSummary({
   hasModel,
   isGenerating = false,
   error = null,
+  lockedReason = null,
 }: EmptyStateSummaryProps) {
   return (
     <motion.div
@@ -47,10 +50,10 @@ export function EmptyStateSummary({
       <TooltipProvider>
         <Tooltip>
           <TooltipTrigger asChild>
-            <div>
+            <div title={lockedReason ?? undefined}>
               <Button
                 onClick={onGenerate}
-                disabled={!hasModel || isGenerating}
+                disabled={!hasModel || isGenerating || !!lockedReason}
                 className="gap-2"
               >
                 <Sparkles className="w-4 h-4" />
@@ -58,7 +61,11 @@ export function EmptyStateSummary({
               </Button>
             </div>
           </TooltipTrigger>
-          {!hasModel && (
+          {lockedReason ? (
+            <TooltipContent>
+              <p>{lockedReason}</p>
+            </TooltipContent>
+          ) : !hasModel && (
             <TooltipContent>
               <p>Please select a model in Settings first</p>
             </TooltipContent>

@@ -66,6 +66,11 @@ fn recording_live() -> bool {
     IS_RECORDING.load(Ordering::SeqCst) && !IS_RECORDING_STOPPING.load(Ordering::SeqCst)
 }
 
+/// A recording is running or being stopped (used to refuse deleting audio meanwhile).
+pub fn is_recording_or_stopping() -> bool {
+    IS_RECORDING.load(Ordering::SeqCst) || IS_RECORDING_STOPPING.load(Ordering::SeqCst)
+}
+
 /// Recording is live AND the global manager is still the session `s` belongs to.
 /// Used by the mic-disconnect fallback to refuse acting on a *later* recording
 /// after a Stop/Start swapped the manager out from under an in-flight task.
@@ -611,6 +616,8 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
                     display_time: update.timestamp.clone(), // Use wall-clock timestamp for display
                     confidence: update.confidence,
                     sequence_id: update.sequence_id,
+                    speaker: update.speaker.clone(),
+                    speaker_source: update.speaker_source.clone(),
                 };
 
                 // Save to recording manager
@@ -825,6 +832,8 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
                     display_time: update.timestamp.clone(), // Use wall-clock timestamp for display
                     confidence: update.confidence,
                     sequence_id: update.sequence_id,
+                    speaker: update.speaker.clone(),
+                    speaker_source: update.speaker_source.clone(),
                 };
 
                 // Save to recording manager

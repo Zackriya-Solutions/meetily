@@ -33,6 +33,12 @@ fn should_log_transcript_snippet(accepted_count: u64) -> bool {
     accepted_count <= 5 || accepted_count % 25 == 0
 }
 
+/// Queue depth (chunks waiting plus the one in progress) at which a summary window is reported as
+/// a transcription backlog. Microphone and system audio are transcribed separately, so a meeting
+/// where both sides talk roughly doubles the chunks per minute; this is how it shows up if the
+/// engine cannot keep up.
+const BACKLOG_WARN_DEPTH: u64 = 8;
+
 #[derive(Default)]
 struct WorkerLogStats {
     queued: u64,
@@ -47,6 +53,7 @@ struct WorkerLogStats {
     speech_detected_emit_failures: u64,
     transcript_update_emit_failures: u64,
     max_queue_depth: u64,
+    audio_seconds: f64,
     total_processing_duration: Duration,
     confidence_total: f64,
     confidence_count: u64,
@@ -79,7 +86,32 @@ impl WorkerLogStats {
     }
 }
 
+/// Aggregated (once per summary window, never per chunk) warning for a transcription backlog.
+/// `realtime_factor` is processing time over audio time: above 1 the engine falls further behind
+/// with every chunk.
+fn emit_backlog_warning(stats: &WorkerLogStats) {
+    if stats.max_queue_depth < BACKLOG_WARN_DEPTH {
+        return;
+    }
+    let processing_seconds = stats.total_processing_duration.as_secs_f64();
+    let realtime_factor = if stats.audio_seconds > 0.0 {
+        processing_seconds / stats.audio_seconds
+    } else {
+        0.0
+    };
+    warn!(
+        "transcription backlog max_queue_depth={} queued={} completed={} audio_s={:.1} processing_s={:.1} realtime_factor={:.2}",
+        stats.max_queue_depth,
+        stats.queued,
+        stats.completed,
+        stats.audio_seconds,
+        processing_seconds,
+        realtime_factor
+    );
+}
+
 fn emit_worker_log_snapshot(stats: WorkerLogStats, final_summary: bool) {
+    emit_backlog_warning(&stats);
     let confidence_average = if stats.confidence_count == 0 {
         0.0
     } else {
@@ -172,6 +204,14 @@ pub struct TranscriptUpdate {
     pub audio_start_time: f64, // Seconds from recording start (e.g., 125.3)
     pub audio_end_time: f64,   // Seconds from recording start (e.g., 128.6)
     pub duration: f64,          // Segment duration in seconds (e.g., 3.3)
+    /// Who spoke: the user's display name for microphone speech, a remote voice's label
+    /// (saved voice name, "Speaker 2", ...) or "Other" for system audio; `null` when the
+    /// source could not be decided.
+    #[serde(default)]
+    pub speaker: Option<String>,
+    /// "mic" or "system": the stream the speech was found on; `null` when undecided.
+    #[serde(default)]
+    pub speaker_source: Option<String>,
 }
 
 // NOTE: get_transcript_history and get_recording_meeting_name functions
@@ -199,6 +239,10 @@ pub fn start_transcription_task<R: Runtime>(
             }
         };
 
+        // Live speaker labels (user / remote voices). State is per recording: this task starts
+        // with every recording, so each one begins with no remote speakers known.
+        let live_speakers = crate::diarization::live::LiveSpeakers::init(&app).await;
+
         const NUM_WORKERS: usize = 1;
         let (work_sender, work_receiver) = tokio::sync::mpsc::unbounded_channel::<AudioChunk>();
         let work_receiver = Arc::new(tokio::sync::Mutex::new(work_receiver));
@@ -216,6 +260,7 @@ pub fn start_transcription_task<R: Runtime>(
             let work_receiver_clone = work_receiver.clone();
             let chunks_completed_clone = chunks_completed.clone();
             let chunks_queued_clone = chunks_queued.clone();
+            let live_speakers = live_speakers.clone();
 
             worker_handles.push(tokio::spawn(async move {
                 let mut stats = WorkerLogStats::default();
@@ -234,6 +279,11 @@ pub fn start_transcription_task<R: Runtime>(
 
                     let chunk_timestamp = chunk.timestamp;
                     let chunk_duration = chunk.data.len() as f64 / chunk.sample_rate as f64;
+                    stats.audio_seconds += chunk_duration;
+                    let speaker_source = chunk.speaker_source;
+                    // For remote speech this starts the voice embedding on a blocking thread
+                    // right away, so it runs while the chunk is being transcribed.
+                    let pending_label = live_speakers.begin(speaker_source, &chunk.data, chunk_timestamp);
                     let processing_started = Instant::now();
 
                     if !engine_clone.is_model_loaded().await {
@@ -269,6 +319,8 @@ pub fn start_transcription_task<R: Runtime>(
 
                                     let sequence_id =
                                         SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst);
+                                    // waits at most ~150 ms for the speaker label
+                                    let speaker = live_speakers.resolve(pending_label).await;
                                     let update = TranscriptUpdate {
                                         text: transcript,
                                         timestamp: format_current_timestamp(),
@@ -280,6 +332,8 @@ pub fn start_transcription_task<R: Runtime>(
                                         audio_start_time: chunk_timestamp,
                                         audio_end_time: chunk_timestamp + chunk_duration,
                                         duration: chunk_duration,
+                                        speaker,
+                                        speaker_source: speaker_source.map(|s| s.as_str().to_string()),
                                     };
 
                                     if app_clone.emit("transcript-update", &update).is_ok() {
@@ -560,4 +614,21 @@ fn format_recording_time(seconds: f64) -> String {
             assert_eq!(stats.speech_detected_emit_failures, 0);
             assert_eq!(stats.transcript_update_emit_failures, 0);
         }
+
+        #[test]
+        fn backlog_stats_aggregate_and_reset() {
+            let mut stats = WorkerLogStats::default();
+            stats.max_queue_depth = BACKLOG_WARN_DEPTH;
+            stats.audio_seconds = 12.5;
+            stats.total_processing_duration = Duration::from_secs(25);
+            // Reports (and must not panic) at the threshold; below it stays silent
+            emit_backlog_warning(&stats);
+            let snapshot = stats.snapshot_and_reset();
+            assert_eq!(snapshot.max_queue_depth, BACKLOG_WARN_DEPTH);
+            assert_eq!(snapshot.audio_seconds, 12.5);
+            assert_eq!(stats.max_queue_depth, 0);
+            assert_eq!(stats.audio_seconds, 0.0);
+            emit_backlog_warning(&stats);
+        }
+    
     }

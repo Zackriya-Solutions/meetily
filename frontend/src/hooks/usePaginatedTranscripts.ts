@@ -1,6 +1,9 @@
 import { useState, useCallback, useRef, useEffect, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Transcript, MeetingMetadata, PaginatedTranscriptsResponse, TranscriptSegmentData } from "@/types";
+import { renameSpeakerInLines } from "@/lib/speakers";
+import { transcriptToSegment } from "@/lib/transcript-segments";
+import { sortTranscriptsByTime } from "@/lib/transcript-order";
 
 const DEFAULT_PAGE_SIZE = 100;
 
@@ -25,19 +28,15 @@ interface UsePaginatedTranscriptsReturn {
     loadMore: () => Promise<void>;
     reset: () => void;
     refetch: () => Promise<void>;
+    /** Apply a speaker rename to every loaded line without refetching. */
+    renameSpeakerLocally: (oldName: string, newName: string) => void;
 }
 
 /**
  * Convert Transcript array to TranscriptSegmentData for virtualized display
  */
 function convertTranscriptsToSegments(transcripts: Transcript[]): TranscriptSegmentData[] {
-    return transcripts.map(t => ({
-        id: t.id,
-        timestamp: t.audio_start_time ?? 0,
-        endTime: t.audio_end_time,
-        text: t.text,
-        confidence: t.confidence,
-    }));
+    return transcripts.map(transcriptToSegment);
 }
 
 export function usePaginatedTranscripts({
@@ -124,13 +123,11 @@ export function usePaginatedTranscripts({
                     // Deduplicate by id
                     const existingIds = new Set(prev.map(t => t.id));
                     const uniqueNew = newTranscripts.filter(t => !existingIds.has(t.id));
-                    // Sort by audio_start_time
-                    return [...prev, ...uniqueNew].sort((a, b) =>
-                        (a.audio_start_time ?? 0) - (b.audio_start_time ?? 0)
-                    );
+                    // Sort by audio_start_time (lines without one keep their place)
+                    return sortTranscriptsByTime([...prev, ...uniqueNew]);
                 });
             } else {
-                setTranscripts(newTranscripts);
+                setTranscripts(sortTranscriptsByTime(newTranscripts));
             }
 
             setHasMore(response.has_more);
@@ -185,6 +182,10 @@ export function usePaginatedTranscripts({
         }
     }, [meetingId, reset, loadMetadata, loadTranscriptsAtOffset, isCurrentRequest]);
 
+    const renameSpeakerLocally = useCallback((oldName: string, newName: string) => {
+        setTranscripts(prev => renameSpeakerInLines(prev, oldName, newName));
+    }, []);
+
     // A new meeting or effect lifetime owns its own requests.
     useEffect(() => {
         activeMeetingIdRef.current = meetingId;
@@ -219,5 +220,6 @@ export function usePaginatedTranscripts({
         loadMore,
         reset,
         refetch,
+        renameSpeakerLocally,
     };
 }

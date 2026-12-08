@@ -35,6 +35,10 @@ pub struct Transcript {
     pub audio_start_time: Option<f64>,
     pub audio_end_time: Option<f64>,
     pub duration: Option<f64>,
+    /// Speaker label ("Speaker 1", or a user-chosen name) set by speaker identification
+    pub speaker: Option<String>,
+    /// Stream the line was detected on: "mic" (the user) or "system" (remote people)
+    pub speaker_source: Option<String>,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]

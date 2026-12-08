@@ -23,13 +23,14 @@ mock.module('../../src/lib/analytics', () => ({ default: {
   trackBackendConnection() {}, trackSummaryGenerationStarted: async () => {},
   trackSummaryGenerationCompleted: trackCompletion,
 } }));
+let transcriptRows: Array<Record<string, unknown>> = [];
 let startProcess: () => Promise<{ process_id: string }>;
 let getSummary: (meetingId: string) => Promise<SummaryProcessResponse>;
 const invoke = mock(async (command: string, args?: Record<string, unknown>): Promise<unknown> => {
   if (command === 'api_get_meetings') return [];
   if (command === 'doodle_sync') return null;
   if (command === 'api_get_summary') return getSummary(args!.meetingId as string);
-  if (command === 'api_get_meeting_transcripts') return { transcripts: [{ text: 'Meeting transcript', timestamp: '00:00' }], total_count: 1 };
+  if (command === 'api_get_meeting_transcripts') return { transcripts: transcriptRows, total_count: transcriptRows.length };
   if (command === 'get_ollama_models') return [{ name: 'test' }];
   if (command === 'api_process_transcript') return startProcess();
   if (command === 'api_cancel_summary') return { cancelled: true };
@@ -77,6 +78,7 @@ beforeEach(() => {
   });
   renderer = undefined as unknown as ReactTestRenderer;
   configuredModel = 'test';
+  transcriptRows = [{ text: 'Meeting transcript', timestamp: '00:00' }];
   timers.clear(); notify.mockClear(); trackCompletion.mockClear(); invoke.mockClear();
   getSummary = async () => response();
   startProcess = async () => ({ process_id: 'attempt-a' });
@@ -252,6 +254,37 @@ describe('summary state restored when returning to a meeting', () => {
     getSummary = async () => response({ status: 'completed', data: { markdown: 'Finished summary' } });
     await tick();
     expect(state.summaryStatus).toBe('completed');
+  });
+
+  test('labels transcript lines with speaker names only when speakers are present', async () => {
+    const processedText = () => (invoke.mock.calls.find(call => call[0] === 'api_process_transcript')?.[1] as { text: string }).text;
+    transcriptRows = [
+      { text: 'Hello', timestamp: '00:00', audio_start_time: 1, speaker: 'Alice' },
+      { text: 'Hi there', timestamp: '00:00', audio_start_time: 65, speaker: 'Speaker 2' },
+      { text: 'Unlabelled', timestamp: '00:00', audio_start_time: 70, speaker: null },
+    ];
+    await show(response({ status: 'idle', start: null }));
+    await act(async () => state.handleGenerateSummary());
+    expect(processedText()).toBe('[00:01] Alice: Hello\n[01:05] Speaker 2: Hi there\n[01:10] Unlabelled');
+
+    invoke.mockClear();
+    transcriptRows = [{ text: 'Plain', timestamp: '00:00', audio_start_time: 2 }];
+    await act(async () => state.handleGenerateSummary());
+    expect(processedText()).toBe('[00:02] Plain');
+  });
+
+  test('summary text comes from the transcripts read at start time (final labels), in spoken order', async () => {
+    const processedText = () => (invoke.mock.calls.find(call => call[0] === 'api_process_transcript')?.[1] as { text: string }).text;
+    // The component was given `transcripts: []` (stale/empty); the labels written by the speaker pass
+    // are only in the database. Call-side lines were saved slightly out of order.
+    transcriptRows = [
+      { text: 'Me first', timestamp: '00:00', audio_start_time: 1, speaker: 'Neo' },
+      { text: 'Later mic', timestamp: '00:00', audio_start_time: 9, speaker: 'Neo' },
+      { text: 'Their reply', timestamp: '00:00', audio_start_time: 5, speaker: 'Others' },
+    ];
+    await show(response({ status: 'idle', start: null }));
+    await act(async () => state.handleGenerateSummary());
+    expect(processedText()).toBe('[00:01] Neo: Me first\n[00:05] Others: Their reply\n[00:09] Neo: Later mic');
   });
 
   test('completion analytics retain the model used to start the attempt after settings change', async () => {

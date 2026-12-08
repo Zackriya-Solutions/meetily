@@ -10,6 +10,8 @@ import { usePermissionCheck } from '@/hooks/usePermissionCheck';
 import { ModalType } from '@/hooks/useModalState';
 import { useIsLinux } from '@/hooks/usePlatform';
 import { useMemo } from 'react';
+import { transcriptToSegment } from '@/lib/transcript-segments';
+import { sortTranscriptsByTime } from '@/lib/transcript-order';
 
 /**
  * TranscriptPanel Component
@@ -38,16 +40,8 @@ export function TranscriptPanel({
   const isLinux = useIsLinux();
 
   // Convert transcripts to segments for virtualized view
-  const segments = useMemo(() =>
-    transcripts.map(t => ({
-      id: t.id,
-      timestamp: t.audio_start_time ?? 0,
-      endTime: t.audio_end_time,
-      text: t.text,
-      confidence: t.confidence,
-    })),
-    [transcripts]
-  );
+  // (Carries the live speaker label and audio stream; chips are read-only while recording.)
+  const segments = useMemo(() => sortTranscriptsByTime(transcripts).map(transcriptToSegment), [transcripts]);
 
   return (
     <div ref={transcriptContainerRef} className="w-full border-r border-gray-200 bg-white flex flex-col overflow-y-auto">

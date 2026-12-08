@@ -7,6 +7,8 @@ import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateContext';
 import { storageService } from '@/services/storageService';
 import { transcriptService } from '@/services/transcriptService';
+import { autoIdentifySpeakers } from '@/services/speakerService';
+import { sortTranscriptsByTime } from '@/lib/transcript-order';
 import Analytics from '@/lib/analytics';
 import {
   applyPinnedSummaryLanguageToMeeting,
@@ -238,7 +240,8 @@ export function useRecordingStop(
         setStatus(RecordingStatus.SAVING, 'Saving meeting to database...');
 
         // Get fresh transcript state (ALL transcripts including late ones)
-        const freshTranscripts = [...transcriptsRef.current];
+        // (in spoken order: microphone and call-side lines can arrive slightly out of order)
+        const freshTranscripts = sortTranscriptsByTime([...transcriptsRef.current]);
 
         // Get folder_path and meeting_name from recording-stopped event
         const folderPath = sessionStorage.getItem('last_recording_folder_path');
@@ -301,6 +304,12 @@ export function useRecordingStop(
           sessionStorage.removeItem('last_recording_meeting_name');
           // Clean up IndexedDB meeting ID (redundant with markMeetingAsSaved cleanup, but ensures cleanup)
           sessionStorage.removeItem('indexeddb_current_meeting_id');
+
+          // Label who said what in the background (needs the speaker models). Not awaited: it must not
+          // delay navigation, and the meeting page shows its progress and result.
+          if (freshTranscripts.length > 0) {
+            void autoIdentifySpeakers(meetingId);
+          }
 
           // Refetch meetings and set current meeting
           await refetchMeetings();

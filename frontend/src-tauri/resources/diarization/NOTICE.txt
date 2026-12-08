@@ -1,0 +1,30 @@
+Speaker identification models
+=============================
+
+wespeaker_resnet34_lm_masked_int8C.onnx
+---------------------------------------
+Speaker embedding model used by Meetily's speaker identification.
+
+  Derived from : pyannote/wespeaker-voxceleb-resnet34-LM
+                 https://huggingface.co/pyannote/wespeaker-voxceleb-resnet34-LM
+  Original work: WeSpeaker ResNet34-LM trained on VoxCeleb
+                 https://github.com/wenet-e2e/wespeaker
+  License      : Creative Commons Attribution 4.0 International (CC-BY-4.0)
+                 https://creativecommons.org/licenses/by/4.0/
+
+Changes made to the original model: the PyTorch weights were exported to ONNX with
+pyannote's mask-weighted statistics pooling (several speaker masks share one pass of
+the ResNet), then statically quantised to int8 (QDQ, calibrated on meeting audio).
+The scripts that do this are in scripts/ (export_embedding.py, quantize_embedding2.py).
+The model is not downloaded from anywhere: it ships with the app and is copied to the
+models folder on first use.
+
+segmentation-3.0.onnx (downloaded at first use, not bundled)
+------------------------------------------------------------
+pyannote/segmentation-3.0, MIT license, https://huggingface.co/pyannote/segmentation-3.0
+ONNX export from https://github.com/thewh1teagle/pyannote-rs
+
+scripts/wespeaker_resnet.py and scripts/stats_pool.py
+-----------------------------------------------------
+From WeSpeaker (Apache License 2.0), https://github.com/wenet-e2e/wespeaker. They are build-time
+tools to re-create the model and are not part of the shipped application.

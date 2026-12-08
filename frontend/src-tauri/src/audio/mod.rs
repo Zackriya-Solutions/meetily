@@ -4,6 +4,8 @@ pub mod decoder;
 pub mod encode;
 pub mod ffmpeg;
 pub mod vad;
+pub mod source_tagging; // which stream (microphone / system) a speech segment came from
+pub mod call_track; // system-audio-only track saved next to the recording
 
 // Modularized device management
 pub mod devices;
@@ -48,6 +50,9 @@ pub mod retranscription;
 
 // Import module (import external audio files as new meetings)
 pub mod import;
+
+// Delete a meeting's recording (audio only) to the Recycle Bin
+pub mod recording_delete;
 
 pub use devices::{
     default_input_device, default_output_device, device_from_id, get_device_and_config, list_audio_devices,

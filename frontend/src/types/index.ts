@@ -1,3 +1,6 @@
+/** Audio stream a transcript line came from: the user's microphone or remote (system) audio. */
+export type SpeakerSource = 'mic' | 'system';
+
 export interface Message {
   id: string;
   content: string;
@@ -16,6 +19,8 @@ export interface Transcript {
   audio_start_time?: number; // Seconds from recording start (e.g., 125.3)
   audio_end_time?: number;   // Seconds from recording start (e.g., 128.6)
   duration?: number;          // Segment duration in seconds (e.g., 3.3)
+  speaker?: string | null;    // Speaker label (live label from the backend, or from offline speaker identification)
+  speaker_source?: SpeakerSource | null; // Which audio stream the line came from
 }
 
 export interface TranscriptUpdate {
@@ -30,6 +35,9 @@ export interface TranscriptUpdate {
   audio_start_time: number; // Seconds from recording start
   audio_end_time: number;   // Seconds from recording start
   duration: number;          // Segment duration in seconds
+  // Live speaker label and audio stream (absent from older backends)
+  speaker?: string | null;
+  speaker_source?: SpeakerSource | null;
 }
 
 export interface Block {
@@ -141,4 +149,7 @@ export interface TranscriptSegmentData {
   endTime?: number; // audio_end_time in seconds
   text: string;
   confidence?: number;
+  speaker?: string | null; // Speaker label
+  speakerSource?: SpeakerSource | null; // Audio stream the line came from (mic = the user)
+  playable?: boolean; // Has a recording-relative start time, so its audio can be played
 }

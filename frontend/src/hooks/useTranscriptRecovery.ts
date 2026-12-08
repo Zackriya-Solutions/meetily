@@ -8,6 +8,7 @@
 import { useState, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { indexedDBService, MeetingMetadata, StoredTranscript } from '@/services/indexedDBService';
+import { storedToSaveSegment } from '@/lib/transcript-segments';
 import { storageService } from '@/services/storageService';
 import { applyPinnedSummaryLanguageToMeeting } from '@/lib/summary-language-preferences';
 import { toast } from 'sonner';
@@ -162,18 +163,8 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
       }
 
       // 5. Convert StoredTranscripts to the format expected by storageService
-      const formattedTranscripts = transcripts.map((t, index) => ({
-        id: t.id?.toString() || `${Date.now()}-${index}`,
-        text: t.text,
-        timestamp: t.timestamp,
-        sequence_id: t.sequenceId || index,
-        chunk_start_time: (t as any).chunk_start_time,
-        is_partial: (t as any).is_partial || false,
-        confidence: t.confidence,
-        audio_start_time: (t as any).audio_start_time,
-        audio_end_time: (t as any).audio_end_time,
-        duration: (t as any).duration,
-      }));
+      // (keeps the speaker label and speaker_source stored with each line)
+      const formattedTranscripts = transcripts.map((t, index) => storedToSaveSegment(t, index));
 
       // 6. Save to backend database using existing save utilities
       const saveResponse = await storageService.saveMeeting(

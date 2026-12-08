@@ -141,6 +141,10 @@ rayon = "1.10"
 rubato = "0.15.0"
 ringbuf = "0.4.8"
 tempfile = "3.3.0"
+# SHA-256 check of downloaded diarization models
+sha2 = "0.10"
+# Move deleted recordings to the Recycle Bin instead of deleting them permanently
+trash = "5"
 whatlang = "0.16.4"
 
 ffmpeg-sidecar = { git = "https://github.com/nathanbabcock/ffmpeg-sidecar", branch = "main" }

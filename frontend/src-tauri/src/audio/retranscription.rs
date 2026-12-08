@@ -96,6 +96,9 @@ pub async fn start_retranscription<R: Runtime>(
     model: Option<String>,
     provider: Option<String>,
 ) -> Result<RetranscriptionResult> {
+    if crate::diarization::commands::is_speaker_identification_in_progress() {
+        return Err(anyhow!("Speaker identification is running for a meeting. Please wait for it to finish."));
+    }
     // Acquire guard - ensures flag is cleared even on panic/early return
     let _guard = RetranscriptionGuard::acquire().map_err(|e| anyhow!(e))?;
 
@@ -139,7 +142,7 @@ pub async fn start_retranscription<R: Runtime>(
 
 /// Find audio file in meeting folder
 /// Tries common names first, then scans for any file with an audio extension
-fn find_audio_file(folder: &Path) -> Result<PathBuf> {
+pub(crate) fn find_audio_file(folder: &Path) -> Result<PathBuf> {
     let candidates = [
         "audio.mp4", "audio.m4a", "audio.wav", "audio.mp3",
         "audio.flac", "audio.ogg", "recording.mp4",
@@ -157,6 +160,13 @@ fn find_audio_file(folder: &Path) -> Result<PathBuf> {
     if let Ok(entries) = std::fs::read_dir(folder) {
         for entry in entries.flatten() {
             let path = entry.path();
+            // the call-side track is a sidecar of the recording, never the recording itself
+            if path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(super::call_track::CALL_TRACK_FILE_NAME))
+            {
+                continue;
+            }
             if let Some(ext) = path.extension() {
                 let ext = ext.to_string_lossy().to_lowercase();
                 if AUDIO_EXTENSIONS.contains(&ext.as_str()) {
@@ -179,7 +189,8 @@ async fn run_retranscription<R: Runtime>(
     provider: Option<String>,
 ) -> Result<RetranscriptionResult> {
     let folder_path = PathBuf::from(&meeting_folder_path);
-    let audio_path = find_audio_file(&folder_path)?;
+    let audio_path = find_audio_file(&folder_path)
+        .map_err(|_| anyhow!(super::recording_delete::RECORDING_DELETED_MESSAGE))?;
 
     // Determine which provider to use (default to whisper)
     let use_parakeet = provider.as_deref() == Some("parakeet");
@@ -434,28 +445,7 @@ async fn run_retranscription<R: Runtime>(
         .await
         .map_err(|e| anyhow!("Failed to start transaction: {}", e))?;
 
-    sqlx::query("DELETE FROM transcripts WHERE meeting_id = ?")
-        .bind(&meeting_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| anyhow!("Failed to delete existing transcripts: {}", e))?;
-
-    for segment in &segments {
-        sqlx::query(
-            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration)
-             VALUES (?, ?, ?, ?, ?, ?, ?)"
-        )
-        .bind(&segment.id)
-        .bind(&meeting_id)
-        .bind(&segment.text)
-        .bind(&segment.timestamp)
-        .bind(segment.audio_start_time)
-        .bind(segment.audio_end_time)
-        .bind(segment.duration)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| anyhow!("Failed to insert transcript: {}", e))?;
-    }
+    replace_meeting_transcripts(&mut tx, &meeting_id, &segments).await?;
 
     tx.commit().await
         .map_err(|e| anyhow!("Failed to commit transaction: {}", e))?;
@@ -497,6 +487,44 @@ async fn run_retranscription<R: Runtime>(
         duration_seconds,
         language,
     })
+}
+
+/// Replaces a meeting's transcript rows with `segments`, inside the caller's transaction. The
+/// meeting's stored speaker voices describe the labels of the rows being deleted, so they go too.
+async fn replace_meeting_transcripts(
+    conn: &mut sqlx::SqliteConnection,
+    meeting_id: &str,
+    segments: &[crate::api::TranscriptSegment],
+) -> Result<()> {
+    sqlx::query("DELETE FROM transcripts WHERE meeting_id = ?")
+        .bind(meeting_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| anyhow!("Failed to delete existing transcripts: {}", e))?;
+
+    sqlx::query("DELETE FROM meeting_speaker_voices WHERE meeting_id = ?")
+        .bind(meeting_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| anyhow!("Failed to delete existing speaker voices: {}", e))?;
+
+    for segment in segments {
+        sqlx::query(
+            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration)
+             VALUES (?, ?, ?, ?, ?, ?, ?)"
+        )
+        .bind(&segment.id)
+        .bind(meeting_id)
+        .bind(&segment.text)
+        .bind(&segment.timestamp)
+        .bind(segment.audio_start_time)
+        .bind(segment.audio_end_time)
+        .bind(segment.duration)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| anyhow!("Failed to insert transcript: {}", e))?;
+    }
+    Ok(())
 }
 
 /// Emit progress event
@@ -838,6 +866,43 @@ pub async fn is_retranscription_in_progress_command() -> bool {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn rewriting_a_meetings_rows_also_drops_its_speaker_voices() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        for id in ["m1", "m2"] {
+            sqlx::query("INSERT INTO meetings (id, title, created_at, updated_at) VALUES (?, 't', 'd', 'd')")
+                .bind(id).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO meeting_speaker_voices (meeting_id, speaker, embedding, total_seconds) VALUES (?, 'Speaker 2', x'00000000', 3.0)")
+                .bind(id).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO transcripts (id, meeting_id, transcript, timestamp, speaker) VALUES (?, ?, 'old', 't', 'Speaker 2')")
+                .bind(format!("old-{id}")).bind(id).execute(&pool).await.unwrap();
+        }
+
+        let segments = create_transcript_segments(&[("new text".to_string(), 0.0, 1500.0)]);
+        let mut tx = pool.begin().await.unwrap();
+        replace_meeting_transcripts(&mut tx, "m1", &segments).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let (texts,): (String,) = sqlx::query_as("SELECT group_concat(transcript) FROM transcripts WHERE meeting_id = 'm1'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(texts, "new text");
+        let (voices_m1,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM meeting_speaker_voices WHERE meeting_id = 'm1'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(voices_m1, 0, "stale voices of the rewritten meeting must go");
+        // another meeting is untouched
+        let (voices_m2,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM meeting_speaker_voices WHERE meeting_id = 'm2'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(voices_m2, 1);
+        let (rows_m2,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM transcripts WHERE meeting_id = 'm2'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(rows_m2, 1);
+    }
+
     #[test]
     fn test_create_transcript_segments_empty() {
         let transcripts: Vec<(String, f64, f64)> = vec![];
@@ -995,6 +1060,18 @@ mod tests {
     fn test_find_audio_file_nonexistent_folder() {
         let result = find_audio_file(Path::new("/nonexistent/path/12345"));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn find_audio_file_never_returns_the_call_track() {
+        let dir = tempfile::tempdir().unwrap();
+        // only the call-side sidecar: there is no main recording
+        std::fs::write(dir.path().join(super::super::call_track::CALL_TRACK_FILE_NAME), b"x").unwrap();
+        assert!(find_audio_file(dir.path()).is_err());
+        // with a recording under a non-standard name, that one is found
+        std::fs::write(dir.path().join("meeting.flac"), b"x").unwrap();
+        let found = find_audio_file(dir.path()).unwrap();
+        assert_eq!(found.file_name().unwrap(), "meeting.flac");
     }
 
     #[test]

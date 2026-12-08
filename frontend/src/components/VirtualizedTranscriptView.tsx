@@ -8,7 +8,10 @@ import { ConfidenceIndicator } from "./ConfidenceIndicator";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { RecordingStatusBar } from "./RecordingStatusBar";
 import { motion, AnimatePresence } from "framer-motion";
+import { Pause, Play } from "lucide-react";
 import { TranscriptSegmentData } from "@/types";
+import { SpeakerChip } from "./SpeakerChip";
+import { normalizeSpeaker, type SpeakerColorAliases } from "@/lib/speakers";
 
 export interface VirtualizedTranscriptViewProps {
     /** Transcript segments to display */
@@ -34,6 +37,24 @@ export interface VirtualizedTranscriptViewProps {
     totalCount?: number;
     loadedCount?: number;
     onLoadMore?: () => void;
+
+    // Speaker labels
+    /** Maps renamed speakers to the name whose color they keep. */
+    speakerColorAliases?: SpeakerColorAliases;
+    /** When provided, speaker chips are clickable and rename through this handler (saved meetings). */
+    onRenameSpeaker?: (oldName: string, newName: string) => Promise<void>;
+    /** Speaker chips cannot be renamed right now (e.g. speakers are being identified). */
+    renameLocked?: boolean;
+
+    /** Click-to-hear playback (saved meetings). Lines with `playable` get a clickable time. */
+    playback?: TranscriptPlayback;
+}
+
+export interface TranscriptPlayback {
+    /** Segment id of the line being played or loaded, if any. */
+    activeId: string | null;
+    isPlaying: boolean;
+    onToggle: (segment: TranscriptSegmentData) => void;
 }
 
 // Threshold for enabling virtualization (below this, use simple rendering)
@@ -71,6 +92,15 @@ const TranscriptSegment = memo(function TranscriptSegment({
     confidence,
     isStreaming,
     showConfidence,
+    speaker,
+    speakerSource,
+    speakerColorAliases,
+    onRenameSpeaker,
+    renameLocked,
+    playable,
+    isActive,
+    isPlaying,
+    onTogglePlay,
 }: {
     id: string;
     timestamp: number;
@@ -78,18 +108,57 @@ const TranscriptSegment = memo(function TranscriptSegment({
     confidence?: number;
     isStreaming: boolean;
     showConfidence: boolean;
+    speaker?: string | null;
+    speakerSource?: string | null;
+    speakerColorAliases?: SpeakerColorAliases;
+    onRenameSpeaker?: (oldName: string, newName: string) => Promise<void>;
+    renameLocked?: boolean;
+    playable: boolean;
+    isActive: boolean;
+    isPlaying: boolean;
+    onTogglePlay?: (id: string) => void;
 }) {
+    const speakerName = normalizeSpeaker(speaker);
+    const chip = speakerName ? (
+        <SpeakerChip
+            speaker={speakerName}
+            colorAliases={speakerColorAliases}
+            source={speakerSource}
+            onRename={onRenameSpeaker}
+            renameLocked={renameLocked}
+        />
+    ) : null;
     const displayText = cleanStopWords(text) || (text.trim() === '' ? '[Silence]' : text);
 
     return (
         <div id={`segment-${id}`} className="mb-3">
             <div className="flex items-start gap-2">
                 <Tooltip>
-                    <TooltipTrigger>
-                        <span className="text-xs text-gray-400 mt-1 flex-shrink-0 min-w-[50px]">
-                            {formatRecordingTime(timestamp)}
-                        </span>
-                    </TooltipTrigger>
+                    {playable && onTogglePlay ? (
+                        <TooltipTrigger asChild>
+                            <button
+                                type="button"
+                                onClick={() => onTogglePlay(id)}
+                                aria-label={isActive && isPlaying ? 'Stop playing this line' : 'Play this line'}
+                                aria-pressed={isActive && isPlaying}
+                                title={isActive && isPlaying ? 'Stop' : 'Play this line'}
+                                className={`group inline-flex items-center gap-1 text-xs mt-1 flex-shrink-0 min-w-[64px] rounded transition-colors hover:text-blue-600 ${isActive ? 'text-blue-600 font-medium' : 'text-gray-400'}`}
+                            >
+                                {isActive && isPlaying ? (
+                                    <Pause className="h-3 w-3 fill-current" />
+                                ) : (
+                                    <Play className={`h-3 w-3 fill-current ${isActive ? 'animate-pulse' : 'opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100'}`} />
+                                )}
+                                {formatRecordingTime(timestamp)}
+                            </button>
+                        </TooltipTrigger>
+                    ) : (
+                        <TooltipTrigger>
+                            <span className="text-xs text-gray-400 mt-1 flex-shrink-0 min-w-[50px]">
+                                {formatRecordingTime(timestamp)}
+                            </span>
+                        </TooltipTrigger>
+                    )}
                     <TooltipContent>
                         {confidence !== undefined && showConfidence && (
                             <ConfidenceIndicator confidence={confidence} showIndicator={showConfidence} />
@@ -99,10 +168,10 @@ const TranscriptSegment = memo(function TranscriptSegment({
                 <div className="flex-1">
                     {isStreaming ? (
                         <div className="bg-gray-100 border border-gray-200 rounded-lg px-3 py-2">
-                            <p className="text-base text-gray-800 leading-relaxed">{displayText}</p>
+                            <p className="text-base text-gray-800 leading-relaxed">{chip}{displayText}</p>
                         </div>
                     ) : (
-                        <p className="text-base text-gray-800 leading-relaxed">{displayText}</p>
+                        <p className="text-base text-gray-800 leading-relaxed">{chip}{displayText}</p>
                     )}
                 </div>
             </div>
@@ -124,7 +193,22 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     totalCount = 0,
     loadedCount = 0,
     onLoadMore,
+    speakerColorAliases,
+    onRenameSpeaker,
+    renameLocked = false,
+    playback,
 }) => {
+    // Resolve a clicked line id back to its segment without re-creating the handler per render.
+    const segmentsRef = useRef(segments);
+    segmentsRef.current = segments;
+    const onToggle = playback?.onToggle;
+    const handleTogglePlay = useCallback((id: string) => {
+        const segment = segmentsRef.current.find(s => s.id === id);
+        if (segment && onToggle) onToggle(segment);
+    }, [onToggle]);
+    const playbackActiveId = playback?.activeId ?? null;
+    const playbackIsPlaying = playback?.isPlaying ?? false;
+
     // Create scroll ref first - shared between virtualizer and auto-scroll hook
     const scrollRef = useRef<HTMLDivElement>(null);
     // Ref for infinite scroll trigger element
@@ -296,6 +380,15 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         confidence={segment.confidence}
                                         isStreaming={isStreaming}
                                         showConfidence={showConfidence}
+                                        speaker={segment.speaker}
+                                        speakerSource={segment.speakerSource}
+                                        speakerColorAliases={speakerColorAliases}
+                                        onRenameSpeaker={onRenameSpeaker}
+                                        renameLocked={renameLocked}
+                                        playable={!!playback && !!segment.playable}
+                                        isActive={playbackActiveId === segment.id}
+                                        isPlaying={playbackActiveId === segment.id && playbackIsPlaying}
+                                        onTogglePlay={playback ? handleTogglePlay : undefined}
                                     />
                                 </div>
                             );
@@ -352,6 +445,15 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         confidence={segment.confidence}
                                         isStreaming={isStreaming}
                                         showConfidence={showConfidence}
+                                        speaker={segment.speaker}
+                                        speakerSource={segment.speakerSource}
+                                        speakerColorAliases={speakerColorAliases}
+                                        onRenameSpeaker={onRenameSpeaker}
+                                        renameLocked={renameLocked}
+                                        playable={!!playback && !!segment.playable}
+                                        isActive={playbackActiveId === segment.id}
+                                        isPlaying={playbackActiveId === segment.id && playbackIsPlaying}
+                                        onTogglePlay={playback ? handleTogglePlay : undefined}
                                     />
                                 </motion.div>
                             );

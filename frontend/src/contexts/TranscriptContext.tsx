@@ -7,6 +7,9 @@ import { useRecordingState } from './RecordingStateContext';
 import { transcriptService } from '@/services/transcriptService';
 import { recordingService } from '@/services/recordingService';
 import { indexedDBService } from '@/services/indexedDBService';
+import { formatSpeakerText } from '@/lib/speakers';
+import { historyToTranscript, updateToTranscript } from '@/lib/transcript-segments';
+import { sortTranscriptsByTime } from '@/lib/transcript-order';
 
 interface TranscriptContextType {
   transcripts: Transcript[];
@@ -263,12 +266,15 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
           // Merge with existing transcripts, maintaining chronological order
           const combined = [...prev, ...uniqueNewTranscripts];
 
-          // Sort by chunk_start_time first, then by sequence_id
-          return combined.sort((a, b) => {
+          // Sort by chunk_start_time first, then by sequence_id (the order when no start time is known)
+          combined.sort((a, b) => {
             const chunkTimeDiff = (a.chunk_start_time || 0) - (b.chunk_start_time || 0);
             if (chunkTimeDiff !== 0) return chunkTimeDiff;
             return (a.sequence_id || 0) - (b.sequence_id || 0);
           });
+          // Microphone and call-side lines are transcribed independently and can finish out of order:
+          // show them by when they were spoken.
+          return sortTranscriptsByTime(combined);
         });
 
         // Log the processing summary
@@ -303,19 +309,8 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
           }
 
           // Create transcript for buffer with NEW timestamp fields
-          const newTranscript: Transcript = {
-            id: `${Date.now()}-${transcriptCounter++}`,
-            text: update.text,
-            timestamp: update.timestamp,
-            sequence_id: update.sequence_id,
-            chunk_start_time: update.chunk_start_time,
-            is_partial: update.is_partial,
-            confidence: update.confidence,
-            // NEW: Recording-relative timestamps for playback sync
-            audio_start_time: update.audio_start_time,
-            audio_end_time: update.audio_end_time,
-            duration: update.duration,
-          };
+          // (includes the live speaker label and speaker_source)
+          const newTranscript: Transcript = updateToTranscript(update, `${Date.now()}-${transcriptCounter++}`);
 
           // Add to buffer
           transcriptBuffer.set(update.sequence_id, newTranscript);
@@ -372,20 +367,9 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
           console.log(`[Reload Sync] Retrieved ${history.length} transcript segments from backend`);
 
           // Convert backend format to frontend Transcript format
-          const formattedTranscripts: Transcript[] = history.map((segment: any) => ({
-            id: segment.id,
-            text: segment.text,
-            timestamp: segment.display_time, // Use display_time for UI
-            sequence_id: segment.sequence_id,
-            chunk_start_time: segment.audio_start_time,
-            is_partial: false, // History segments are always final
-            confidence: segment.confidence,
-            audio_start_time: segment.audio_start_time,
-            audio_end_time: segment.audio_end_time,
-            duration: segment.duration,
-          }));
+          const formattedTranscripts: Transcript[] = history.map((segment: any) => historyToTranscript(segment));
 
-          setTranscripts(formattedTranscripts);
+          setTranscripts(sortTranscriptsByTime(formattedTranscripts));
           console.log('[Reload Sync] ✅ Transcript history synced successfully');
 
           // Fetch meeting name from backend
@@ -414,16 +398,8 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     });
 
     const newTranscript: Transcript = {
-      id: update.sequence_id ? update.sequence_id.toString() : Date.now().toString(),
-      text: update.text,
-      timestamp: update.timestamp,
+      ...updateToTranscript(update, update.sequence_id ? update.sequence_id.toString() : Date.now().toString()),
       sequence_id: update.sequence_id || 0,
-      chunk_start_time: update.chunk_start_time,
-      is_partial: update.is_partial,
-      confidence: update.confidence,
-      audio_start_time: update.audio_start_time,
-      audio_end_time: update.audio_end_time,
-      duration: update.duration,
     };
 
     setTranscripts(prev => {
@@ -440,7 +416,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
 
       // Add new transcript and sort by sequence_id to maintain order
       const updated = [...prev, newTranscript];
-      const sorted = updated.sort((a, b) => (a.sequence_id || 0) - (b.sequence_id || 0));
+      const sorted = sortTranscriptsByTime(updated.sort((a, b) => (a.sequence_id || 0) - (b.sequence_id || 0)));
 
       console.log('✅ Added new transcript. New count:', sorted.length);
       console.log('📝 Latest transcript:', {
@@ -465,7 +441,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     };
 
     const fullTranscript = transcripts
-      .map(t => `${formatTime(t.audio_start_time)} ${t.text}`)
+      .map(t => `${formatTime(t.audio_start_time)} ${formatSpeakerText(t.speaker, t.text)}`)
       .join('\n');
     navigator.clipboard.writeText(fullTranscript);
 

@@ -18,6 +18,8 @@ import {
   readCachedDetectedSummaryLanguage,
 } from '@/lib/summary-language-preferences';
 import { parseSummaryContent, readSummaryMetadata } from '@/lib/summary-content';
+import { formatSpeakerText, formatTranscriptTime } from '@/lib/speakers';
+import { sortTranscriptsByTime } from '@/lib/transcript-order';
 
 async function resolveSummaryLanguage(
   meetingId: string,
@@ -433,18 +435,12 @@ export function useSummaryGeneration({
     }
   }, []);
 
-  const buildSummaryTranscriptPayload = useCallback((allTranscripts: Transcript[]) => {
-    const formatTime = (seconds: number | undefined, fallbackTimestamp: string): string => {
-      if (seconds === undefined) {
-        return fallbackTimestamp;
-      }
-      const totalSecs = Math.floor(seconds);
-      return `[${Math.floor(totalSecs / 60).toString().padStart(2, '0')}:${(totalSecs % 60).toString().padStart(2, '0')}]`;
-    };
-
+  const buildSummaryTranscriptPayload = useCallback((fetchedTranscripts: Transcript[]) => {
+    // Spoken order, whatever order the lines were saved in.
+    const allTranscripts = sortTranscriptsByTime(fetchedTranscripts);
     return {
       transcriptText: allTranscripts
-        .map((transcript) => `${formatTime(transcript.audio_start_time, transcript.timestamp)} ${transcript.text}`)
+        .map((transcript) => `${formatTranscriptTime(transcript.audio_start_time, transcript.timestamp)} ${formatSpeakerText(transcript.speaker, transcript.text)}`)
         .join('\n'),
       transcriptTexts: allTranscripts.map((transcript) => transcript.text),
     };

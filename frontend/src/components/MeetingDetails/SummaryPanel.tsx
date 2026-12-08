@@ -21,6 +21,8 @@ import {
   SummaryLanguageStorage,
 } from '@/lib/summary-language-preferences';
 import { hasVisibleSummaryContent } from '@/lib/summary-content';
+import { SpeakerWaitNotice } from './SpeakerWaitNotice';
+import { LATE_SPEAKER_LABELS_NOTICE, type SpeakerProgress } from '@/lib/speaker-gate';
 
 interface SummaryPanelProps {
   meeting: {
@@ -54,6 +56,12 @@ interface SummaryPanelProps {
   onTemplateSelect: (templateId: string, templateName: string) => void;
   isModelConfigLoading?: boolean;
   onOpenModelSettings?: (openFn: () => void) => void;
+  /** Set while speakers are being labelled: generating is paused with this as the tooltip. */
+  generateLockedReason?: string | null;
+  /** Set while the automatic summary waits for the speaker pass; shows the waiting state. */
+  speakerWait?: { progress: SpeakerProgress | null } | null;
+  /** The speaker labels arrived after the summary stopped waiting for them. */
+  lateSpeakerLabels?: boolean;
 }
 
 export function SummaryPanel({
@@ -84,6 +92,9 @@ export function SummaryPanel({
   onTemplateSelect,
   isModelConfigLoading = false,
   onOpenModelSettings,
+  generateLockedReason = null,
+  speakerWait = null,
+  lateSpeakerLabels = false,
 }: SummaryPanelProps) {
   const [summaryLang, setSummaryLang] = useState<string | null>(null);
   const [summaryLangStorage, setSummaryLangStorage] = useState<SummaryLanguageStorage>('metadata');
@@ -263,6 +274,7 @@ export function SummaryPanel({
               isModelConfigLoading={isModelConfigLoading}
               onOpenModelSettings={onOpenModelSettings}
               languageSlot={transcripts.length > 0 || hasSummary ? languageSlot : undefined}
+              generateLockedReason={generateLockedReason}
             />
           </div>
 
@@ -279,7 +291,15 @@ export function SummaryPanel({
         </div>
       </div>
 
-      {isSummaryLoading ? (
+      {lateSpeakerLabels && !speakerWait && (
+        <p role="status" className="mx-4 mb-2 rounded bg-amber-50 px-3 py-1.5 text-xs text-amber-800">
+          {LATE_SPEAKER_LABELS_NOTICE}
+        </p>
+      )}
+
+      {speakerWait && !isSummaryLoading ? (
+        <SpeakerWaitNotice progress={speakerWait.progress} />
+      ) : isSummaryLoading ? (
         <div className="flex items-center justify-center flex-1">
           <div className="text-center">
             <div className="inline-block animate-spin rounded-full h-12 w-12 border-t-2 border-b-2 border-blue-500 mb-4"></div>
@@ -292,6 +312,7 @@ export function SummaryPanel({
           hasModel={modelConfig.provider !== null && modelConfig.model !== null}
           isGenerating={isSummaryLoading}
           error={summaryError}
+          lockedReason={generateLockedReason}
         />
       ) : (
         <div className="flex-1 overflow-y-auto overflow-x-auto min-h-0">
@@ -305,6 +326,10 @@ export function SummaryPanel({
               status={summaryStatus}
               error={summaryError}
               onRegenerateSummary={() => {
+                if (generateLockedReason) {
+                  toast.info(generateLockedReason);
+                  return;
+                }
                 Analytics.trackButtonClick('regenerate_summary', 'meeting_details');
                 onRegenerateSummary();
               }}

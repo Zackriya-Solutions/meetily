@@ -138,6 +138,12 @@ pub struct MeetingTranscript {
     pub audio_end_time: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
+    /// Speaker label from speaker identification (absent when not identified)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
+    /// Stream the line was detected on: "mic" or "system" (absent for older meetings)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker_source: Option<String>,
 }
 
 /// Meeting metadata without transcripts (for pagination)
@@ -189,6 +195,12 @@ pub struct TranscriptSegment {
     pub audio_end_time: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
+    /// Display label of who spoke (user name, "Speaker 2", a saved voice's name, "Other")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
+    /// Stream the line was detected on: "mic" or "system"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_source: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -904,6 +916,8 @@ pub async fn api_get_meeting_transcripts<R: Runtime>(
                     audio_start_time: t.audio_start_time,
                     audio_end_time: t.audio_end_time,
                     duration: t.duration,
+                    speaker: t.speaker,
+                    speaker_source: t.speaker_source,
                 })
                 .collect::<Vec<_>>();
 

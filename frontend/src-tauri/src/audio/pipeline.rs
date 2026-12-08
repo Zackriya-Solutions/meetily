@@ -9,7 +9,9 @@ use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolat
 use super::devices::AudioDevice;
 use super::recording_state::{AudioChunk, AudioError, RecordingState, DeviceType};
 use super::audio_processing::{audio_to_mono, LoudnessNormalizer, NoiseSuppressionProcessor, HighPassFilter};
-use super::vad::{ContinuousVadProcessor};
+use super::vad::{resample_to_16k_into, resampled_len_16k, ContinuousVadProcessor, SpeechSegment, VAD_SAMPLE_RATE};
+use super::source_tagging::SpeakerSource;
+use super::buffer_pool::AudioBufferPool;
 
 /// How long a silence must last before the VAD closes a speech segment, and
 /// therefore how long the audio clips handed to the ASR engine are.
@@ -862,6 +864,7 @@ impl AudioCapture {
             timestamp,
             chunk_id,
             device_type: self.device_type.clone(),
+            speaker_source: None,
         };
 
         // NOTE: Raw audio is NOT sent to recording saver to prevent echo
@@ -933,12 +936,16 @@ enum VadOperation {
 #[derive(Default)]
 struct PipelineLogStats {
     emitted: u64,
+    emitted_mic: u64,
+    emitted_system: u64,
     short: u64,
     vad_process_invalid_data_failures: u64,
     vad_process_inference_failures: u64,
     vad_flush_invalid_data_failures: u64,
     vad_flush_inference_failures: u64,
+    late_vad_failures: u64,
     send_failures: u64,
+    call_track_send_failures: u64,
     duration_sum_ms: f64,
     duration_min_ms: Option<f64>,
     duration_max_ms: f64,
@@ -950,6 +957,13 @@ impl PipelineLogStats {
         self.duration_sum_ms += duration_ms;
         self.duration_min_ms = Some(self.duration_min_ms.map_or(duration_ms, |min| min.min(duration_ms)));
         self.duration_max_ms = self.duration_max_ms.max(duration_ms);
+    }
+
+    fn record_source(&mut self, source: SpeakerSource) {
+        match source {
+            SpeakerSource::Mic => self.emitted_mic += 1,
+            SpeakerSource::System => self.emitted_system += 1,
+        }
     }
 
     fn record_vad_failure(&mut self, operation: VadOperation, error: &anyhow::Error) {
@@ -972,13 +986,120 @@ impl PipelineLogStats {
     }
 }
 
+/// Which audio streams the recording has. Each stream with a device gets its own VAD; a stream
+/// without one costs nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PipelineSources {
+    pub microphone: bool,
+    pub system: bool,
+}
+
+/// Something that finds speech segments in a 16 kHz mono stream. [`ContinuousVadProcessor`] in
+/// production; the tests only need the routing around it.
+trait SpeechDetector: Send {
+    fn process_16k(&mut self, samples: &[f32]) -> Result<Vec<SpeechSegment>>;
+    fn flush(&mut self) -> Result<Vec<SpeechSegment>>;
+}
+
+impl SpeechDetector for ContinuousVadProcessor {
+    fn process_16k(&mut self, samples: &[f32]) -> Result<Vec<SpeechSegment>> {
+        self.process_audio_16k(samples)
+    }
+
+    fn flush(&mut self) -> Result<Vec<SpeechSegment>> {
+        ContinuousVadProcessor::flush(self)
+    }
+}
+
+/// A VAD that listens to one stream.
+struct SourceVad {
+    detector: Box<dyn SpeechDetector>,
+    /// Pipeline time (ms) already elapsed when this VAD was created. 0 for a VAD that listened
+    /// from the first window; non-zero only for a stream that first delivered audio mid-recording
+    /// (the VAD's own clock starts at 0 when it is created).
+    offset_ms: f64,
+}
+
+/// A speech segment and the stream it was found on.
+struct DetectedSegment {
+    source: SpeakerSource,
+    segment: SpeechSegment,
+}
+
+/// Feed one window of 16 kHz audio to a stream's VAD (if the stream has one), collecting segments.
+fn feed_vad(
+    slot: &mut Option<SourceVad>,
+    source: SpeakerSource,
+    audio_16k: Option<&[f32]>,
+    detected: &mut Vec<DetectedSegment>,
+    stats: &mut PipelineLogStats,
+) {
+    let (Some(vad), Some(audio)) = (slot.as_mut(), audio_16k) else { return };
+    match vad.detector.process_16k(audio) {
+        Ok(segments) => collect_segments(vad.offset_ms, source, segments, detected),
+        Err(error) => stats.record_vad_failure(VadOperation::Process, &error),
+    }
+}
+
+/// Flush a stream's VAD (if it has one), collecting the segments still open.
+fn flush_vad(
+    slot: &mut Option<SourceVad>,
+    source: SpeakerSource,
+    detected: &mut Vec<DetectedSegment>,
+    stats: &mut PipelineLogStats,
+) {
+    let Some(vad) = slot.as_mut() else { return };
+    match vad.detector.flush() {
+        Ok(segments) => collect_segments(vad.offset_ms, source, segments, detected),
+        Err(error) => stats.record_vad_failure(VadOperation::Flush, &error),
+    }
+}
+
+fn collect_segments(
+    offset_ms: f64,
+    source: SpeakerSource,
+    segments: Vec<SpeechSegment>,
+    detected: &mut Vec<DetectedSegment>,
+) {
+    for mut segment in segments {
+        segment.start_timestamp_ms += offset_ms;
+        segment.end_timestamp_ms += offset_ms;
+        detected.push(DetectedSegment { source, segment });
+    }
+}
+
+/// Order segments found in the same step by start time (microphone first on a tie) so the
+/// transcription queue sees them in time order whenever it can.
+fn sort_detected(detected: &mut [DetectedSegment]) {
+    detected.sort_by(|a, b| {
+        a.segment
+            .start_timestamp_ms
+            .total_cmp(&b.segment.start_timestamp_ms)
+            .then_with(|| (a.source == SpeakerSource::System).cmp(&(b.source == SpeakerSource::System)))
+    });
+}
+
 /// VAD-driven audio processing pipeline
-/// Uses Voice Activity Detection to segment speech in real-time and send only speech to Whisper
+///
+/// Microphone and system audio are voice-detected separately, so every speech segment sent to
+/// transcription knows which stream it came from. The recording still receives the mixed audio.
 pub struct AudioPipeline {
     receiver: mpsc::UnboundedReceiver<AudioChunk>,
     transcription_sender: mpsc::UnboundedSender<AudioChunk>,
+    #[allow(dead_code)]
     state: Arc<RecordingState>,
-    vad_processor: ContinuousVadProcessor,
+    // One VAD per stream, both fed the same windows the mixer gets so they share one clock
+    mic_vad: Option<SourceVad>,
+    system_vad: Option<SourceVad>,
+    // Whether each stream has delivered any audio yet (a stream that appears without having been
+    // announced still gets a VAD)
+    mic_seen: bool,
+    system_seen: bool,
+    // 16 kHz samples of every window processed so far: the clock all segment times refer to
+    elapsed_16k_samples: u64,
+    // Segments found in the current step, reused to avoid an allocation per window
+    detected: Vec<DetectedSegment>,
+    buffer_pool: AudioBufferPool,
     sample_rate: u32,
     chunk_id_counter: u64,
     last_summary_time: std::time::Instant,
@@ -988,6 +1109,11 @@ pub struct AudioPipeline {
     mixer: ProfessionalAudioMixer,
     // Recording sender for pre-mixed audio
     recording_sender_for_mixed: Option<mpsc::UnboundedSender<AudioChunk>>,
+    // System-only audio at 16 kHz, for the call track (see `call_track`)
+    call_track_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
+    call_track_windows: u64,
+    // How a VAD is created for a stream that appears mid-recording (replaced in tests)
+    make_vad: fn(f64) -> Result<SourceVad>,
 }
 
 impl AudioPipeline {
@@ -1001,6 +1127,7 @@ impl AudioPipeline {
         mic_device_kind: super::device_detection::InputDeviceKind,
         system_device_name: String,
         system_device_kind: super::device_detection::InputDeviceKind,
+        sources: PipelineSources,
     ) -> Result<Self> {
         // Log device characteristics for adaptive buffering
         info!("🎛️ AudioPipeline initializing with device characteristics:");
@@ -1013,8 +1140,8 @@ impl AudioPipeline {
         // For now, we log it for monitoring and potential optimization
         let _ = (mic_device_name, mic_device_kind, system_device_name, system_device_kind);
 
-        // Create VAD processor. The VAD processor handles 48kHz->16kHz resampling
-        // internally.
+        // One VAD per stream that has a device. They are fed 16 kHz audio, resampled once per
+        // window by the pipeline (the system-side copy is shared with the call track).
         //
         // Redemption time is how long a silence must last before the VAD closes a
         // speech segment, so it decides how long the audio clips handed to the ASR
@@ -1027,7 +1154,7 @@ impl AudioPipeline {
         // that it zero-pads the window and leans on its language-model prior, which
         // was trained on web subtitles, so short clips come back as memorised
         // boilerplate ("subscribe to the channel", "thank you") instead of speech.
-        // Measured on a real recording, 47% of segment boundaries sat in the
+        // Measured on a real recording, 47% of segment boundaries sit in the
         // 0.42-0.75s range that a longer redemption bridges.
         //
         // 500ms is the live-path policy (see the constant's doc comment). The
@@ -1036,11 +1163,11 @@ impl AudioPipeline {
         // indefinitely and withheld live transcript emission, so live and batch
         // deliberately diverge. Bounded live segments under continuous speech
         // are tracked in #756.
-        let vad_processor =
-            ContinuousVadProcessor::new(sample_rate, VAD_REDEMPTION_TIME_MS)?;
+        let mic_vad = if sources.microphone { Some(Self::new_source_vad(0.0)?) } else { None };
+        let system_vad = if sources.system { Some(Self::new_source_vad(0.0)?) } else { None };
         info!(
-            "VAD-driven pipeline: segments dispatched per speech burst (redemption_time={}ms)",
-            VAD_REDEMPTION_TIME_MS
+            "VAD-driven pipeline: segments dispatched per speech burst (redemption_time={}ms, microphone_vad={}, system_vad={})",
+            VAD_REDEMPTION_TIME_MS, sources.microphone, sources.system
         );
 
         // Initialize professional audio mixing components
@@ -1050,11 +1177,18 @@ impl AudioPipeline {
         // Note: target_chunk_duration_ms is ignored - VAD controls segmentation now
         let _ = target_chunk_duration_ms;
 
+        let buffer_pool = state.get_buffer_pool();
         Ok(Self {
             receiver,
             transcription_sender,
             state,
-            vad_processor,
+            mic_vad,
+            system_vad,
+            mic_seen: sources.microphone,
+            system_seen: sources.system,
+            elapsed_16k_samples: 0,
+            detected: Vec::new(),
+            buffer_pool,
             sample_rate,
             chunk_id_counter: 0,
             last_summary_time: std::time::Instant::now(),
@@ -1063,7 +1197,16 @@ impl AudioPipeline {
             ring_buffer,
             mixer,
             recording_sender_for_mixed: None,  // Will be set by manager
+            call_track_sender: None,           // Will be set by manager
+            call_track_windows: 0,
+            make_vad: Self::new_source_vad,
         })
+    }
+
+    fn new_source_vad(offset_ms: f64) -> Result<SourceVad> {
+        // The pipeline resamples to 16 kHz itself, so the VAD input rate is 16 kHz.
+        let vad = ContinuousVadProcessor::new(VAD_SAMPLE_RATE, VAD_REDEMPTION_TIME_MS)?;
+        Ok(SourceVad { detector: Box::new(vad), offset_ms })
     }
 
     /// Run the VAD-driven audio processing pipeline
@@ -1095,13 +1238,7 @@ impl AudioPipeline {
                         self.emit_log_summary(false);
                     }
 
-                    #[cfg(target_os = "linux")]
-                    self.ring_buffer.add_samples_at(chunk.device_type, chunk.data,
-                        (chunk.timestamp * self.sample_rate as f64).round().max(0.0) as u64);
-                    #[cfg(not(target_os = "linux"))]
-                    self.ring_buffer.add_samples(chunk.device_type, chunk.data);
-                    self.mix_ready(false, chunk.timestamp);
-
+                    self.handle_audio_chunk(chunk);
                 }
                 Ok(None) => break,
                 Err(_) => continue,
@@ -1112,6 +1249,29 @@ impl AudioPipeline {
         self.emit_log_summary(true);
         info!("VAD-driven audio pipeline ended");
         Ok(())
+    }
+
+    /// Take one raw capture chunk into the mixer's ring buffer and process every window it completes.
+    fn handle_audio_chunk(&mut self, chunk: AudioChunk) {
+        let timestamp = self.ingest_audio_chunk(chunk);
+        self.mix_ready(false, timestamp);
+    }
+
+    /// Put one raw capture chunk into the mixer's ring buffer; returns its timestamp.
+    fn ingest_audio_chunk(&mut self, chunk: AudioChunk) -> f64 {
+        if !chunk.data.is_empty() {
+            match chunk.device_type {
+                DeviceType::Microphone => self.mic_seen = true,
+                DeviceType::System => self.system_seen = true,
+            }
+        }
+        let timestamp = chunk.timestamp;
+        #[cfg(target_os = "linux")]
+        self.ring_buffer.add_samples_at(chunk.device_type, chunk.data,
+            (chunk.timestamp * self.sample_rate as f64).round().max(0.0) as u64);
+        #[cfg(not(target_os = "linux"))]
+        self.ring_buffer.add_samples(chunk.device_type, chunk.data);
+        timestamp
     }
 
     fn mix_ready(&mut self, flush: bool, timestamp: f64) {
@@ -1127,84 +1287,152 @@ impl AudioPipeline {
         }
     }
 
-    fn emit_mixed_window(&mut self, mic_window: &[f32], sys_window: &[f32], timestamp: f64) {
-        // Simple mixing without aggressive ducking
-        let mixed_clean = self.mixer.mix_window(&mic_window, &sys_window);
+    /// Create the VAD of a stream that delivered audio without having been announced at start.
+    /// It starts listening now, so its clock is offset by the time already elapsed.
+    fn ensure_late_vads(&mut self) {
+        let offset_ms = self.elapsed_16k_samples as f64 * 1000.0 / VAD_SAMPLE_RATE as f64;
+        if self.mic_seen && self.mic_vad.is_none() {
+            match (self.make_vad)(offset_ms) {
+                Ok(vad) => {
+                    info!("Microphone audio appeared mid-recording; starting its VAD at {:.1}s", offset_ms / 1000.0);
+                    self.mic_vad = Some(vad);
+                }
+                Err(_) => {
+                    self.log_stats.late_vad_failures += 1;
+                    self.mic_seen = false;
+                }
+            }
+        }
+        if self.system_seen && self.system_vad.is_none() {
+            match (self.make_vad)(offset_ms) {
+                Ok(vad) => {
+                    info!("System audio appeared mid-recording; starting its VAD at {:.1}s", offset_ms / 1000.0);
+                    self.system_vad = Some(vad);
+                }
+                Err(_) => {
+                    self.log_stats.late_vad_failures += 1;
+                    self.system_seen = false;
+                }
+            }
+        }
+    }
 
+    fn emit_mixed_window(&mut self, mic_window: &[f32], sys_window: &[f32], timestamp: f64) {
+        // STEP 1: Send mixed audio for recording (WAV file). The recording keeps receiving the
+        // mix of both streams exactly as before; voice detection below does not touch it.
         // NO POST-GAIN NEEDED: Microphone already normalized by EBU R128 to -23 LUFS
         // This is broadcast-standard loudness (Netflix/YouTube/Spotify level)
         // System audio at natural levels
         // Previous 2x gain was causing excessive limiting/distortion
-        let mixed_with_gain = mixed_clean;
-
-        // STEP 3: Send mixed audio for transcription (VAD + Whisper)
-        match self.vad_processor.process_audio(&mixed_with_gain) {
-            Ok(speech_segments) => {
-                for segment in speech_segments {
-                    let duration_ms = segment.end_timestamp_ms - segment.start_timestamp_ms;
-                    if segment.samples.len() >= 800 {
-                        self.log_stats.record_segment(duration_ms);
-                        let transcription_chunk = AudioChunk {
-                            data: segment.samples,
-                            sample_rate: 16000,
-                            timestamp: segment.start_timestamp_ms / 1000.0,
-                            chunk_id: self.chunk_id_counter,
-                            device_type: DeviceType::Microphone,
-                        };
-                        if self.transcription_sender.send(transcription_chunk).is_err() {
-                            self.log_stats.send_failures += 1;
-                        } else {
-                            self.chunk_id_counter += 1;
-                        }
-                    } else {
-                        self.log_stats.short += 1;
-                    }
-                }
-            }
-            Err(error) => self.log_stats.record_vad_failure(VadOperation::Process, &error),
-        }
-
-        // STEP 4: Send mixed audio for recording (WAV file)
+        let mixed = self.mixer.mix_window(mic_window, sys_window);
         if let Some(ref sender) = self.recording_sender_for_mixed {
             let recording_chunk = AudioChunk {
-                data: mixed_with_gain.clone(),
+                data: mixed,
                 sample_rate: self.sample_rate,
                 timestamp,
                 chunk_id: self.chunk_id_counter,
                 device_type: DeviceType::Microphone,  // Mixed audio
+                speaker_source: None,
             };
             let _ = sender.send(recording_chunk);
         }
+
+        // STEP 2: Voice detection per stream. Each VAD sees only its own stream: the microphone
+        // after the capture-side high-pass / noise suppression / loudness normalization (exactly
+        // what the mixer gets), the system audio raw. Neither is mixed with the other.
+        self.ensure_late_vads();
+        let need_system_16k = self.system_vad.is_some() || self.call_track_sender.is_some();
+
+        let mut mic_16k = if self.mic_vad.is_some() {
+            let mut buffer = self.buffer_pool.get_buffer();
+            resample_to_16k_into(mic_window, self.sample_rate, &mut buffer);
+            Some(buffer)
+        } else {
+            None
+        };
+        let mut sys_16k = if need_system_16k {
+            let mut buffer = self.buffer_pool.get_buffer();
+            resample_to_16k_into(sys_window, self.sample_rate, &mut buffer);
+            Some(buffer)
+        } else {
+            None
+        };
+
+        feed_vad(&mut self.mic_vad, SpeakerSource::Mic, mic_16k.as_deref(), &mut self.detected, &mut self.log_stats);
+        feed_vad(&mut self.system_vad, SpeakerSource::System, sys_16k.as_deref(), &mut self.detected, &mut self.log_stats);
+        self.dispatch_detected();
+
+        self.elapsed_16k_samples += resampled_len_16k(mic_window.len().max(sys_window.len()), self.sample_rate) as u64;
+
+        // STEP 3: the system-only audio goes to the call track (moved, not copied)
+        if let Some(buffer) = mic_16k.take() {
+            self.buffer_pool.return_buffer(buffer);
+        }
+        if let Some(buffer) = sys_16k.take() {
+            match self.call_track_sender.as_ref() {
+                Some(sender) => {
+                    let call_chunk = AudioChunk {
+                        data: buffer,
+                        sample_rate: 16000,
+                        timestamp,
+                        chunk_id: self.call_track_windows,
+                        device_type: DeviceType::System,
+                        speaker_source: Some(SpeakerSource::System),
+                    };
+                    self.call_track_windows += 1;
+                    if sender.send(call_chunk).is_err() {
+                        // The writer is gone; stop producing audio nobody reads
+                        self.call_track_sender = None;
+                        self.log_stats.call_track_send_failures += 1;
+                    }
+                }
+                None => self.buffer_pool.return_buffer(buffer),
+            }
+        }
+    }
+
+    /// Send the segments collected in `self.detected` to transcription, earliest first.
+    fn dispatch_detected(&mut self) {
+        if self.detected.is_empty() {
+            return;
+        }
+        let mut detected = std::mem::take(&mut self.detected);
+        sort_detected(&mut detected);
+        for found in detected.drain(..) {
+            let segment = found.segment;
+            let duration_ms = segment.end_timestamp_ms - segment.start_timestamp_ms;
+            if segment.samples.len() >= 800 {
+                self.log_stats.record_segment(duration_ms);
+                self.log_stats.record_source(found.source);
+                let transcription_chunk = AudioChunk {
+                    data: segment.samples,
+                    sample_rate: 16000,
+                    timestamp: segment.start_timestamp_ms / 1000.0,
+                    chunk_id: self.chunk_id_counter,
+                    device_type: match found.source {
+                        SpeakerSource::Mic => DeviceType::Microphone,
+                        SpeakerSource::System => DeviceType::System,
+                    },
+                    speaker_source: Some(found.source),
+                };
+                if self.transcription_sender.send(transcription_chunk).is_err() {
+                    self.log_stats.send_failures += 1;
+                } else {
+                    self.chunk_id_counter += 1;
+                }
+            } else {
+                self.log_stats.short += 1;
+            }
+        }
+        self.detected = detected;
     }
 
     fn flush_remaining_audio(&mut self) -> Result<()> {
         #[cfg(target_os = "linux")]
         self.mix_ready(true, 0.0);
-        match self.vad_processor.flush() {
-            Ok(final_segments) => {
-                for segment in final_segments {
-                    let duration_ms = segment.end_timestamp_ms - segment.start_timestamp_ms;
-                    if segment.samples.len() >= 800 {
-                        self.log_stats.record_segment(duration_ms);
-                        let transcription_chunk = AudioChunk {
-                            data: segment.samples,
-                            sample_rate: 16000,
-                            timestamp: segment.start_timestamp_ms / 1000.0,
-                            chunk_id: self.chunk_id_counter,
-                            device_type: DeviceType::Microphone,
-                        };
-                        if self.transcription_sender.send(transcription_chunk).is_err() {
-                            self.log_stats.send_failures += 1;
-                        } else {
-                            self.chunk_id_counter += 1;
-                        }
-                    } else {
-                        self.log_stats.short += 1;
-                    }
-                }
-            }
-            Err(error) => self.log_stats.record_vad_failure(VadOperation::Flush, &error),
-        }
+        flush_vad(&mut self.mic_vad, SpeakerSource::Mic, &mut self.detected, &mut self.log_stats);
+        flush_vad(&mut self.system_vad, SpeakerSource::System, &mut self.detected, &mut self.log_stats);
+        self.dispatch_detected();
         Ok(())
     }
 
@@ -1216,12 +1444,17 @@ impl AudioPipeline {
         } else {
             stats.duration_sum_ms / stats.emitted as f64
         };
+        let failures = stats.vad_process_invalid_data_failures
+            + stats.vad_process_inference_failures
+            + stats.vad_flush_invalid_data_failures
+            + stats.vad_flush_inference_failures
+            + stats.late_vad_failures;
         if final_summary {
-            info!("Audio pipeline summary; emitted={}, short={}, vad_process_invalid_data_failures={}, vad_process_inference_failures={}, vad_flush_invalid_data_failures={}, vad_flush_inference_failures={}, send_failures={}, mic_dropped_samples={}, system_dropped_samples={}, segment_min_ms={:.1}, segment_mean_ms={:.1}, segment_max_ms={:.1}", stats.emitted, stats.short, stats.vad_process_invalid_data_failures, stats.vad_process_inference_failures, stats.vad_flush_invalid_data_failures, stats.vad_flush_inference_failures, stats.send_failures, mic_dropped, system_dropped, stats.duration_min_ms.unwrap_or(0.0), mean_duration_ms, stats.duration_max_ms);
-        } else if stats.vad_process_invalid_data_failures > 0 || stats.vad_process_inference_failures > 0 || stats.vad_flush_invalid_data_failures > 0 || stats.vad_flush_inference_failures > 0 || stats.send_failures > 0 || mic_dropped > 0 || system_dropped > 0 {
-            warn!("Audio pipeline summary; emitted={}, short={}, vad_process_invalid_data_failures={}, vad_process_inference_failures={}, vad_flush_invalid_data_failures={}, vad_flush_inference_failures={}, send_failures={}, mic_dropped_samples={}, system_dropped_samples={}", stats.emitted, stats.short, stats.vad_process_invalid_data_failures, stats.vad_process_inference_failures, stats.vad_flush_invalid_data_failures, stats.vad_flush_inference_failures, stats.send_failures, mic_dropped, system_dropped);
+            info!("Audio pipeline summary; emitted={}, emitted_mic={}, emitted_system={}, short={}, vad_process_invalid_data_failures={}, vad_process_inference_failures={}, vad_flush_invalid_data_failures={}, vad_flush_inference_failures={}, late_vad_failures={}, send_failures={}, call_track_send_failures={}, mic_dropped_samples={}, system_dropped_samples={}, segment_min_ms={:.1}, segment_mean_ms={:.1}, segment_max_ms={:.1}", stats.emitted, stats.emitted_mic, stats.emitted_system, stats.short, stats.vad_process_invalid_data_failures, stats.vad_process_inference_failures, stats.vad_flush_invalid_data_failures, stats.vad_flush_inference_failures, stats.late_vad_failures, stats.send_failures, stats.call_track_send_failures, mic_dropped, system_dropped, stats.duration_min_ms.unwrap_or(0.0), mean_duration_ms, stats.duration_max_ms);
+        } else if failures > 0 || stats.send_failures > 0 || stats.call_track_send_failures > 0 || mic_dropped > 0 || system_dropped > 0 {
+            warn!("Audio pipeline summary; emitted={}, emitted_mic={}, emitted_system={}, short={}, vad_process_invalid_data_failures={}, vad_process_inference_failures={}, vad_flush_invalid_data_failures={}, vad_flush_inference_failures={}, late_vad_failures={}, send_failures={}, call_track_send_failures={}, mic_dropped_samples={}, system_dropped_samples={}", stats.emitted, stats.emitted_mic, stats.emitted_system, stats.short, stats.vad_process_invalid_data_failures, stats.vad_process_inference_failures, stats.vad_flush_invalid_data_failures, stats.vad_flush_inference_failures, stats.late_vad_failures, stats.send_failures, stats.call_track_send_failures, mic_dropped, system_dropped);
         } else {
-            debug!("Audio pipeline summary; emitted={}, short={}, segment_min_ms={:.1}, segment_mean_ms={:.1}, segment_max_ms={:.1}", stats.emitted, stats.short, stats.duration_min_ms.unwrap_or(0.0), mean_duration_ms, stats.duration_max_ms);
+            debug!("Audio pipeline summary; emitted={}, emitted_mic={}, emitted_system={}, short={}, segment_min_ms={:.1}, segment_mean_ms={:.1}, segment_max_ms={:.1}", stats.emitted, stats.emitted_mic, stats.emitted_system, stats.short, stats.duration_min_ms.unwrap_or(0.0), mean_duration_ms, stats.duration_max_ms);
         }
         self.last_summary_time = std::time::Instant::now();
     }
@@ -1254,6 +1487,8 @@ impl AudioPipelineManager {
         mic_device_kind: super::device_detection::InputDeviceKind,
         system_device_name: String,
         system_device_kind: super::device_detection::InputDeviceKind,
+        sources: PipelineSources,
+        call_track_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
     ) -> Result<()> {
         // Log device information for adaptive buffering
         info!("🎙️ Starting pipeline with device info:");
@@ -1275,12 +1510,15 @@ impl AudioPipelineManager {
             mic_device_kind,
             system_device_name,
             system_device_kind,
+            sources,
         )?;
         state.set_audio_sender(audio_sender.clone());
 
         // CRITICAL FIX: Connect recording sender to receive pre-mixed audio
         // This ensures both mic AND system audio are captured in recordings
         pipeline.recording_sender_for_mixed = recording_sender;
+        // System-only audio for the call track (None when there is no system device)
+        pipeline.call_track_sender = call_track_sender;
 
         let handle = tokio::spawn(async move {
             pipeline.run().await
@@ -1326,6 +1564,7 @@ impl AudioPipelineManager {
                 timestamp: 0.0,
                 chunk_id: u64::MAX, // Special ID to indicate flush
                 device_type: super::recording_state::DeviceType::Microphone,
+                speaker_source: None,
             };
 
             if let Err(e) = sender.send(flush_chunk) {
@@ -1346,6 +1585,7 @@ impl AudioPipelineManager {
                         timestamp: 0.0,
                         chunk_id: u64::MAX - (i as u64),
                         device_type: super::recording_state::DeviceType::Microphone,
+                        speaker_source: None,
                     };
                     let _ = sender.send(additional_flush);
                 }
@@ -1410,5 +1650,464 @@ mod policy_tests {
         // uninterrupted speech. Batch import/retranscription use 2000ms.
         // See #679 and #756.
         assert_eq!(VAD_REDEMPTION_TIME_MS, 500);
+    }
+}
+
+
+#[cfg(test)]
+mod dual_vad_tests {
+    use super::*;
+    use crate::audio::device_detection::InputDeviceKind;
+
+    const RATE: u32 = 48_000;
+    /// One mixing window (600 ms) at 48 kHz.
+    const WINDOW: usize = 28_800;
+    /// Capture delivers audio in pieces much smaller than a window.
+    const PIECE: usize = 4_800;
+
+    /// Test "speech": a steady harmonic tone, `seconds` long, at `amplitude`.
+    fn speech(seconds: f32, amplitude: f32, base_hz: f32) -> Vec<f32> {
+        let total = (seconds * RATE as f32) as usize;
+        (0..total)
+            .map(|i| {
+                let t = i as f32 / RATE as f32;
+                let phase = 2.0 * std::f32::consts::PI * base_hz * t;
+                amplitude * (0.6 * phase.sin() + 0.3 * (2.0 * phase).sin() + 0.1 * (3.0 * phase).sin())
+            })
+            .collect()
+    }
+
+    /// `lead` seconds of silence, then `body`, padded with silence to `total` seconds.
+    fn placed(lead: f32, body: Vec<f32>, total: f32) -> Vec<f32> {
+        let mut out = vec![0.0; (lead * RATE as f32) as usize];
+        out.extend(body);
+        out.resize((total * RATE as f32) as usize, 0.0);
+        out
+    }
+
+    fn rms(samples: &[f32]) -> f32 {
+        (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+    }
+
+    /// Stand-in for Silero with the same contract: 30 ms frames on a 16 kHz clock that starts at 0,
+    /// a segment opens at the first loud frame and closes after 510 ms of quiet; `flush` closes
+    /// whatever is still open. (Silero does not reliably classify synthetic tones as speech, so
+    /// the routing is tested against this; Silero itself is covered by the VAD tests.)
+    struct EnergyDetector {
+        pending: Vec<f32>,
+        clock: usize,
+        open: Option<(usize, Vec<f32>)>,
+        quiet_frames: usize,
+    }
+
+    impl EnergyDetector {
+        const FRAME: usize = 480;
+
+        fn new() -> Self {
+            Self { pending: Vec::new(), clock: 0, open: None, quiet_frames: 0 }
+        }
+
+        fn segment(start: usize, samples: Vec<f32>) -> SpeechSegment {
+            let end = start + samples.len();
+            SpeechSegment {
+                samples,
+                start_timestamp_ms: start as f64 * 1000.0 / 16_000.0,
+                end_timestamp_ms: end as f64 * 1000.0 / 16_000.0,
+                confidence: 0.9,
+            }
+        }
+    }
+
+    impl SpeechDetector for EnergyDetector {
+        fn process_16k(&mut self, samples: &[f32]) -> Result<Vec<SpeechSegment>> {
+            self.pending.extend_from_slice(samples);
+            let mut done = Vec::new();
+            while self.pending.len() >= Self::FRAME {
+                let frame: Vec<f32> = self.pending.drain(..Self::FRAME).collect();
+                let loud = rms(&frame) > 0.01;
+                match (&mut self.open, loud) {
+                    (None, true) => {
+                        self.open = Some((self.clock, frame));
+                        self.quiet_frames = 0;
+                    }
+                    (Some((_, audio)), true) => {
+                        audio.extend(frame);
+                        self.quiet_frames = 0;
+                    }
+                    (Some((_, audio)), false) => {
+                        audio.extend(frame);
+                        self.quiet_frames += 1;
+                        if self.quiet_frames >= 17 {
+                            let (start, audio) = self.open.take().unwrap();
+                            done.push(Self::segment(start, audio));
+                        }
+                    }
+                    (None, false) => {}
+                }
+                self.clock += Self::FRAME;
+            }
+            Ok(done)
+        }
+
+        fn flush(&mut self) -> Result<Vec<SpeechSegment>> {
+            let tail = std::mem::take(&mut self.pending);
+            Ok(match self.open.take() {
+                Some((start, mut audio)) => {
+                    audio.extend(tail);
+                    vec![Self::segment(start, audio)]
+                }
+                None => Vec::new(),
+            })
+        }
+    }
+
+    fn energy_vad(offset_ms: f64) -> Result<SourceVad> {
+        Ok(SourceVad { detector: Box::new(EnergyDetector::new()), offset_ms })
+    }
+
+    struct Harness {
+        pipeline: AudioPipeline,
+        transcription: mpsc::UnboundedReceiver<AudioChunk>,
+        call_track: Option<mpsc::UnboundedReceiver<AudioChunk>>,
+        recording: mpsc::UnboundedReceiver<AudioChunk>,
+        mic_position: usize,
+        system_position: usize,
+    }
+
+    impl Harness {
+        fn build(sources: PipelineSources, with_call_track: bool, energy_detectors: bool) -> Self {
+            let (_audio_tx, audio_rx) = mpsc::unbounded_channel();
+            let (transcription_tx, transcription) = mpsc::unbounded_channel();
+            let (recording_tx, recording) = mpsc::unbounded_channel();
+            let mut pipeline = AudioPipeline::new(
+                audio_rx,
+                transcription_tx,
+                RecordingState::new(),
+                0,
+                RATE,
+                "mic".into(),
+                InputDeviceKind::Unknown,
+                "system".into(),
+                InputDeviceKind::Unknown,
+                if energy_detectors { PipelineSources { microphone: false, system: false } } else { sources },
+            )
+            .expect("pipeline");
+            if energy_detectors {
+                // The energy detector stands in for Silero, for announced and late streams alike
+                pipeline.make_vad = energy_vad;
+                if sources.microphone {
+                    pipeline.mic_vad = Some(energy_vad(0.0).unwrap());
+                    pipeline.mic_seen = true;
+                }
+                if sources.system {
+                    pipeline.system_vad = Some(energy_vad(0.0).unwrap());
+                    pipeline.system_seen = true;
+                }
+            }
+            pipeline.recording_sender_for_mixed = Some(recording_tx);
+            let call_track = if with_call_track {
+                let (tx, rx) = mpsc::unbounded_channel();
+                pipeline.call_track_sender = Some(tx);
+                Some(rx)
+            } else {
+                None
+            };
+            Self { pipeline, transcription, call_track, recording, mic_position: 0, system_position: 0 }
+        }
+
+        fn new(sources: PipelineSources, with_call_track: bool) -> Self {
+            Self::build(sources, with_call_track, true)
+        }
+
+        /// Hand one capture piece to the pipeline without mixing yet.
+        fn ingest(&mut self, device_type: DeviceType, data: &[f32]) -> f64 {
+            let position = match device_type {
+                DeviceType::Microphone => &mut self.mic_position,
+                DeviceType::System => &mut self.system_position,
+            };
+            let timestamp = *position as f64 / RATE as f64;
+            *position += data.len();
+            self.pipeline.ingest_audio_chunk(AudioChunk {
+                data: data.to_vec(),
+                sample_rate: RATE,
+                timestamp,
+                chunk_id: 0,
+                device_type,
+                speaker_source: None,
+            })
+        }
+
+        /// Deliver both streams in capture-sized pieces. A piece of each stream arrives before
+        /// mixing runs, so a window is only mixed once both streams have filled it (the real
+        /// callbacks interleave the same way on average; a stream that is short when a window
+        /// forms is zero-padded, which the mixer and both VADs see alike).
+        fn feed(&mut self, mic: &[f32], system: &[f32]) {
+            let length = mic.len().max(system.len());
+            let mut at = 0;
+            while at < length {
+                let end = (at + PIECE).min(length);
+                let mut timestamp = 0.0;
+                if at < mic.len() {
+                    timestamp = self.ingest(DeviceType::Microphone, &mic[at..end.min(mic.len())]);
+                }
+                if at < system.len() {
+                    timestamp = self.ingest(DeviceType::System, &system[at..end.min(system.len())]);
+                }
+                self.pipeline.mix_ready(false, timestamp);
+                at = end;
+            }
+        }
+
+        fn flush(&mut self) {
+            self.pipeline.flush_remaining_audio().unwrap();
+        }
+
+        fn chunks(&mut self) -> Vec<AudioChunk> {
+            let mut out = Vec::new();
+            while let Ok(chunk) = self.transcription.try_recv() {
+                out.push(chunk);
+            }
+            out
+        }
+    }
+
+    fn only(chunks: &[AudioChunk], source: SpeakerSource) -> Vec<&AudioChunk> {
+        chunks.iter().filter(|c| c.speaker_source == Some(source)).collect()
+    }
+
+    fn assert_ids_unique_and_increasing(chunks: &[AudioChunk]) {
+        for pair in chunks.windows(2) {
+            assert!(pair[1].chunk_id > pair[0].chunk_id, "ids {} then {}", pair[0].chunk_id, pair[1].chunk_id);
+        }
+    }
+
+    #[test]
+    fn microphone_only_recording_runs_only_the_microphone_vad() {
+        let mut h = Harness::new(PipelineSources { microphone: true, system: false }, false);
+        assert!(h.pipeline.mic_vad.is_some() && h.pipeline.system_vad.is_none());
+        let mic = placed(3.0, speech(3.0, 0.3, 200.0), 10.2);
+        h.feed(&mic, &[]);
+        h.flush();
+        let chunks = h.chunks();
+        assert_eq!(chunks.len(), 1, "one burst of speech, one segment");
+        assert_eq!(chunks[0].speaker_source, Some(SpeakerSource::Mic));
+        assert_eq!(chunks[0].device_type, DeviceType::Microphone);
+        assert_eq!(chunks[0].sample_rate, 16_000);
+        assert!(h.pipeline.system_vad.is_none(), "no system audio, so no system VAD was started");
+        // Recording-relative: the speech starts 3 s in
+        assert!((chunks[0].timestamp - 3.0).abs() < 0.1, "start {}", chunks[0].timestamp);
+        // The recording still got the mix
+        assert!(h.recording.try_recv().is_ok());
+    }
+
+    #[test]
+    fn system_only_speech_is_tagged_system() {
+        let mut h = Harness::new(PipelineSources { microphone: true, system: true }, false);
+        let system = placed(4.0, speech(3.0, 0.2, 180.0), 10.2);
+        h.feed(&vec![0.0; system.len()], &system);
+        h.flush();
+        let chunks = h.chunks();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].speaker_source, Some(SpeakerSource::System));
+        assert_eq!(chunks[0].device_type, DeviceType::System);
+        assert!((chunks[0].timestamp - 4.0).abs() < 0.1, "start {}", chunks[0].timestamp);
+    }
+
+    #[test]
+    fn both_talking_at_once_gives_one_chunk_per_source_with_its_own_audio() {
+        let mut h = Harness::new(PipelineSources { microphone: true, system: true }, false);
+        // Same time span, different loudness: the chunk contents show which stream each VAD saw
+        let mic = placed(2.0, speech(4.0, 0.3, 200.0), 10.2);
+        let system = placed(2.0, speech(4.0, 0.1, 150.0), 10.2);
+        h.feed(&mic, &system);
+        h.flush();
+        let chunks = h.chunks();
+        let mic_chunks = only(&chunks, SpeakerSource::Mic);
+        let system_chunks = only(&chunks, SpeakerSource::System);
+        assert_eq!(mic_chunks.len(), 1, "{} chunks in total", chunks.len());
+        assert_eq!(system_chunks.len(), 1);
+        assert_eq!(chunks.len(), 2);
+        assert_ids_unique_and_increasing(&chunks);
+
+        // Same clock: both start at 2 s and run to 6 s (+ the detector's 0.5 s of trailing quiet)
+        for chunk in [mic_chunks[0], system_chunks[0]] {
+            assert!((chunk.timestamp - 2.0).abs() < 0.1, "start {}", chunk.timestamp);
+            let end = chunk.timestamp + chunk.data.len() as f64 / 16_000.0;
+            assert!(end > 6.0 && end < 6.7, "end {end}");
+        }
+        assert!((mic_chunks[0].timestamp - system_chunks[0].timestamp).abs() < 0.05);
+
+        // Neither stream is mixed into the other: the mic chunk is ~3x louder than the system chunk
+        let ratio = rms(&mic_chunks[0].data) / rms(&system_chunks[0].data);
+        assert!(ratio > 2.2 && ratio < 4.0, "mic/system rms ratio {ratio}");
+    }
+
+    #[test]
+    fn speakers_taking_turns_come_out_in_time_order_with_the_right_sources() {
+        let mut h = Harness::new(PipelineSources { microphone: true, system: true }, false);
+        let first = placed(1.0, speech(2.5, 0.3, 200.0), 20.4);
+        let second = placed(14.0, speech(2.5, 0.3, 220.0), 20.4);
+        let mic: Vec<f32> = first.iter().zip(&second).map(|(a, b)| a + b).collect();
+        let system = placed(8.0, speech(2.5, 0.2, 170.0), 20.4);
+        h.feed(&mic, &system);
+        h.flush();
+        let chunks = h.chunks();
+        let sources: Vec<_> = chunks.iter().map(|c| c.speaker_source.unwrap()).collect();
+        assert_eq!(sources, vec![SpeakerSource::Mic, SpeakerSource::System, SpeakerSource::Mic]);
+        for (chunk, expected) in chunks.iter().zip([1.0, 8.0, 14.0]) {
+            assert!((chunk.timestamp - expected).abs() < 0.1, "start {} expected {expected}", chunk.timestamp);
+        }
+        assert_ids_unique_and_increasing(&chunks);
+    }
+
+    #[test]
+    fn flush_closes_the_speech_still_open_on_both_streams() {
+        let mut h = Harness::new(PipelineSources { microphone: true, system: true }, false);
+        // Both still talking when the recording stops (17 whole windows, speech runs to the end)
+        let total = 17.0 * WINDOW as f32 / RATE as f32;
+        let mic = placed(total - 3.0, speech(3.0, 0.3, 200.0), total);
+        let system = placed(total - 2.5, speech(2.5, 0.2, 160.0), total);
+        assert_eq!(mic.len(), 17 * WINDOW);
+        h.feed(&mic, &system);
+        assert!(h.chunks().is_empty(), "speech is still open, nothing is complete yet");
+        h.flush();
+        let chunks = h.chunks();
+        assert_eq!(only(&chunks, SpeakerSource::Mic).len(), 1, "mic flushed");
+        assert_eq!(only(&chunks, SpeakerSource::System).len(), 1, "system flushed");
+        // Earliest first: the mic started 0.5 s before the system speech did
+        assert_eq!(chunks[0].speaker_source, Some(SpeakerSource::Mic));
+        // A second flush (the shutdown path sends several) adds nothing
+        h.flush();
+        assert!(h.chunks().is_empty());
+        for chunk in &chunks {
+            let end = chunk.timestamp + chunk.data.len() as f64 / 16_000.0;
+            assert!(end <= total as f64 + 0.01, "ends at {end}, audio is {total}s");
+        }
+    }
+
+    #[test]
+    fn a_stream_that_appears_mid_recording_still_gets_a_vad_on_the_shared_clock() {
+        let mut h = Harness::new(PipelineSources { microphone: true, system: false }, false);
+        // Four windows (2.4 s) of microphone alone, then the system stream starts delivering
+        let lead = 4 * WINDOW;
+        h.feed(&vec![0.0; lead], &[]);
+        assert!(h.pipeline.system_vad.is_none());
+        h.system_position = lead; // its samples are stamped on the shared timeline (matters on Linux)
+        let system = placed(1.0, speech(3.0, 0.2, 170.0), 10.2);
+        h.mic_position = lead;
+        h.feed(&vec![0.0; system.len()], &system);
+        h.flush();
+        assert!(h.pipeline.system_vad.is_some());
+        let chunks = h.chunks();
+        let system_chunks = only(&chunks, SpeakerSource::System);
+        assert_eq!(system_chunks.len(), 1);
+        // 2.4 s elapsed before the stream appeared + 1 s of silence in it
+        let start = system_chunks[0].timestamp;
+        assert!((start - 3.4).abs() < 0.1, "start {start}");
+    }
+
+    #[test]
+    fn call_track_receives_the_system_audio_at_16k_on_the_same_clock() {
+        let mut h = Harness::new(PipelineSources { microphone: true, system: true }, true);
+        let system = placed(1.0, speech(2.0, 0.2, 170.0), 6.0);
+        let mic = placed(0.5, speech(1.0, 0.3, 200.0), 6.0);
+        h.feed(&mic, &system);
+        h.flush();
+
+        let mut rx = h.call_track.take().unwrap();
+        let mut samples = Vec::new();
+        let mut windows = 0;
+        while let Ok(chunk) = rx.try_recv() {
+            assert_eq!(chunk.sample_rate, 16_000);
+            assert_eq!(chunk.device_type, DeviceType::System);
+            assert_eq!(chunk.chunk_id, windows);
+            windows += 1;
+            samples.extend(chunk.data);
+        }
+        // 6 s = 10 whole windows; each is 9,600 samples at 16 kHz
+        assert_eq!(windows, 10);
+        assert_eq!(samples.len(), 10 * 9_600);
+
+        // The track carries only the system stream: silent before its speech, loud during it, and
+        // its speech starts where the system transcription chunk says it does
+        let before = rms(&samples[..14_000]); // first 0.875 s
+        let during = rms(&samples[17_600..30_400]); // 1.1 s .. 1.9 s
+        assert!(before < 1e-4, "before {before}");
+        assert!(during > 0.03, "during {during}");
+        let chunks = h.chunks();
+        let system_chunks = only(&chunks, SpeakerSource::System);
+        assert_eq!(system_chunks.len(), 1);
+        let start_sample = (system_chunks[0].timestamp * 16_000.0).round() as usize;
+        let slice = &samples[start_sample..start_sample + system_chunks[0].data.len()];
+        assert_eq!(slice, &system_chunks[0].data[..], "chunk audio is exactly the call-track audio at its timestamp");
+    }
+
+    #[test]
+    fn no_call_track_chunks_without_a_sender() {
+        let mut h = Harness::new(PipelineSources { microphone: true, system: false }, false);
+        h.feed(&speech(2.0, 0.3, 200.0), &[]);
+        assert!(h.pipeline.call_track_sender.is_none());
+        assert_eq!(h.pipeline.call_track_windows, 0);
+    }
+
+    #[test]
+    fn a_closed_call_track_stops_being_fed() {
+        let mut h = Harness::new(PipelineSources { microphone: true, system: true }, true);
+        drop(h.call_track.take());
+        h.feed(&vec![0.0; 3 * WINDOW], &vec![0.0; 3 * WINDOW]);
+        assert!(h.pipeline.call_track_sender.is_none());
+        assert_eq!(h.pipeline.log_stats.call_track_send_failures, 1);
+    }
+
+    #[test]
+    fn segments_found_in_one_step_are_sent_earliest_first() {
+        let segment = |start_ms: f64| SpeechSegment {
+            samples: vec![0.1; 1600],
+            start_timestamp_ms: start_ms,
+            end_timestamp_ms: start_ms + 100.0,
+            confidence: 0.9,
+        };
+        let mut h = Harness::new(PipelineSources { microphone: true, system: true }, false);
+        h.pipeline.detected = vec![
+            DetectedSegment { source: SpeakerSource::Mic, segment: segment(5_000.0) },
+            DetectedSegment { source: SpeakerSource::System, segment: segment(3_000.0) },
+            DetectedSegment { source: SpeakerSource::System, segment: segment(5_000.0) },
+        ];
+        h.pipeline.dispatch_detected();
+        let chunks = h.chunks();
+        let order: Vec<_> = chunks.iter().map(|c| (c.timestamp, c.speaker_source.unwrap())).collect();
+        assert_eq!(
+            order,
+            vec![(3.0, SpeakerSource::System), (5.0, SpeakerSource::Mic), (5.0, SpeakerSource::System)]
+        );
+        assert_ids_unique_and_increasing(&chunks);
+        assert_eq!(h.pipeline.chunk_id_counter, 3);
+        assert_eq!(h.pipeline.log_stats.emitted_mic, 1);
+        assert_eq!(h.pipeline.log_stats.emitted_system, 2);
+    }
+
+    #[test]
+    fn late_vad_offsets_shift_segment_times() {
+        let mut detected = Vec::new();
+        collect_segments(
+            2_400.0,
+            SpeakerSource::System,
+            vec![SpeechSegment { samples: vec![0.0; 10], start_timestamp_ms: 100.0, end_timestamp_ms: 900.0, confidence: 0.9 }],
+            &mut detected,
+        );
+        assert_eq!(detected[0].segment.start_timestamp_ms, 2_500.0);
+        assert_eq!(detected[0].segment.end_timestamp_ms, 3_300.0);
+    }
+
+    /// The real Silero detectors behind the real constructor: both streams get their own VAD,
+    /// and with a system device absent only the microphone one exists.
+    #[test]
+    fn real_vads_are_created_per_announced_stream() {
+        let both = Harness::build(PipelineSources { microphone: true, system: true }, false, false);
+        assert!(both.pipeline.mic_vad.is_some() && both.pipeline.system_vad.is_some());
+        let mic_only = Harness::build(PipelineSources { microphone: true, system: false }, false, false);
+        assert!(mic_only.pipeline.mic_vad.is_some() && mic_only.pipeline.system_vad.is_none());
+        let system_only = Harness::build(PipelineSources { microphone: false, system: true }, false, false);
+        assert!(system_only.pipeline.mic_vad.is_none() && system_only.pipeline.system_vad.is_some());
     }
 }
