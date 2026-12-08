@@ -110,6 +110,14 @@ const PARAKEET_V3_ARTIFACTS: &[ArtifactSpec] = &[
     ArtifactSpec { filename: "vocab.txt", exact_bytes: 93_939 },
 ];
 
+const PARAKEET_V3_FP32_ARTIFACTS: &[ArtifactSpec] = &[
+    ArtifactSpec { filename: "encoder-model.onnx", exact_bytes: 41_770_866 },
+    ArtifactSpec { filename: "encoder-model.onnx.data", exact_bytes: 2_435_420_160 },
+    ArtifactSpec { filename: "decoder_joint-model.onnx", exact_bytes: 72_520_893 },
+    ArtifactSpec { filename: "nemo128.onnx", exact_bytes: 139_764 },
+    ArtifactSpec { filename: "vocab.txt", exact_bytes: 93_939 },
+];
+
 const PARAKEET_V2_ARTIFACTS: &[ArtifactSpec] = &[
     ArtifactSpec { filename: "encoder-model.int8.onnx", exact_bytes: 652_184_014 },
     ArtifactSpec { filename: "decoder_joint-model.int8.onnx", exact_bytes: 8_998_286 },
@@ -135,6 +143,15 @@ const PARAKEET_MODEL_SPECS: &[ModelSpec] = &[
         description: "Previous version with int8 quantization, good balance of speed and accuracy",
         source_base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/0bbb45a3365852604aef28b538a8f066f4ccaa85",
         artifacts: PARAKEET_V2_ARTIFACTS,
+    },
+    ModelSpec {
+        name: "parakeet-tdt-0.6b-v3-fp32",
+        size_mb: 2549,
+        quantization: QuantizationType::FP32,
+        speed: "Fast (v3)",
+        description: "Latest version at full precision, higher accuracy with a larger download",
+        source_base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce",
+        artifacts: PARAKEET_V3_FP32_ARTIFACTS,
     },
 ];
 
@@ -2012,5 +2029,28 @@ mod tests {
         assert!(matches!(discovered_model.status, ModelStatus::Available));
         assert!(matches!(test_model_status(&engine).await, ModelStatus::Available));
         assert!(!engine.active_downloads.lock().await.downloads.contains_key(TEST_MODEL_NAME));
+    }
+
+    #[test]
+    fn model_specs_ship_the_onnx_files_the_loader_opens() {
+        for spec in PARAKEET_MODEL_SPECS {
+            let extension = match spec.quantization {
+                QuantizationType::Int8 => "int8.onnx",
+                QuantizationType::FP32 => "onnx",
+            };
+            for required in [
+                format!("encoder-model.{extension}"),
+                format!("decoder_joint-model.{extension}"),
+                "nemo128.onnx".to_string(),
+                "vocab.txt".to_string(),
+            ] {
+                assert!(
+                    spec.artifacts.iter().any(|artifact| artifact.filename == required),
+                    "{} does not download {}",
+                    spec.name,
+                    required
+                );
+            }
+        }
     }
 }
