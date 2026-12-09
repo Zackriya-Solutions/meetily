@@ -114,7 +114,8 @@ export function useModelConfiguration({ serverAddress }: UseModelConfigurationPr
         model: configToSave.model,
         whisperModel: configToSave.whisperModel,
         apiKey: configToSave.apiKey ?? null,
-        ollamaEndpoint: configToSave.ollamaEndpoint ?? null
+        ollamaEndpoint: configToSave.ollamaEndpoint ?? null,
+        minimaxRegion: configToSave.minimaxRegion
       };
       console.log('Saving model config with payload:', payload);
 
