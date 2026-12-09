@@ -34,7 +34,7 @@ class MiniMaxRegionPersistence(unittest.TestCase):
                          ("minimax", "MiniMax-M3.1-Flash", "global"))
 
     def test_region_round_trip_preserves_explicit_models(self):
-        for model in ("MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M2.7", "custom-id"):
+        for model in ("MiniMax-M3.1-Flash", "MiniMax-M4", "MiniMax-M3", "MiniMax-M2.7", "custom-id"):
             self.assertEqual(self.save("minimax", model, "cn"), ("minimax", model, "cn"))
             self.assertEqual(self.save("minimax", model), ("minimax", model, "cn"))
             self.assertEqual(self.save("minimax", model, "global"),

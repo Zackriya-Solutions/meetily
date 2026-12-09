@@ -6,6 +6,7 @@ import { SelectedDevices } from '@/components/DeviceSelection';
 import { configService, ModelConfig } from '@/services/configService';
 import { invoke } from '@tauri-apps/api/core';
 import Analytics from '@/lib/analytics';
+import { toast } from 'sonner';
 import { BetaFeatures, BetaFeatureKey, loadBetaFeatures, saveBetaFeatures } from '@/types/betaFeatures';
 
 export interface OllamaModel {
@@ -366,7 +367,8 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
           console.log('Loaded device preferences:', prefs);
         }
       } catch (error) {
-        console.log('No device preferences found or failed to load:', error);
+        console.error('Failed to load device preferences:', error);
+        toast.error('Could not load saved recording devices', { description: String(error) });
       }
     };
     loadDevicePreferences();
@@ -378,7 +380,7 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     claude: ['claude-3-5-sonnet-latest'],
     groq: ['llama-3.3-70b-versatile'],
     openrouter: [],
-    minimax: ['MiniMax-M3.1-Flash', 'MiniMax-M3'],
+    minimax: ['MiniMax-M3.1-Flash', 'MiniMax-M4', 'MiniMax-M3'],
     openai: ['gpt-4', 'gpt-4-turbo', 'gpt-3.5-turbo'],
     'builtin-ai': [],
     'custom-openai': [],
