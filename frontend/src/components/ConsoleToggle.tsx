@@ -59,7 +59,7 @@ export function ConsoleToggle() {
     <div className="space-y-4">
       <div className="flex items-center justify-between">
         <Label htmlFor="console-toggle">
-          Developer Console
+          Consola de desenvolupament
         </Label>
         <Switch
           id="console-toggle"
@@ -81,7 +81,7 @@ export function ConsoleToggle() {
           onClick={handleToggleConsole}
           disabled={isLoading}
         >
-          Toggle Console
+          Mostra o amaga la consola
         </Button>
       </div>
       <p className="text-sm text-muted-foreground">

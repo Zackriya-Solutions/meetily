@@ -30,12 +30,12 @@ export function SetupOverviewStep() {
     {
       number: 1,
       type: 'transcription',
-      title: 'Download Transcription Engine',
+      title: 'Baixa el motor de transcripció',
     },
     {
       number: 2,
       type: 'summarization',
-      title: 'Download Summarization Engine',
+      title: 'Baixa el motor de resum',
     },
   ];
 
@@ -45,8 +45,8 @@ export function SetupOverviewStep() {
 
   return (
     <OnboardingContainer
-      title="Setup Overview"
-      description="Meetily requires that you download the Transcription & Summarization AI models for the software to work."
+      title="Resum de la configuració"
+      description="Meetily necessita que baixis els models de transcripció i de resum perquè funcioni."
       step={2}
       totalSteps={isMac ? 4 : 3}
     >
@@ -73,8 +73,8 @@ export function SetupOverviewStep() {
                                 </button>
                                 </TooltipTrigger>
                                 <TooltipContent className="max-w-xs text-sm">
-                                You can also select external AI providers like OpenAI, Claude, or
-                                Ollama for summary generation in settings.
+                                També pots triar proveïdors externs com OpenAI, Claude o
+                                Ollama per generar el resum, des de la configuració.
                                 </TooltipContent>
                             </Tooltip>
                             </TooltipProvider>
@@ -94,7 +94,7 @@ export function SetupOverviewStep() {
             onClick={handleContinue}
             className="w-full h-11 bg-gray-900 hover:bg-gray-800 text-white"
           >
-            Let's Go
+            Som-hi
           </Button>
           <div className="text-center">
             <a
@@ -103,7 +103,7 @@ export function SetupOverviewStep() {
               rel="noopener noreferrer"
               className="text-xs text-gray-600 hover:underline"
             >
-              Report issues on GitHub
+              Informa d'errors a GitHub
             </a>
           </div>
         </div>

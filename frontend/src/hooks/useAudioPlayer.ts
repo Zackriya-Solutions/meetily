@@ -35,7 +35,7 @@ export const useAudioPlayer = (audioPath: string | null) => {
       return true;
     } catch (error) {
       console.error('Error initializing AudioContext:', error);
-      setError('Failed to initialize audio');
+      setError("No s'ha pogut inicialitzar l'àudio");
       return false;
     }
   };
@@ -78,7 +78,7 @@ export const useAudioPlayer = (audioPath: string | null) => {
       });
       
       if (!result || result.length === 0) {
-        throw new Error('Empty audio data received');
+        throw new Error("S'han rebut dades d'àudio buides");
       }
       
       console.log('Audio file read, size:', result.length, 'bytes');
@@ -103,7 +103,7 @@ export const useAudioPlayer = (audioPath: string | null) => {
           },
           error => {
             console.error('Audio decoding failed:', error);
-            reject(new Error('Failed to decode audio data: ' + error));
+            reject(new Error("No s'han pogut descodificar les dades d'àudio: " + error));
           }
         );
       });
@@ -122,7 +122,7 @@ export const useAudioPlayer = (audioPath: string | null) => {
           stack: error.stack,
         });
       }
-      setError('Failed to load audio file');
+      setError("No s'ha pogut carregar el fitxer d'àudio");
     }
   };
 
@@ -159,13 +159,13 @@ export const useAudioPlayer = (audioPath: string | null) => {
       // Initialize context if needed
       const initialized = await initAudioContext();
       if (!initialized) {
-        throw new Error('Audio context initialization failed');
+        throw new Error("No s'ha pogut inicialitzar el context d'àudio");
       }
       if (!audioRef.current) {
         throw new Error('Audio context is null after initialization');
       }
       if (!audioBufferRef.current) {
-        throw new Error('No audio buffer loaded - try loading the audio file first');
+        throw new Error("No hi ha cap memòria intermèdia d'àudio. Primer carrega el fitxer d'àudio");
       }
       if (audioRef.current.state !== 'running') {
         throw new Error(`Audio context is in invalid state: ${audioRef.current.state}`);
@@ -232,7 +232,7 @@ export const useAudioPlayer = (audioPath: string | null) => {
       rafRef.current = requestAnimationFrame(updateTime);
     } catch (error) {
       console.error('Error during playback:', error);
-      setError('Failed to play audio');
+      setError("No s'ha pogut reproduir l'àudio");
       stopPlayback();
     }
   };

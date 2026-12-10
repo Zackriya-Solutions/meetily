@@ -176,7 +176,7 @@ export function useModalState(transcriptModelConfig?: TranscriptModelProps): Use
 
         // Auto-close modal if the downloaded model matches the selected one
         if (transcriptModelConfig?.provider === 'localWhisper' && transcriptModelConfig?.model === modelName) {
-          toast.success('Model ready! Closing window...', { duration: 1500 });
+          toast.success("Model a punt. S'està tancant la finestra…", { duration: 1500 });
           setTimeout(() => hideModal('modelSelector'), 1500);
         }
       });

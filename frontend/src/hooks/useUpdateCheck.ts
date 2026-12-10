@@ -39,7 +39,7 @@ export function useUpdateCheck(options: UseUpdateCheckOptions = {}) {
         }
       }
     } catch (error) {
-      console.error('Failed to check for updates:', error);
+      console.error("No s'ha pogut comprovar si hi ha actualitzacions:", error);
       // Silently fail on startup checks to avoid disrupting user experience
     } finally {
       setIsChecking(false);

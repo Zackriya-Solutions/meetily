@@ -32,28 +32,28 @@ const COMMANDS: CommandOption[] = [
     label: 'Text', 
     type: 'text', 
     icon: 'T', 
-    description: 'Just start writing with plain text' 
+    description: 'Comença a escriure text normal' 
   },
   { 
     id: 'bullet', 
     label: 'Bullet List', 
     type: 'bullet', 
     icon: '•', 
-    description: 'Create a bulleted list' 
+    description: 'Crea una llista de pics' 
   },
   { 
     id: 'h1', 
     label: 'Heading 1', 
     type: 'heading1', 
     icon: 'H1', 
-    description: 'Big section heading' 
+    description: 'Títol de secció gran' 
   },
   { 
     id: 'h2', 
     label: 'Heading 2', 
     type: 'heading2', 
     icon: 'H2', 
-    description: 'Medium section heading' 
+    description: 'Títol de secció mitjà' 
   },
 ];
 

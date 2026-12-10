@@ -54,7 +54,7 @@ export function StatusOverlays({
       {/* Saving status overlay - shown while saving transcript to database */}
       <StatusOverlay
         show={isSaving}
-        message="Saving transcript..."
+        message="S'està desant la transcripció…"
         sidebarCollapsed={sidebarCollapsed}
       />
     </>

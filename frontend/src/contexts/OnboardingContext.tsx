@@ -140,7 +140,7 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
     console.log('[OnboardingContext] Starting Summary Model download');
     invoke('builtin_ai_download_model', { modelName })
       .catch(err => {
-        if (String(err).includes('Download already in progress')) {
+        if (String(err).includes('Ja hi ha una baixada en curs')) {
           return;
         }
         console.error('[OnboardingContext] Summary Model download failed:', err);
