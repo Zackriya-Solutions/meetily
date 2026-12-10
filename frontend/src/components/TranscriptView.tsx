@@ -11,7 +11,7 @@ interface TranscriptViewProps {
   transcripts: Transcript[];
   isRecording?: boolean;
   isPaused?: boolean; // Is recording paused (affects UI indicators)
-  isProcessing?: boolean; // Is processing/finalizing transcription (hides "Listening..." indicator)
+  isProcessing?: boolean; // Is processing/finalizing transcription (hides "S'està escoltant…" indicator)
   isStopping?: boolean; // Is recording being stopped (provides immediate UI feedback)
   enableStreaming?: boolean; // Enable streaming effect for live transcription UX
 }
@@ -343,7 +343,7 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({ transcripts, isR
           className="flex items-center gap-2 mt-4 text-gray-500"
         >
           <div className="w-2 h-2 bg-blue-500 rounded-full animate-pulse"></div>
-          <span className="text-sm">Listening...</span>
+          <span className="text-sm">S'està escoltant…</span>
         </motion.div>
       )}
 
@@ -370,8 +370,8 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({ transcripts, isR
             </>
           ) : (
             <>
-              <p className="text-lg font-semibold">Welcome to meetily!</p>
-              <p className="text-xs mt-1">Start recording to see live transcription</p>
+              <p className="text-lg font-semibold">Benvingut a Meetily!</p>
+              <p className="text-xs mt-1">Comença a gravar per veure la transcripció en directe</p>
             </>
           )}
         </motion.div>

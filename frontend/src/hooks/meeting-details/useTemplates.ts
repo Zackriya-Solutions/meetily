@@ -32,7 +32,7 @@ export function useTemplates() {
   // Handle template selection
   const handleTemplateSelection = useCallback((templateId: string, templateName: string) => {
     setSelectedTemplate(templateId);
-    toast.success('Template selected', {
+    toast.success('Plantilla seleccionada', {
       description: `Using "${templateName}" template for summary generation`,
     });
     Analytics.trackFeatureUsed('template_selected');

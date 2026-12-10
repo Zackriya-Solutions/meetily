@@ -130,14 +130,14 @@ export function useRecordingStart(
       if (!modelReady) {
         const isDownloading = await checkIfModelDownloading();
         if (isDownloading) {
-          toast.info('Model download in progress', {
-            description: 'Please wait for the transcription model to finish downloading before recording.',
+          toast.info("S'està baixant el model", {
+            description: 'Espera que acabi la baixada del model de transcripció abans de gravar.',
             duration: 5000,
           });
           Analytics.trackButtonClick('start_recording_blocked_downloading', 'home_page');
         } else {
-          toast.error('Transcription model not ready', {
-            description: 'Please download a transcription model before recording.',
+          toast.error('El model de transcripció no està a punt', {
+            description: 'Baixa un model de transcripció abans de gravar.',
             duration: 5000,
           });
           showModal?.('modelSelector', 'Transcription model setup required');
@@ -191,7 +191,7 @@ export function useRecordingStart(
 
       const isRuntimeError = isTranscriptionRuntimeStartError(error);
       if (errorMsg.includes('Recording start timed out')) {
-        toast.error('Recording start timed out — please try again');
+        toast.error("L'inici de la gravació ha trigat massa. Torna-ho a provar.");
       }
 
       setStatus(RecordingStatus.ERROR, isRuntimeError
@@ -222,14 +222,14 @@ export function useRecordingStart(
           if (!modelReady) {
             const isDownloading = await checkIfModelDownloading();
             if (isDownloading) {
-              toast.info('Model download in progress', {
-                description: 'Please wait for the transcription model to finish downloading before recording.',
+              toast.info("S'està baixant el model", {
+                description: 'Espera que acabi la baixada del model de transcripció abans de gravar.',
                 duration: 5000,
               });
               Analytics.trackButtonClick('start_recording_blocked_downloading', 'sidebar_auto');
             } else {
-              toast.error('Transcription model not ready', {
-                description: 'Please download a transcription model before recording.',
+              toast.error('El model de transcripció no està a punt', {
+                description: 'Baixa un model de transcripció abans de gravar.',
                 duration: 5000,
               });
               showModal?.('modelSelector', 'Transcription model setup required');
@@ -321,14 +321,14 @@ export function useRecordingStart(
       if (!modelReady) {
         const isDownloading = await checkIfModelDownloading();
         if (isDownloading) {
-          toast.info('Model download in progress', {
-            description: 'Please wait for the transcription model to finish downloading before recording.',
+          toast.info("S'està baixant el model", {
+            description: 'Espera que acabi la baixada del model de transcripció abans de gravar.',
             duration: 5000,
           });
           Analytics.trackButtonClick('start_recording_blocked_downloading', 'sidebar_direct');
         } else {
-          toast.error('Transcription model not ready', {
-            description: 'Please download a transcription model before recording.',
+          toast.error('El model de transcripció no està a punt', {
+            description: 'Baixa un model de transcripció abans de gravar.',
             duration: 5000,
           });
           showModal?.('modelSelector', 'Transcription model setup required');

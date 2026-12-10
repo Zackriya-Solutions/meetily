@@ -54,13 +54,13 @@ export function EmptyStateSummary({
                 className="gap-2"
               >
                 <Sparkles className="w-4 h-4" />
-                {isGenerating ? 'Generating...' : error ? 'Retry summary' : 'Generate Summary'}
+                {isGenerating ? "S'està generant…" : error ? 'Torna a provar el resum' : 'Genera el resum'}
               </Button>
             </div>
           </TooltipTrigger>
           {!hasModel && (
             <TooltipContent>
-              <p>Please select a model in Settings first</p>
+              <p>Primer tria un model a Configuració</p>
             </TooltipContent>
           )}
         </Tooltip>

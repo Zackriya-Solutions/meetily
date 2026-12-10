@@ -124,7 +124,7 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
       } catch (error) {
         console.error('Error fetching meetings:', error);
         setMeetings([]);
-        Analytics.trackBackendConnection(false, error instanceof Error ? error.message : 'Unknown error');
+        Analytics.trackBackendConnection(false, error instanceof Error ? error.message : 'Error desconegut');
       }
     }
   }, [serverAddress]);
@@ -144,7 +144,7 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
   const baseItems: SidebarItem[] = [
     {
       id: 'meetings',
-      title: 'Meeting Notes',
+      title: 'Notes de reunió',
       type: 'folder' as const,
       children: [
         ...meetings.map(meeting => ({ id: meeting.id, title: meeting.title, type: 'file' as const }))
@@ -283,7 +283,7 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
             start: processId,
             end: null,
             data: null,
-            error: error instanceof Error ? error.message : 'Unknown error',
+            error: error instanceof Error ? error.message : 'Error desconegut',
           });
         } catch (callbackError) {
           console.error('Failed to handle summary polling error:', callbackError);

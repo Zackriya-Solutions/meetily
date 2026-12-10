@@ -89,9 +89,9 @@ function DownloadToastContent({
         {hasError ? (
           <p className="text-xs text-red-600">{download.error || 'Download failed'}</p>
         ) : isComplete ? (
-          <p className="text-xs text-green-600">Download complete</p>
+          <p className="text-xs text-green-600">Baixada completada</p>
         ) : isCancelled ? (
-          <p className="text-xs text-gray-600">Download cancelled</p>
+          <p className="text-xs text-gray-600">Baixada cancel·lada</p>
         ) : (
           <>
             {/* Progress bar */}

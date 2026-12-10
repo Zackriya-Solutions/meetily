@@ -28,8 +28,8 @@ async function resolveSummaryLanguage(
     if (perMeeting.language) return perMeeting.language;
   } catch (err) {
     console.warn('Failed to load meeting summary language:', err);
-    toast.warning('Could not load saved summary language', {
-      description: 'Using Auto for this generation.',
+    toast.warning("No s'ha pogut carregar l'idioma del resum desat", {
+      description: "Aquesta generació fa servir l'automàtic.",
     });
   }
 
@@ -43,8 +43,8 @@ async function resolveSummaryLanguage(
   try {
     const detection = await detectAndCacheSummaryLanguage(meetingId, transcriptTexts);
     if (detection.reason === 'tie') {
-      toast.warning('Bilingual transcript detected', {
-        description: 'Pick a summary language manually if Auto chooses the wrong fallback.',
+      toast.warning("S'ha detectat una transcripció bilingüe", {
+        description: "Tria l'idioma del resum a mà si l'automàtic no encerta.",
       });
     }
     return detection.language;
@@ -222,7 +222,7 @@ export function useSummaryGeneration({
           setAiSummary(restoredSummary);
           setSummaryStatus('completed');
           setSummaryError(null);
-          toast.error('Failed to regenerate summary', {
+          toast.error("No s'ha pogut regenerar el resum", {
             description: `${errorMessage}. Your previous summary has been restored.`,
           });
           activeProcessIdRef.current = null;
@@ -253,11 +253,11 @@ export function useSummaryGeneration({
       activeProcessIdRef.current = null;
       setSummaryError(null);
       if (metadata.normalizationFallback) {
-        toast.warning('Summary generated with fallback', {
-          description: 'English normalization failed, so the original sanitized summary was kept.',
+        toast.warning('Resum generat amb una alternativa', {
+          description: "No s'ha pogut normalitzar a l'anglès, així que s'ha conservat el resum original netejat.",
         });
       } else {
-        toast.success('Summary generated successfully!', {
+        toast.success('Resum generat', {
           description: metadata.reasoningStripped
             ? 'Your meeting summary is ready. Model reasoning was filtered out of the notes.'
             : 'Your meeting summary is ready',
@@ -428,7 +428,7 @@ export function useSummaryGeneration({
       return allData.transcripts;
     } catch (error) {
       console.error('❌ Error fetching all transcripts:', error);
-      toast.error('Failed to fetch transcripts for summary generation');
+      toast.error("No s'han pogut obtenir les transcripcions per generar el resum");
       return [];
     }
   }, []);
@@ -458,7 +458,7 @@ export function useSummaryGeneration({
 
   const handleGenerateSummary = useCallback(async (customPrompt: string = '') => {
     if (isModelConfigLoading) {
-      toast.info('Loading model configuration, please wait...');
+      toast.info("S'està carregant la configuració del model…");
       return;
     }
     const allTranscripts = await fetchAllTranscripts(meeting.id);
@@ -488,14 +488,14 @@ export function useSummaryGeneration({
           refresh: true,
         });
         if (!isReady) {
-          showPreflightError('Built-in AI model is not ready. Please check model settings.');
+          showPreflightError("El model d'IA integrat no està a punt. Revisa la configuració del model.");
           onOpenModelSettings?.();
           return;
         }
       }
     } catch (error) {
       console.error('Failed to validate summary model:', error);
-      showPreflightError('Failed to validate summary model. Please check model settings.');
+      showPreflightError("No s'ha pogut validar el model de resum. Revisa la configuració del model.");
       return;
     }
 
@@ -520,7 +520,7 @@ export function useSummaryGeneration({
 
     if (!allTranscripts.length) {
       console.error('No transcripts available for regeneration');
-      toast.error('No transcripts available for summary regeneration');
+      toast.error('No hi ha transcripció per regenerar el resum');
       return;
     }
 
@@ -540,8 +540,8 @@ export function useSummaryGeneration({
       setSummaryStatus('idle');
       setSummaryError(null);
       await finishGeneration(generationId, 'cancelled');
-      toast.info('Summary generation stopped', {
-        description: 'You can generate a new summary anytime',
+      toast.info("S'ha aturat la generació del resum", {
+        description: 'Pots generar un resum nou quan vulguis',
         duration: 3000,
       });
       return;
@@ -562,13 +562,13 @@ export function useSummaryGeneration({
         setSummaryStatus('idle');
         setSummaryError(null);
         await finishGeneration(generationId, 'cancelled');
-        toast.info('Summary generation stopped', {
-          description: 'You can generate a new summary anytime',
+        toast.info("S'ha aturat la generació del resum", {
+          description: 'Pots generar un resum nou quan vulguis',
           duration: 3000,
         });
       } else if (activeProcessIdRef.current === processId) {
-        toast.info('Summary is already finishing', {
-          description: 'Waiting for the latest result.',
+        toast.info('El resum ja està acabant', {
+          description: "S'està esperant el darrer resultat.",
         });
       }
     } catch (error) {
@@ -577,8 +577,8 @@ export function useSummaryGeneration({
         generationId === generationIdRef.current
         && activeProcessIdRef.current === processId
       ) {
-        toast.error('Failed to stop summary generation', {
-          description: 'Generation is still running; waiting for its latest status.',
+        toast.error("No s'ha pogut aturar la generació del resum", {
+          description: "La generació encara va. S'està esperant l'estat més recent.",
         });
       }
     }

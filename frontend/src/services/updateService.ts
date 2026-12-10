@@ -78,7 +78,7 @@ export class UpdateService {
         currentVersion,
       };
     } catch (error) {
-      console.error('Failed to check for updates:', error);
+      console.error("No s'ha pogut comprovar si hi ha actualitzacions:", error);
       throw error;
     } finally {
       this.updateCheckInProgress = false;

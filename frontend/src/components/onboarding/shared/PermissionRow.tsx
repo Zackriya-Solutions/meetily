@@ -12,7 +12,7 @@ export function PermissionRow({ icon, title, description, status, isPending = fa
   const getButtonText = () => {
     if (isChecking) return 'Checking...';
     if (isDenied) return 'Open Settings';
-    return 'Enable';
+    return 'Activa';
   };
 
   return (

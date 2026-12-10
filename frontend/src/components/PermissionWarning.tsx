@@ -101,11 +101,11 @@ export function PermissionWarning({
                   Meetily needs access to your microphone to record meetings. No microphone devices were detected.
                 </p>
                 <div className="space-y-2 text-sm mb-4">
-                  <p className="font-medium">Please check:</p>
+                  <p className="font-medium">Comprova:</p>
                   <ul className="list-disc list-inside ml-2 space-y-1">
-                    <li>Your microphone is connected and powered on</li>
-                    <li>Microphone permission is granted in System Settings</li>
-                    <li>No other app is exclusively using the microphone</li>
+                    <li>El micròfon està connectat i encès</li>
+                    <li>El permís del micròfon està concedit a la configuració del sistema</li>
+                    <li>Cap altra aplicació no fa servir el micròfon en exclusiva</li>
                   </ul>
                 </div>
               </>
@@ -121,11 +121,11 @@ export function PermissionWarning({
                 </p>
                 {isMacOS && (
                   <div className="space-y-2 text-sm mb-4">
-                    <p className="font-medium">To enable system audio on macOS:</p>
+                    <p className="font-medium">Per activar l'àudio del sistema al macOS:</p>
                     <ul className="list-disc list-inside ml-2 space-y-1">
-                      <li>Install a virtual audio device (e.g., BlackHole 2ch)</li>
-                      <li>Grant Screen Recording permission to Meetily</li>
-                      <li>Configure your audio routing in Audio MIDI Setup</li>
+                      <li>Instal·la un dispositiu d'àudio virtual (per exemple, BlackHole 2ch)</li>
+                      <li>Concedeix a Meetily el permís de gravació de pantalla</li>
+                      <li>Configura l'encaminament d'àudio a Configuració d'àudio MIDI</li>
                     </ul>
                   </div>
                 )}

@@ -362,7 +362,7 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
         }
       } catch (error) {
         console.error('Failed to load device preferences:', error);
-        toast.error('Could not load saved recording devices', { description: String(error) });
+        toast.error("No s'han pogut carregar els dispositius de gravació desats", { description: String(error) });
       }
     };
     loadDevicePreferences();

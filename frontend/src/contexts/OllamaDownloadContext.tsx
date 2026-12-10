@@ -78,8 +78,8 @@ export function OllamaDownloadProvider({ children }: { children: React.ReactNode
             const { modelName } = event.payload;
             console.log(`✅ [OllamaDownloadContext] Download complete for ${modelName}`);
 
-            toast.success(`Model ${modelName} downloaded!`, {
-              description: 'Model is now ready to use',
+            toast.success(`S'ha baixat el model ${modelName}`, {
+              description: 'El model ja es pot fer servir',
               duration: 4000
             });
 
@@ -106,7 +106,7 @@ export function OllamaDownloadProvider({ children }: { children: React.ReactNode
             const { modelName, error } = event.payload;
             console.error(`❌ [OllamaDownloadContext] Download error for ${modelName}:`, error);
 
-            toast.error(`Download failed: ${modelName}`, {
+            toast.error(`Ha fallat la baixada: ${modelName}`, {
               description: error,
               duration: 6000
             });

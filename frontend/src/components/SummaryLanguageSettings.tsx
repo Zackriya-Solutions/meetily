@@ -19,7 +19,7 @@ export function SummaryLanguageSettings() {
     <div className="bg-white rounded-lg border border-gray-200 p-6 shadow-sm relative">
       <div className="flex items-center gap-2 mb-2">
         <Globe size={18} className="text-gray-500" />
-        <h3 className="text-lg font-semibold text-gray-900">Summary Language</h3>
+        <h3 className="text-lg font-semibold text-gray-900">Idioma del resum</h3>
       </div>
       <p className="text-sm text-gray-600 mb-4">
         Pin one language as the default for new meetings. Unpinned languages remain as

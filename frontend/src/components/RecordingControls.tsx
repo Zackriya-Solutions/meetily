@@ -343,7 +343,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
           {(isProcessing || isGloballyStopping) && !isParentProcessing ? (
             <div className="flex items-center space-x-2">
               <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-gray-900"></div>
-              <span className="text-sm text-gray-600">Processing recording...</span>
+              <span className="text-sm text-gray-600">S'està processant la gravació…</span>
             </div>
           ) : (
             <>
@@ -405,7 +405,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                         </button>
                       </TooltipTrigger>
                       <TooltipContent>
-                        <p>Start recording</p>
+                        <p>Comença a gravar</p>
                       </TooltipContent>
                     </Tooltip>
                   ) : (
@@ -462,7 +462,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                           </button>
                         </TooltipTrigger>
                         <TooltipContent>
-                          <p>Stop recording</p>
+                          <p>Atura la gravació</p>
                         </TooltipContent>
                       </Tooltip>
                     </>
@@ -501,7 +501,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
             <button
               onClick={() => setDeviceError(null)}
               className="absolute right-3 top-3 text-red-600 hover:text-red-800 transition-colors"
-              aria-label="Close alert"
+              aria-label="Tanca l'avís"
             >
               <X className="h-4 w-4" />
             </button>
