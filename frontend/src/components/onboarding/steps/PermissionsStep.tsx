@@ -32,7 +32,7 @@ export function PermissionsStep() {
       try {
         await invoke('open_system_settings');
       } catch {
-        alert('Please enable microphone access in System Preferences > Security & Privacy > Microphone');
+        alert("Activa l'accés al micròfon a Preferències del sistema > Seguretat i privadesa > Micròfon");
       }
       return;
     }
@@ -64,7 +64,7 @@ export function PermissionsStep() {
       try {
         await invoke('open_system_settings');
       } catch {
-        alert('Please enable Audio Capture in System Settings → Privacy & Security → Audio Capture');
+        alert("Activa la captura d'àudio a Configuració del sistema → Privadesa i seguretat → Captura d'àudio");
       }
       return;
     }
@@ -159,7 +159,7 @@ export function PermissionsStep() {
 
           {!allPermissionsGranted && (
             <p className="text-xs text-center text-muted-foreground">
-              Recording won't work without permissions. You can grant them later in settings.
+              La gravació no funcionarà sense permisos. Els pots concedir més tard a la configuració.
             </p>
           )}
         </div>

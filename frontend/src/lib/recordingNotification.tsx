@@ -23,7 +23,7 @@ export async function showRecordingNotification(): Promise<void> {
         description: (
           <div className="space-y-3 min-w-[280px]">
             <p className="text-sm font-medium text-gray-900">
-              Inform all participants this meeting is being recorded.
+              Informa tots els participants que aquesta reunió s'està gravant.
             </p>
             <label className="flex items-center gap-2 text-xs cursor-pointer hover:bg-blue-100 p-2 rounded transition-colors">
               <input
@@ -48,7 +48,7 @@ export async function showRecordingNotification(): Promise<void> {
               }}
               className="w-full px-3 py-1.5 bg-gray-900 text-white text-xs rounded hover:bg-gray-800 transition-colors font-medium"
             >
-              I've Notified Participants
+              Ja he avisat els participants
             </button>
           </div>
         ),

@@ -101,7 +101,7 @@ export function LanguagePickerPopover({
         {showRecents && (
           <>
             <div className="px-3 pt-1 pb-1 text-[10px] font-semibold uppercase tracking-wider text-gray-400">
-              Recently Used
+              Usats recentment
             </div>
             {recentsResolved.map((opt) => (
               <button

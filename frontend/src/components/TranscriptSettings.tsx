@@ -104,7 +104,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                 <div className="space-y-4 pb-6">
                     <div>
                         <Label className="block text-sm font-medium text-gray-700 mb-1">
-                            Transcript Model
+                            Model de transcripció
                         </Label>
                         <div className="flex space-x-2 mx-1">
                             <Select
@@ -176,7 +176,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                     {requiresApiKey && (
                         <div>
                             <Label className="block text-sm font-medium text-gray-700 mb-1">
-                                API Key
+                                Clau API
                             </Label>
                             <div className="relative mx-1">
                                 <Input

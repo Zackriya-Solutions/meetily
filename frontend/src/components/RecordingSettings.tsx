@@ -177,7 +177,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
       <div>
         <h3 className="text-lg font-semibold mb-4">Configuració de la gravació</h3>
         <p className="text-sm text-gray-600 mb-6">
-          Configure how your audio recordings are saved during meetings.
+          Configura com es desen les gravacions d'àudio de les reunions.
         </p>
       </div>
 
@@ -186,7 +186,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
         <div className="flex-1">
           <div className="font-medium">Desa les gravacions d'àudio</div>
           <div className="text-sm text-gray-600">
-            Automatically save audio files when recording stops
+            Desa els fitxers d'àudio automàticament quan s'atura la gravació
           </div>
         </div>
         <Switch
@@ -209,7 +209,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
               className="flex items-center gap-2 px-3 py-2 text-sm border border-gray-300 rounded-md hover:bg-gray-50 transition-colors"
             >
               <FolderOpen className="w-4 h-4" />
-              Open Folder
+              Obre la carpeta
             </button>
           </div>
 
@@ -238,7 +238,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
         <div className="flex-1">
           <div className="font-medium">Avís en començar a gravar</div>
           <div className="text-sm text-gray-600">
-            Show reminder to inform participants when recording starts
+            Mostra un recordatori per informar els participants quan comença la gravació
           </div>
         </div>
         <Switch

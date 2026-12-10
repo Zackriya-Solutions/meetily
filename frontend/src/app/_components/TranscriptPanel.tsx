@@ -79,7 +79,7 @@ export function TranscriptPanel({
                   >
                     <GlobeIcon />
                     <span className='hidden md:inline'>
-                      Language
+                      Idioma
                     </span>
                   </Button>
                 }

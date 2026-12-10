@@ -61,7 +61,7 @@ export function PermissionWarning({
             <div className="flex items-center gap-2">
               {!hasMicrophone && <Mic className="h-4 w-4" />}
               {!hasSystemAudio && <Speaker className="h-4 w-4" />}
-              {!hasMicrophone && !hasSystemAudio ? 'Permissions Required' : !hasMicrophone ? 'Microphone Permission Required' : 'System Audio Permission Required'}
+              {!hasMicrophone && !hasSystemAudio ? 'Permissions Required' : !hasMicrophone ? 'Cal el permís del micròfon' : "Cal el permís de l'àudio del sistema"}
             </div>
           </AlertTitle>
           {/* Action Buttons */}
@@ -72,7 +72,7 @@ export function PermissionWarning({
                 className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-amber-600 hover:bg-amber-700 rounded-md transition-colors"
               >
                 <Mic className="h-4 w-4" />
-                Open Microphone Settings
+                Obre la configuració del micròfon
               </button>
             )}
             {isMacOS && !hasSystemAudio && (
@@ -81,7 +81,7 @@ export function PermissionWarning({
                 className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-md transition-colors"
               >
                 <Speaker className="h-4 w-4" />
-                Open Screen Recording Settings
+                Obre la configuració de gravació de pantalla
               </button>
             )}
             <button
@@ -90,7 +90,7 @@ export function PermissionWarning({
               className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-amber-900 bg-amber-100 hover:bg-amber-200 rounded-md transition-colors disabled:opacity-50"
             >
               <RefreshCw className={`h-4 w-4 ${isRechecking ? 'animate-spin' : ''}`} />
-              Recheck
+              Torna a comprovar
             </button>
           </div>
           <AlertDescription className="text-amber-800 mt-2">
@@ -117,7 +117,7 @@ export function PermissionWarning({
                 <p className="mb-3">
                   {hasMicrophone
                     ? 'System audio capture is not available. You can still record with your microphone, but computer audio won\'t be captured.'
-                    : 'System audio capture is also not available.'}
+                    : "La captura de l'àudio del sistema tampoc no està disponible."}
                 </p>
                 {isMacOS && (
                   <div className="space-y-2 text-sm mb-4">

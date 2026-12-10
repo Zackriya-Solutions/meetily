@@ -144,13 +144,13 @@ export default function AnalyticsDataModal({ isOpen, onClose, onConfirmDisable }
             onClick={onClose}
             className="px-4 py-2 text-gray-700 bg-white border border-gray-300 rounded-md hover:bg-gray-50 transition-colors"
           >
-            Keep Analytics Enabled
+            Mantén les analítiques activades
           </button>
           <button
             onClick={onConfirmDisable}
             className="px-4 py-2 text-white bg-red-600 rounded-md hover:bg-red-700 transition-colors"
           >
-            Confirm: Disable Analytics
+            Confirma: desactiva les analítiques
           </button>
         </div>
       </div>

@@ -62,7 +62,7 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
       console.log('Fetched audio devices:', result);
     } catch (err) {
       console.error('Failed to fetch audio devices:', err);
-      setError('Failed to load audio devices. Please check your system audio settings.');
+      setError("No s'han pogut carregar els dispositius d'àudio. Revisa la configuració d'àudio del sistema.");
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -248,9 +248,9 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
           {/*       ? 'bg-red-100 text-red-700 hover:bg-red-200' */}
           {/*       : 'bg-green-100 text-green-700 hover:bg-green-200' */}
           {/*   } disabled:pointer-events-none disabled:opacity-50`} */}
-          {/*   title={inputDevices.length === 0 ? 'No microphones available to test' : ''} */}
+          {/*   title={inputDevices.length === 0 ? 'No hi ha cap micròfon per provar' : ''} */}
           {/* > */}
-          {/*   {isMonitoring ? 'Stop Test' : 'Test Mic'} */}
+          {/*   {isMonitoring ? 'Atura la prova' : 'Prova el micròfon'} */}
           {/* </button> */}
           <button
             onClick={handleRefresh}
@@ -274,7 +274,7 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
           <div className="flex items-center gap-2">
             <Mic className="h-4 w-4 text-gray-600" />
             <Label htmlFor="mic-selection" className="text-sm font-medium text-gray-700">
-              Microphone
+              Micròfon
             </Label>
             <Tooltip>
               <TooltipTrigger asChild>
@@ -287,7 +287,7 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
                 </button>
               </TooltipTrigger>
               <TooltipContent className="max-w-xs">
-                Choose a mic to record. Default follows your system’s selected microphone.
+                Tria un micròfon per gravar. El predeterminat segueix el micròfon seleccionat del sistema.
               </TooltipContent>
             </Tooltip>
           </div>
@@ -362,7 +362,7 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
           <div className="flex items-center gap-2">
             <Speaker className="h-4 w-4 text-gray-600" />
             <Label htmlFor="system-selection" className="text-sm font-medium text-gray-700">
-              System Audio
+              Àudio del sistema
             </Label>
             <Tooltip>
               <TooltipTrigger asChild>
@@ -375,7 +375,7 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
                 </button>
               </TooltipTrigger>
               <TooltipContent className="max-w-xs">
-                Choose audio to record. Default follows your system’s selected output.
+                Tria l'àudio que vols gravar. El predeterminat segueix la sortida seleccionada del sistema.
               </TooltipContent>
             </Tooltip>
           </div>

@@ -179,15 +179,15 @@ export function getModelPerformanceBadge(modelName: string): { label: string; co
   const type = getModelType(modelName);
   switch (type) {
     case 'f16':
-      return { label: 'Full Precision', color: 'blue' };
+      return { label: 'Precisió completa', color: 'blue' };
     case 'q5_1':
-      return { label: 'Balanced+', color: 'green' };
+      return { label: 'Equilibrat+', color: 'green' };
     case 'q5_0':
-      return { label: 'Balanced', color: 'green' };
+      return { label: 'Equilibrat', color: 'green' };
     case 'q4_0':
-      return { label: 'Fast', color: 'orange' };
+      return { label: 'Ràpid', color: 'orange' };
     default:
-      return { label: 'Standard', color: 'gray' };
+      return { label: 'Estàndard', color: 'gray' };
   }
 }
 
@@ -200,42 +200,42 @@ export function getModelTagline(modelName: string, speed: ProcessingSpeed, accur
   let speedText = '';
   switch (speed) {
     case 'Very Fast':
-      speedText = 'Real time';
+      speedText = 'Temps real';
       break;
     case 'Fast':
-      speedText = 'Fast processing';
+      speedText = 'Processament ràpid';
       break;
     case 'Medium':
-      speedText = 'Moderate speed';
+      speedText = 'Velocitat moderada';
       break;
     case 'Slow':
-      speedText = 'Slower processing';
+      speedText = 'Processament més lent';
       break;
   }
 
   // Key feature based on model and accuracy
   let featureText = '';
   if (baseName === 'large-v3') {
-    featureText = 'Most accurate';
+    featureText = 'El més precís';
   } else if (baseName === 'large-v3-turbo') {
-    featureText = 'Best accuracy with speed';
+    featureText = 'La millor precisió amb velocitat';
   } else if (baseName === 'medium') {
-    featureText = accuracy === 'High' ? 'Professional quality' : 'Balanced quality';
+    featureText = accuracy === 'High' ? 'Qualitat professional' : 'Qualitat equilibrada';
   } else if (baseName === 'small') {
-    featureText = 'Good accuracy';
+    featureText = 'Bona precisió';
   } else if (baseName === 'base') {
-    featureText = 'Balanced quality';
+    featureText = 'Qualitat equilibrada';
   } else if (baseName === 'tiny') {
-    featureText = 'Fastest option';
+    featureText = "L'opció més ràpida";
   }
 
   // Add quantization note if applicable
   if (isQuantized) {
     const quantType = getModelType(modelName);
     if (quantType === 'q5_0') {
-      featureText += ', optimized';
+      featureText += ', optimitzat';
     } else if (quantType === 'q4_0') {
-      featureText += ', ultra fast';
+      featureText += ', ultraràpid';
     }
   }
 

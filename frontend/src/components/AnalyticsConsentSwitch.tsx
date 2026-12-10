@@ -189,7 +189,7 @@ export default function AnalyticsConsentSwitch() {
               <div className="flex-1 min-w-0">
                 <div className="font-medium text-gray-800 mb-1">El teu identificador</div>
                 <p className="text-xs text-gray-600 mb-2">
-                  Share this ID when reporting issues to help us investigate your issue logs
+                  Comparteix aquest identificador quan informis d'un problema perquè puguem revisar els registres
                 </p>
                 <div className="flex items-center gap-2">
                   <code className="text-xs text-gray-700 bg-white px-2 py-1 rounded border border-gray-300 font-mono flex-1 truncate">
@@ -224,13 +224,13 @@ export default function AnalyticsConsentSwitch() {
           <Info className="w-4 h-4 text-blue-600 mt-0.5 flex-shrink-0" />
           <div className="text-xs text-blue-700">
             <p className="mb-1">
-              Your meetings, transcripts, and recordings remain completely private and local.
+              Les reunions, les transcripcions i les gravacions continuen sent privades i locals.
             </p>
             <button
               onClick={handlePrivacyPolicyClick}
               className="text-blue-600 hover:text-blue-800 underline hover:no-underline"
             >
-              View Privacy Policy
+              Mostra la política de privadesa
             </button>
           </div>
         </div>

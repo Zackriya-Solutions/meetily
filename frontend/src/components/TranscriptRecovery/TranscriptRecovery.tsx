@@ -86,7 +86,7 @@ export function TranscriptRecovery({
       onClose();
     } catch (error) {
       console.error('Recovery failed:', error);
-      alert('Failed to recover meeting. Please try again.');
+      alert("No s'ha pogut recuperar la reunió. Torna-ho a provar.");
     } finally {
       setIsRecovering(false);
     }
@@ -95,7 +95,7 @@ export function TranscriptRecovery({
   const handleDelete = async () => {
     if (!selectedMeetingId) return;
 
-    if (!confirm('Are you sure you want to delete this meeting? This cannot be undone.')) {
+    if (!confirm('Segur que vols suprimir aquesta reunió? Això no es pot desfer.')) {
       return;
     }
 
@@ -106,7 +106,7 @@ export function TranscriptRecovery({
       setPreviewTranscripts([]);
     } catch (error) {
       console.error('Delete failed:', error);
-      alert('Failed to delete meeting. Please try again.');
+      alert("No s'ha pogut suprimir la reunió. Torna-ho a provar.");
     } finally {
       setIsDeleting(false);
     }
@@ -189,12 +189,12 @@ export function TranscriptRecovery({
                       {selectedMeeting.folderPath ? (
                         <span className="flex items-center gap-1 text-green-600">
                           <CheckCircle2 className="w-4 h-4" />
-                          Audio available
+                          Hi ha àudio
                         </span>
                       ) : (
                         <span className="flex items-center gap-1 text-yellow-600">
                           <AlertCircle className="w-4 h-4" />
-                          No audio
+                          Sense àudio
                         </span>
                       )}
                     </div>
@@ -204,7 +204,7 @@ export function TranscriptRecovery({
                   <ScrollArea className="flex-1 p-4">
                     {isLoadingPreview ? (
                       <div className="flex items-center justify-center h-full text-muted-foreground">
-                        Loading preview...
+                        S'està carregant la previsualització…
                       </div>
                     ) : previewTranscripts.length > 0 ? (
                       <div className="space-y-3">
@@ -250,14 +250,14 @@ export function TranscriptRecovery({
                       </div>
                     ) : (
                       <div className="flex items-center justify-center h-full text-muted-foreground">
-                        No transcripts to preview
+                        No hi ha transcripció per previsualitzar
                       </div>
                     )}
                   </ScrollArea>
                 </>
               ) : (
                 <div className="flex items-center justify-center h-full text-muted-foreground">
-                  Select a meeting to preview
+                  Tria una reunió per previsualitzar
                 </div>
               )}
             </div>
@@ -280,7 +280,7 @@ export function TranscriptRecovery({
             {isDeleting ? (
               <>
                 <XCircle className="w-4 h-4 mr-2 animate-spin" />
-                Deleting...
+                S'està eliminant…
               </>
             ) : (
               <>
@@ -296,12 +296,12 @@ export function TranscriptRecovery({
             {isRecovering ? (
               <>
                 <CheckCircle2 className="w-4 h-4 mr-2 animate-spin" />
-                Recovering...
+                S'està recuperant…
               </>
             ) : (
               <>
                 <CheckCircle2 className="w-4 h-4 mr-2" />
-                Recover
+                Recupera
               </>
             )}
           </Button>

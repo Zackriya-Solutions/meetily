@@ -97,7 +97,7 @@ export function useSummaryGeneration({
   const [summaryStatus, setSummaryStatus] = useState<SummaryStatus>(() => restoredSummaryStatus(restored));
   const [summaryError, setSummaryError] = useState<string | null>(() =>
     restoredSummaryStatus(restored) === 'error'
-      ? restored?.error || 'Summary generation failed. Please retry.'
+      ? restored?.error || "No s'ha pogut generar el resum. Torna-ho a provar."
       : null,
   );
   const mountedRef = useRef(true);
@@ -117,15 +117,15 @@ export function useSummaryGeneration({
   const getSummaryStatusMessage = useCallback((status: SummaryStatus) => {
     switch (status) {
       case 'processing':
-        return 'Processing transcript...';
+        return "S'està processant la transcripció…";
       case 'summarizing':
-        return 'Generating summary...';
+        return "S'està generant el resum…";
       case 'regenerating':
-        return 'Regenerating summary...';
+        return "S'està regenerant el resum…";
       case 'completed':
-        return 'Summary completed';
+        return 'Resum completat';
       case 'error':
-        return 'Error generating summary';
+        return 'Error en generar el resum';
       default:
         return '';
     }
@@ -161,7 +161,7 @@ export function useSummaryGeneration({
     activeProcessIdRef.current = null;
     setSummaryError(message);
     setSummaryStatus('error');
-    toast.error(`Failed to ${isRegeneration ? 'regenerate' : 'generate'} summary`, {
+    toast.error(`No s'ha pogut ${isRegeneration ? 'regenerar' : 'generar'} el resum`, {
       description: message,
     });
     await finishGeneration(generationId, outcome);
@@ -184,7 +184,7 @@ export function useSummaryGeneration({
       } catch (error) {
         console.error('Failed to reload summary after cancellation:', error);
         await failGeneration(generationId, isRegeneration,
-          'Summary generation was cancelled, but the saved summary could not be reloaded. Please reopen this meeting.');
+          "S'ha cancel·lat la generació del resum, però no s'ha pogut tornar a carregar el resum desat. Torna a obrir aquesta reunió.");
         return;
       }
       if (!mountedRef.current || visibleMeetingIdRef.current !== meeting.id || generationId !== generationIdRef.current) {
@@ -201,7 +201,7 @@ export function useSummaryGeneration({
 
     if (pollingResult.status === 'error' || pollingResult.status === 'failed') {
       const errorMessage = pollingResult.error
-        || `Summary ${isRegeneration ? 'regeneration' : 'generation'} failed`;
+        || `No s'ha pogut ${isRegeneration ? 'regenerar' : 'generar'} el resum`;
       if (isRegeneration) {
         let existing: SummaryProcessResponse;
         try {
@@ -211,7 +211,7 @@ export function useSummaryGeneration({
         } catch (error) {
           console.error('Failed to reload previous summary after generation failure:', error);
           await failGeneration(generationId, isRegeneration,
-            `${errorMessage}. The saved summary could not be reloaded. Please reopen this meeting.`);
+            `${errorMessage}. No s'ha pogut tornar a carregar el resum desat. Torna a obrir aquesta reunió.`);
           return;
         }
         if (!mountedRef.current || visibleMeetingIdRef.current !== meeting.id || generationId !== generationIdRef.current) {
@@ -223,7 +223,7 @@ export function useSummaryGeneration({
           setSummaryStatus('completed');
           setSummaryError(null);
           toast.error("No s'ha pogut regenerar el resum", {
-            description: `${errorMessage}. Your previous summary has been restored.`,
+            description: `${errorMessage}. S'ha restaurat el resum anterior.`,
           });
           activeProcessIdRef.current = null;
           await finishGeneration(generationId, 'generation_error');
@@ -238,7 +238,7 @@ export function useSummaryGeneration({
       const summary = parseSummaryContent(pollingResult.data);
       if (!summary) {
         await failGeneration(generationId, isRegeneration,
-          'Summary generation completed without visible content. Please retry.',
+          'La generació del resum ha acabat sense contingut visible. Torna-ho a provar.',
           'empty_result',
         );
         return;
@@ -259,8 +259,8 @@ export function useSummaryGeneration({
       } else {
         toast.success('Resum generat', {
           description: metadata.reasoningStripped
-            ? 'Your meeting summary is ready. Model reasoning was filtered out of the notes.'
-            : 'Your meeting summary is ready',
+            ? "El resum de la reunió està a punt. S'ha filtrat el raonament del model de les notes."
+            : 'El resum de la reunió està a punt',
           duration: 4000,
         });
       }
@@ -293,7 +293,7 @@ export function useSummaryGeneration({
     const status = restoredSummaryStatus(initialSummary);
     setSummaryStatus(status);
     setSummaryError(status === 'error'
-      ? initialSummary.error || 'Summary generation failed. Please retry.'
+      ? initialSummary.error || "No s'ha pogut generar el resum. Torna-ho a provar."
       : null);
     if (status !== 'processing' || !initialSummary.start) return;
 
@@ -327,7 +327,7 @@ export function useSummaryGeneration({
 
     try {
       if (!transcriptText.trim()) {
-        await failGeneration(generationId, isRegeneration, 'No transcript text available. Please add some text first.', 'empty_result');
+        await failGeneration(generationId, isRegeneration, 'No hi ha text de transcripció. Primer afegeix-ne.', 'empty_result');
         return;
       }
 
@@ -348,8 +348,8 @@ export function useSummaryGeneration({
       if (customPrompt.trim()) {
         await Analytics.trackCustomPromptUsed(customPrompt.trim().length);
       }
-      toast.info(`${isRegeneration ? 'Regenerating' : 'Generating'} summary...`, {
-        description: `Using ${modelConfig.provider}/${modelConfig.model}`,
+      toast.info(`${isRegeneration ? "S'està regenerant" : "S'està generant"} el resum…`, {
+        description: `S'està fent servir ${modelConfig.provider}/${modelConfig.model}`,
         duration: 3000,
       });
 
@@ -383,7 +383,7 @@ export function useSummaryGeneration({
       startSummaryPolling(meeting.id, processId, result =>
         pollingResultRef.current(result, generationId, isRegeneration));
     } catch (error) {
-      await failGeneration(generationId, isRegeneration, error instanceof Error ? error.message : 'Summary generation failed.');
+      await failGeneration(generationId, isRegeneration, error instanceof Error ? error.message : "No s'ha pogut generar el resum.");
     }
   }, [
     failGeneration,
@@ -463,7 +463,7 @@ export function useSummaryGeneration({
     }
     const allTranscripts = await fetchAllTranscripts(meeting.id);
     if (!allTranscripts.length) {
-      showPreflightError('No transcripts available for summary');
+      showPreflightError('No hi ha cap transcripció per fer el resum');
       return;
     }
 
@@ -473,13 +473,13 @@ export function useSummaryGeneration({
           endpoint: modelConfig.ollamaEndpoint || null,
         });
         if (models.length === 0) {
-          showPreflightError('No Ollama models found. Please download gemma3:1b from Model Settings.');
+          showPreflightError("No s'ha trobat cap model d'Ollama. Baixa gemma3:1b des de la configuració del model.");
           return;
         }
       }
       if (modelConfig.provider === 'builtin-ai') {
         if (!modelConfig.model) {
-          showPreflightError('No built-in AI model selected. Please select a model in settings.');
+          showPreflightError("No hi ha cap model d'IA integrat seleccionat. Tria un model a la configuració.");
           onOpenModelSettings?.();
           return;
         }

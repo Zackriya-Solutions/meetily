@@ -109,8 +109,8 @@ export function SummaryGeneratorButtonGroup({
           disabled={isModelConfigLoading}
           title={
             isModelConfigLoading
-              ? 'Loading model configuration...'
-              : hasSummary ? 'Regenerate AI Summary' : 'Generate AI Summary'
+              ? "S'està carregant la configuració del model…"
+              : hasSummary ? 'Regenera el resum amb IA' : 'Genera el resum amb IA'
           }
         >
           {isModelConfigLoading ? (

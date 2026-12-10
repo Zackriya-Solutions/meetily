@@ -330,7 +330,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
           // mic-swap-failed so a stale event after Stop doesn't alarm the user.
           if (isRecordingRef.current) {
             toast.error(
-              `Microphone '${label}' could not be recovered — recording continues without a microphone. Stop and restart to fix.`,
+              `No s'ha pogut recuperar el micròfon «${label}». La gravació continua sense micròfon. Atura-la i torna-la a començar per arreglar-ho.`,
               { duration: 10000 }
             );
           }

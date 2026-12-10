@@ -78,9 +78,9 @@ test('owner completion waits for the native stop and preserves errors', async ()
 });
 
 for (const message of [
-  'Your saved audio selection needs updating. Choose a device in Recording Settings.',
-  'Your saved microphone selection needs updating. Choose a device in Recording Settings.',
-  'Your saved system-audio selection needs updating. Choose a device in Recording Settings.',
+  "La selecció desada de l'àudio s'ha d'actualitzar. Tria un dispositiu a la configuració de gravació.",
+  "La selecció desada del micròfon s'ha d'actualitzar. Tria un dispositiu a la configuració de gravació.",
+  "La selecció desada de l'àudio del sistema s'ha d'actualitzar. Tria un dispositiu a la configuració de gravació.",
 ]) {
   test(`Start preserves migration repair guidance: ${message}`, async () => {
     await act(async () => {

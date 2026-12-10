@@ -22,8 +22,8 @@ export function SummaryLanguageSettings() {
         <h3 className="text-lg font-semibold text-gray-900">Idioma del resum</h3>
       </div>
       <p className="text-sm text-gray-600 mb-4">
-        Pin one language as the default for new meetings. Unpinned languages remain as
-        quick-switch options in the summary generator. Auto uses the dominant transcript language.
+        Fixa un idioma com a predeterminat per a les reunions noves. Els idiomes que no estiguin
+        fixats continuen com a opcions ràpides al generador de resums. El mode automàtic fa servir l'idioma dominant de la transcripció.
       </p>
 
       <div className="flex flex-wrap items-center gap-2">
@@ -42,7 +42,7 @@ export function SummaryLanguageSettings() {
                 type="button"
                 aria-label={isPinned ? `Unpin ${labelForCode(code)} as default` : `Pin ${labelForCode(code)} as default`}
                 aria-pressed={isPinned}
-                title={isPinned ? 'Click to unset as default' : 'Click to set as default'}
+                title={isPinned ? "Fes clic per treure'l com a predeterminat" : 'Fes clic per definir-lo com a predeterminat'}
                 onClick={() => togglePin(code)}
                 className={`flex items-center gap-1.5 pl-3 pr-2 py-1 hover:brightness-95 active:brightness-90 ${
                   isPinned ? 'text-blue-800' : 'text-gray-800'
@@ -93,8 +93,8 @@ export function SummaryLanguageSettings() {
 
       <p className="text-xs text-gray-400 mt-3">
         {pinned
-          ? `Default: ${labelForCode(pinned)} - click it again to unset. Max 5 quick-switch options.`
-          : 'Click any language to set it as your default. Max 5 quick-switch options.'}
+          ? `Predeterminat: ${labelForCode(pinned)}. Torna-hi a fer clic per treure'l. Màxim 5 opcions ràpides.`
+          : 'Fes clic a un idioma per definir-lo com a predeterminat. Màxim 5 opcions ràpides.'}
       </p>
     </div>
   );

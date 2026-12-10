@@ -26,22 +26,22 @@ function categorizeError(error: string): string {
   if (lowerError.includes('network') ||
     lowerError.includes('connection') ||
     lowerError.includes('timeout') ||
-    lowerError.includes('failed to start download')) {
-    return 'Network error - Check your internet connection';
+    lowerError.includes("no s'ha pogut començar la baixada")) {
+    return 'Error de xarxa. Comprova la connexió a internet';
   }
 
   if (lowerError.includes('status:') || lowerError.includes('http')) {
-    return 'Server error - Download temporarily unavailable';
+    return 'Error del servidor. La baixada no està disponible temporalment';
   }
 
   if (lowerError.includes('disk') ||
     lowerError.includes('write') ||
     lowerError.includes('file')) {
-    return 'Storage error - Check available disk space';
+    return "Error d'emmagatzematge. Comprova l'espai lliure al disc";
   }
 
   if (lowerError.includes('invalid') || lowerError.includes('validation')) {
-    return 'File validation failed - Please retry download';
+    return "No s'ha pogut validar el fitxer. Torna a provar la baixada";
   }
 
   // Fallback to original error
@@ -87,7 +87,7 @@ function DownloadToastContent({
         </div>
 
         {hasError ? (
-          <p className="text-xs text-red-600">{download.error || 'Download failed'}</p>
+          <p className="text-xs text-red-600">{download.error || 'La baixada ha fallat'}</p>
         ) : isComplete ? (
           <p className="text-xs text-green-600">Baixada completada</p>
         ) : isCancelled ? (

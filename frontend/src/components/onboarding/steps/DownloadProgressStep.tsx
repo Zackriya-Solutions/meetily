@@ -89,7 +89,7 @@ export function DownloadProgressStep() {
       setParakeetState((prev) => ({
         ...prev,
         status: 'error',
-        error: error instanceof Error ? error.message : 'Retry failed',
+        error: error instanceof Error ? error.message : "No s'ha pogut tornar-ho a provar",
       }));
 
       toast.error("No s'ha pogut tornar a baixar", {
@@ -129,7 +129,7 @@ export function DownloadProgressStep() {
       // Call download command directly (no retry command exists for built-in AI)
       const modelName = selectedSummaryModel;
       if (!modelName) {
-        throw new Error('Summary model recommendation is not ready yet');
+        throw new Error('La recomanació del model de resum encara no està a punt');
       }
       await invoke('builtin_ai_download_model', { modelName });
     } catch (error) {
@@ -137,7 +137,7 @@ export function DownloadProgressStep() {
       setSummaryState((prev) => ({
         ...prev,
         status: 'error',
-        error: error instanceof Error ? error.message : 'Retry failed',
+        error: error instanceof Error ? error.message : "No s'ha pogut tornar-ho a provar",
       }));
 
       toast.error("No s'ha pogut tornar a baixar el model de resum", {

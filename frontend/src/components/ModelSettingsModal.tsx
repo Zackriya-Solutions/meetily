@@ -505,7 +505,7 @@ export function ModelSettingsModal({
     } catch (err) {
       console.error('Error loading OpenRouter models:', err);
       setOpenRouterError(
-        err instanceof Error ? err.message : 'Failed to load OpenRouter models'
+        err instanceof Error ? err.message : "No s'han pogut carregar els models d'OpenRouter"
       );
     } finally {
       setIsLoadingOpenRouter(false);
@@ -735,7 +735,7 @@ export function ModelSettingsModal({
       // Note: Model is NOT auto-selected - user must explicitly choose it
       // This respects the database as the single source of truth
     } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : 'Failed to download model';
+      const errorMsg = err instanceof Error ? err.message : "No s'ha pogut baixar el model";
       console.error('Error downloading model:', err);
 
       // Check if Ollama is not installed and show appropriate error
@@ -767,7 +767,7 @@ export function ModelSettingsModal({
       toast.success(`S'ha suprimit el model ${modelName}`);
       await fetchOllamaModels(true); // Refresh list
     } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : 'Failed to delete model';
+      const errorMsg = err instanceof Error ? err.message : "No s'ha pogut suprimir el model";
       toast.error(errorMsg);
       console.error('Error deleting model:', err);
     }
@@ -918,7 +918,7 @@ export function ModelSettingsModal({
                        (modelConfig.provider === 'groq' && isLoadingGroq) ? (
                         <div className="py-6 text-center text-sm text-muted-foreground">
                           <RefreshCw className="mx-auto h-4 w-4 animate-spin mb-2" />
-                          Loading models...
+                          S'estan carregant els models…
                         </div>
                       ) : (
                         <>
@@ -966,7 +966,7 @@ export function ModelSettingsModal({
                 className="mt-1"
               />
               <p className="text-xs text-muted-foreground mt-1">
-                Base URL of the OpenAI-compatible API
+                URL base de l'API compatible amb OpenAI
               </p>
             </div>
 
@@ -980,7 +980,7 @@ export function ModelSettingsModal({
                 className="mt-1"
               />
               <p className="text-xs text-muted-foreground mt-1">
-                Model identifier to use for requests
+                Identificador del model per a les peticions
               </p>
             </div>
 
@@ -1067,12 +1067,12 @@ export function ModelSettingsModal({
               {isTestingConnection ? (
                 <>
                   <RefreshCw className="mr-2 h-4 w-4 animate-spin" />
-                  Testing Connection...
+                  S'està provant la connexió…
                 </>
               ) : (
                 <>
                   <CheckCircle2 className="mr-2 h-4 w-4" />
-                  Test Connection
+                  Prova la connexió
                 </>
               )}
             </Button>
@@ -1179,12 +1179,12 @@ export function ModelSettingsModal({
                     {isLoadingOllama ? (
                       <>
                         <RefreshCw className="mr-2 h-4 w-4 animate-spin" />
-                        Fetching...
+                        S'està obtenint…
                       </>
                     ) : (
                       <>
                         <RefreshCw className="mr-2 h-4 w-4" />
-                        Fetch Models
+                        Obtén els models
                       </>
                     )}
                   </Button>
@@ -1227,7 +1227,7 @@ export function ModelSettingsModal({
             {isLoadingOllama ? (
               <div className="text-center py-8 text-muted-foreground">
                 <RefreshCw className="mx-auto h-8 w-8 animate-spin mb-2" />
-                Loading models...
+                S'estan carregant els models…
               </div>
             ) : models.length === 0 ? (
               <div className="space-y-3">
@@ -1246,7 +1246,7 @@ export function ModelSettingsModal({
                       className="w-full bg-blue-600 hover:bg-blue-700"
                     >
                       <ExternalLink className="mr-2 h-4 w-4" />
-                      Download Ollama
+                      Baixa l'Ollama
                     </Button>
                     <div className="text-sm text-muted-foreground text-center">
                       After installing Ollama, restart this application and click "Fetch Models" to continue.
@@ -1274,7 +1274,7 @@ export function ModelSettingsModal({
                           {isDownloading('gemma3:1b') ? (
                             <>
                               <RefreshCw className="mr-2 h-4 w-4 animate-spin" />
-                              Downloading gemma3:1b...
+                              S'està baixant gemma3:1b…
                             </>
                           ) : (
                             <>
@@ -1386,10 +1386,10 @@ export function ModelSettingsModal({
         <div className="flex items-center justify-between">
           <div className="flex-1">
             <Label htmlFor="auto-generate" className="text-base font-medium">
-              Auto-generate summaries
+              Genera els resums automàticament
             </Label>
             <p className="text-sm text-muted-foreground mt-1">
-              Automatically generate summary when opening meetings without one
+              Genera el resum automàticament en obrir reunions que no en tenen
             </p>
           </div>
           <Switch

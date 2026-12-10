@@ -840,7 +840,7 @@ const Sidebar: React.FC = () => {
             <div className="space-y-4">
               <div>
                 <label htmlFor="meeting-title" className="block text-sm font-medium text-gray-700 mb-2">
-                  Meeting Title
+                  Títol de la reunió
                 </label>
                 <input
                   id="meeting-title"

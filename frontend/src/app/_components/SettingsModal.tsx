@@ -89,7 +89,7 @@ export function SettingsModals({
               <div className="space-y-4">
                 <div>
                   <label className="block text-sm font-medium text-gray-700 mb-1">
-                    Summarization Model
+                    Model de resum
                   </label>
                   <div className="flex space-x-2">
                     <select
@@ -159,7 +159,7 @@ export function SettingsModals({
               onClick={() => onClose('modelSettings')}
               className="px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-md hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500"
             >
-              Done
+              Fet
             </button>
           </div>
         </div>
@@ -200,7 +200,7 @@ export function SettingsModals({
               }}
               className="px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-md hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500"
             >
-              Done
+              Fet
             </button>
           </div>
         </div>
@@ -235,7 +235,7 @@ export function SettingsModals({
               onClick={() => onClose('languageSettings')}
               className="px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-md hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500"
             >
-              Done
+              Fet
             </button>
           </div>
         </div>
@@ -249,7 +249,7 @@ export function SettingsModals({
           {/* Fixed Header */}
           <div className="flex justify-between items-center p-6 pb-4 border-b border-gray-200">
             <h3 className="text-lg font-semibold text-gray-900">
-              {messages.modelSelector ? 'Speech Recognition Setup Required' : 'Transcription Model Settings'}
+              {messages.modelSelector ? 'Cal configurar el reconeixement de veu' : 'Configuració del model de transcripció'}
             </h3>
             <button
               onClick={() => onClose('modelSelector')}
@@ -311,7 +311,7 @@ export function SettingsModals({
               onClick={() => onClose('errorAlert')}
               className="ml-2 text-red-600 hover:text-red-800 underline"
             >
-              Dismiss
+              Tanca
             </button>
           </AlertDescription>
         </Alert>
@@ -329,7 +329,7 @@ export function SettingsModals({
               onClick={() => onClose('chunkDropWarning')}
               className="ml-2 text-yellow-600 hover:text-yellow-800 underline"
             >
-              Dismiss
+              Tanca
             </button>
           </AlertDescription>
         </Alert>

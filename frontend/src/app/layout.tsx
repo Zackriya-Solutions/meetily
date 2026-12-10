@@ -134,7 +134,7 @@ export default function RootLayout({
 
     if (!betaFeatures.importAndRetranscribe) {
       toast.error('Funció beta desactivada', {
-        description: 'Enable "Import Audio & Retranscribe" in Settings > Beta to use this feature.'
+        description: 'Activa «Importa àudio i retranscriu» a Configuració > Beta per fer servir aquesta funció.'
       });
       return;
     }

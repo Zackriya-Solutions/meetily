@@ -107,8 +107,8 @@ export function SummaryPanel({
   const effectiveLangLabel = summaryLang ? labelForCode(summaryLang) : 'Auto';
   const isLocalFallbackLanguage = summaryLangStorage === 'local_fallback';
   const autoSubtitle = isLocalFallbackLanguage
-    ? 'Saved on this device for folderless meetings'
-    : 'Uses dominant transcript language';
+    ? 'Desat en aquest dispositiu per a reunions sense carpeta'
+    : "Fa servir l'idioma dominant de la transcripció";
 
   useEffect(() => {
     let cancelled = false;
@@ -219,7 +219,7 @@ export function SummaryPanel({
         <Button
           variant="outline"
           size="sm"
-          title={`Summary language: ${effectiveLangLabel}${isLocalFallbackLanguage ? ' (saved on this device)' : ''}`}
+          title={`Idioma del resum: ${effectiveLangLabel}${isLocalFallbackLanguage ? ' (desat en aquest dispositiu)' : ''}`}
           aria-label="Defineix l'idioma del resum"
         >
           <Languages size={18} />

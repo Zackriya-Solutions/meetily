@@ -11,7 +11,7 @@ export function PermissionRow({ icon, title, description, status, isPending = fa
 
   const getButtonText = () => {
     if (isChecking) return 'Checking...';
-    if (isDenied) return 'Open Settings';
+    if (isDenied) return 'Obre la configuració';
     return 'Activa';
   };
 
@@ -42,12 +42,12 @@ export function PermissionRow({ icon, title, description, status, isPending = fa
             {isAuthorized ? (
               <span className="text-green-600 flex items-center gap-1">
                 <CheckCircle2 className="w-3.5 h-3.5" />
-                Access Granted
+                Accés concedit
               </span>
             ) : isDenied ? (
               <span className="text-red-500 flex items-center gap-1">
                 <XCircle className="w-3.5 h-3.5" />
-                Access Denied - Please grant in System Settings
+                Accés denegat. Concedeix-lo a la configuració del sistema
               </span>
             ) : (
               <span>{description}</span>

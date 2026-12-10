@@ -53,22 +53,22 @@ export interface ModelDisplayInfo {
 
 export const MODEL_DISPLAY_CONFIG: Record<string, ModelDisplayInfo> = {
   'parakeet-tdt-0.6b-v3-int8': {
-    friendlyName: 'Lightning',
+    friendlyName: 'Llamp',
     icon: '⚡',
-    tagline: 'Real time • Best for speed, great accuracy',
+    tagline: 'Temps real • El més ràpid, amb bona precisió',
     recommended: true,
     tier: 'fastest'
   },
   'parakeet-tdt-0.6b-v2-int8': {
-    friendlyName: 'Compact',
+    friendlyName: 'Compacte',
     icon: '📦',
-    tagline: 'Real time • Smaller size',
+    tagline: 'Temps real • Mida més petita',
     tier: 'balanced'
   },
   'parakeet-tdt-0.6b-v3-fp32': {
-    friendlyName: 'Precise',
+    friendlyName: 'Precís',
     icon: '🎯',
-    tagline: '20x real-time • Higher accuracy',
+    tagline: '20 vegades el temps real • Més precisió',
     tier: 'precise'
   }
 };
@@ -145,11 +145,11 @@ export function isQuantizedModel(modelName: string): boolean {
 export function getModelPerformanceBadge(quantization: QuantizationType): { label: string; color: string } {
   switch (quantization) {
     case 'FP32':
-      return { label: 'Full Precision', color: 'blue' };
+      return { label: 'Precisió completa', color: 'blue' };
     case 'Int8':
       return { label: 'Int8 Quantized', color: 'green' };
     default:
-      return { label: 'Standard', color: 'gray' };
+      return { label: 'Estàndard', color: 'gray' };
   }
 }
 

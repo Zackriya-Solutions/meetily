@@ -155,7 +155,7 @@ export function useModelConfiguration({ serverAddress }: UseModelConfigurationPr
       if (error instanceof Error) {
         setError(error.message);
       } else {
-        setError('Failed to save model config: Unknown error');
+        setError("No s'ha pogut desar la configuració del model: error desconegut");
       }
     }
   }, [modelConfig]);

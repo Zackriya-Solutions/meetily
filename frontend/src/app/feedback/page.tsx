@@ -59,7 +59,7 @@ export default function FeedbackPage() {
           className="flex items-center gap-2 rounded text-gray-600 transition-colors hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2"
         >
           <ArrowLeft aria-hidden="true" className="h-4 w-4" />
-          Back
+          Enrere
         </button>
         <h1 className="mt-6 mb-8 text-2xl font-medium text-gray-900">Envia comentaris</h1>
 

@@ -41,7 +41,7 @@ export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMe
 
   const handleSaveSummary = useCallback(async (summary: MeetingSummary) => {
     if (!hasVisibleSummaryContent(summary)) {
-      throw new Error('Summary contains no visible content to save.');
+      throw new Error('El resum no té contingut visible per desar.');
     }
 
     const formattedSummary = 'markdown' in summary || 'summary_json' in summary

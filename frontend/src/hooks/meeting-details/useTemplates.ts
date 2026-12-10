@@ -33,7 +33,7 @@ export function useTemplates() {
   const handleTemplateSelection = useCallback((templateId: string, templateName: string) => {
     setSelectedTemplate(templateId);
     toast.success('Plantilla seleccionada', {
-      description: `Using "${templateName}" template for summary generation`,
+      description: `S'està fent servir la plantilla «${templateName}» per generar el resum`,
     });
     Analytics.trackFeatureUsed('template_selected');
   }, []);

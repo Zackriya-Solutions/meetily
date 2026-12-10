@@ -38,11 +38,11 @@ export function UpdateDialog({ open, onOpenChange, updateInfo }: UpdateDialogPro
         if (updateResult?.available) {
           setUpdate(updateResult);
         } else {
-          setError('Update no longer available');
+          setError("L'actualització ja no està disponible");
         }
       }).catch((err) => {
         console.error('Failed to get update object:', err);
-        setError('Failed to prepare update: ' + (err.message || 'Error desconegut'));
+        setError("No s'ha pogut preparar l'actualització: " + (err.message || 'Error desconegut'));
       });
     } else {
       // Reset state when dialog closes
@@ -63,11 +63,11 @@ export function UpdateDialog({ open, onOpenChange, updateInfo }: UpdateDialogPro
           updateToUse = updateResult;
           setUpdate(updateResult);
         } else {
-          setError('Update not available');
+          setError('No hi ha cap actualització disponible');
           return;
         }
       } catch (err: any) {
-        setError('Failed to get update: ' + (err.message || 'Error desconegut'));
+        setError("No s'ha pogut obtenir l'actualització: " + (err.message || 'Error desconegut'));
         return;
       }
     }
@@ -135,9 +135,9 @@ export function UpdateDialog({ open, onOpenChange, updateInfo }: UpdateDialogPro
       await relaunch();
     } catch (err: any) {
       console.error("L'actualització ha fallat:", err);
-      setError(err.message || 'Failed to download or install update');
+      setError(err.message || "No s'ha pogut baixar ni instal·lar l'actualització");
       setIsDownloading(false);
-      toast.error('Update failed: ' + (err.message || 'Error desconegut'));
+      toast.error("L'actualització ha fallat: " + (err.message || 'Error desconegut'));
     }
   };
 
@@ -190,17 +190,17 @@ export function UpdateDialog({ open, onOpenChange, updateInfo }: UpdateDialogPro
             {isDownloading ? (
               <>
                 <Loader2 className="h-5 w-5 animate-spin text-blue-600" />
-                Downloading Update
+                S'està baixant l'actualització
               </>
             ) : error ? (
               <>
                 <AlertCircle className="h-5 w-5 text-red-600" />
-                Update Error
+                Error d'actualització
               </>
             ) : (
               <>
                 <Download className="h-5 w-5 text-blue-600" />
-                Update Available
+                Actualització disponible
               </>
             )}
           </DialogTitle>
@@ -262,7 +262,7 @@ export function UpdateDialog({ open, onOpenChange, updateInfo }: UpdateDialogPro
                 </div>
               </div>
               <p className="text-sm text-muted-foreground text-center">
-                The app will restart automatically after installation
+                L'aplicació es reiniciarà automàticament després de la instal·lació
               </p>
             </div>
           )}
@@ -278,7 +278,7 @@ export function UpdateDialog({ open, onOpenChange, updateInfo }: UpdateDialogPro
           {!isDownloading && !error && (
             <>
               <Button variant="outline" onClick={() => handleOpenChange(false)}>
-                Later
+                Més tard
               </Button>
               <Button onClick={handleDownloadAndInstall} className="bg-blue-600 hover:bg-blue-700">
                 <Download className="h-4 w-4 mr-2" />

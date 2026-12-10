@@ -49,7 +49,7 @@ export function TranscriptButtonGroup({
             onCopyTranscript();
           }}
           disabled={transcriptCount === 0}
-          title={transcriptCount === 0 ? 'No transcript available' : 'Copia la transcripció'}
+          title={transcriptCount === 0 ? 'No hi ha cap transcripció' : 'Copia la transcripció'}
         >
           <Copy />
           <span className="hidden @[22rem]:inline">Copia</span>

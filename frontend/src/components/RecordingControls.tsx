@@ -82,7 +82,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
         console.log('Tauri is initialized and ready, is_recording result:', result);
       } catch (error) {
         console.error('Tauri initialization error:', error);
-        alert('Failed to initialize recording. Please check the console for details.');
+        alert("No s'ha pogut inicialitzar la gravació. Revisa la consola per veure els detalls.");
       }
     };
     checkTauri();
@@ -118,27 +118,27 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
       const errorMsg = error instanceof Error ? error.message : String(error);
 
       // Check for device-related errors
-      if (errorMsg.startsWith('Your saved ') && errorMsg.includes('Choose a device in Recording Settings.')) {
-        setDeviceError({ title: 'Update Audio Device Selection', message: errorMsg });
+      if (errorMsg.startsWith('La selecció desada ') && errorMsg.includes('Tria un dispositiu a la configuració de gravació.')) {
+        setDeviceError({ title: "Actualitza la selecció de dispositius d'àudio", message: errorMsg });
       } else if (errorMsg.includes('microphone') || errorMsg.includes('mic') || errorMsg.includes('input')) {
         setDeviceError({
-          title: 'Microphone Not Available',
-          message: 'Unable to access your microphone. Please check that:\n• Your microphone is connected\n• The app has microphone permissions\n• No other app is using the microphone'
+          title: 'El micròfon no està disponible',
+          message: "No es pot accedir al micròfon. Comprova que:\n• El micròfon estigui connectat\n• L'aplicació tingui permís de micròfon\n• Cap altra aplicació estigui fent servir el micròfon"
         });
       } else if (errorMsg.includes('system audio') || errorMsg.includes('speaker') || errorMsg.includes('output')) {
         setDeviceError({
-          title: 'System Audio Not Available',
-          message: 'Unable to capture system audio. Please check that:\n• A virtual audio device (like BlackHole) is installed\n• The app has screen recording permissions (macOS)\n• System audio is properly configured'
+          title: "L'àudio del sistema no està disponible",
+          message: "No es pot capturar l'àudio del sistema. Comprova que:\n• Hi hagi un dispositiu d'àudio virtual (com BlackHole)\n• L'aplicació tingui permís de gravació de pantalla (macOS)\n• L'àudio del sistema estigui ben configurat"
         });
       } else if (errorMsg.includes('permission')) {
         setDeviceError({
-          title: 'Permission Required',
-          message: 'Recording permissions are required. Please:\n• Grant microphone access in System Settings\n• Grant screen recording access for system audio (macOS)\n• Restart the app after granting permissions'
+          title: 'Cal un permís',
+          message: "Calen permisos de gravació:\n• Concedeix l'accés al micròfon a la configuració del sistema\n• Concedeix l'accés a la gravació de pantalla per a l'àudio del sistema (macOS)\n• Reinicia l'aplicació després de concedir els permisos"
         });
       } else {
         setDeviceError({
-          title: 'Recording Failed',
-          message: 'Unable to start recording. Please check your audio device settings and try again.'
+          title: 'La gravació ha fallat',
+          message: "No es pot començar a gravar. Revisa la configuració dels dispositius d'àudio i torna-ho a provar."
         });
       }
     }
@@ -175,13 +175,13 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
           name: error.name,
           stack: error.stack,
         });
-        if (error.message.includes('No recording in progress')) {
+        if (error.message.includes('No hi ha cap gravació en curs')) {
           return;
         }
-      } else if (typeof error === 'string' && error.includes('No recording in progress')) {
+      } else if (typeof error === 'string' && error.includes('No hi ha cap gravació en curs')) {
         return;
       } else if (error && typeof error === 'object' && 'toString' in error) {
-        if (error.toString().includes('No recording in progress')) {
+        if (error.toString().includes('No hi ha cap gravació en curs')) {
           return;
         }
       }
@@ -220,7 +220,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
       console.log('Recording paused successfully');
     } catch (error) {
       console.error('Failed to pause recording:', error);
-      alert('Failed to pause recording. Please check the console for details.');
+      alert("No s'ha pogut posar la gravació en pausa. Revisa la consola per veure els detalls.");
     } finally {
       setIsPausing(false);
     }
@@ -238,7 +238,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
       console.log('Recording resumed successfully');
     } catch (error) {
       console.error('Failed to resume recording:', error);
-      alert('Failed to resume recording. Please check the console for details.');
+      alert("No s'ha pogut reprendre la gravació. Revisa la consola per veure els detalls.");
     } finally {
       setIsResuming(false);
     }
@@ -456,7 +456,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                             <Square size={16} />
                             {isStopping && (
                               <div className="absolute -top-8 text-gray-600 font-medium text-xs">
-                                Stopping...
+                                S'està aturant…
                               </div>
                             )}
                           </button>
@@ -490,7 +490,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
         {/* Show validation status only */}
         {isValidatingModel && (
           <div className="text-xs text-gray-600 text-center mt-2">
-            Validating speech recognition...
+            S'està validant el reconeixement de veu…
           </div>
         )}
 

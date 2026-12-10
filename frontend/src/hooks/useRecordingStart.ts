@@ -15,7 +15,7 @@ import {
 import { toast } from 'sonner';
 
 const TRANSCRIPTION_RUNTIME_START_ERROR_CODE = 'TRANSCRIPTION_RUNTIME_INITIALIZATION_FAILED';
-const TRANSCRIPTION_RUNTIME_USER_MESSAGE = 'Speech recognition could not initialize. Restart Meetily. If the problem continues, repair or reinstall the app.';
+const TRANSCRIPTION_RUNTIME_USER_MESSAGE = "No s'ha pogut inicialitzar el reconeixement de veu. Reinicia Meetily. Si el problema continua, repara o torna a instal·lar l'aplicació.";
 
 const isTranscriptionRuntimeStartError = (error: unknown) =>
   String(error) === TRANSCRIPTION_RUNTIME_START_ERROR_CODE;
@@ -190,7 +190,7 @@ export function useRecordingStart(
       }
 
       const isRuntimeError = isTranscriptionRuntimeStartError(error);
-      if (errorMsg.includes('Recording start timed out')) {
+      if (errorMsg.includes("L'inici de la gravació ha trigat massa")) {
         toast.error("L'inici de la gravació ha trigat massa. Torna-ho a provar.");
       }
 
