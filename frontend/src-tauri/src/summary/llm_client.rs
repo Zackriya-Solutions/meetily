@@ -312,9 +312,7 @@ pub(crate) async fn generate_summary(
             header::HeaderMap::new(),
         ),
         LLMProvider::Ollama => {
-            let host = ollama_endpoint
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "http://localhost:11434".to_string());
+            let host = crate::ollama::ollama::ollama_base_url(ollama_endpoint);
             (
                 format!("{}/v1/chat/completions", host),
                 header::HeaderMap::new(),
@@ -956,6 +954,62 @@ mod tests {
                 reasoning_stripped: false,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn ollama_endpoint_with_trailing_slash_posts_to_chat_completions_path() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            let request_line = std::str::from_utf8(&request)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap()
+                .to_string();
+
+            let completion_body = br#"{"choices":[{"message":{"content":"Meeting summary."}}]}"#;
+            let completion_headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                completion_body.len()
+            );
+            stream
+                .write_all(completion_headers.as_bytes())
+                .await
+                .unwrap();
+            stream.write_all(completion_body).await.unwrap();
+            stream.flush().await.unwrap();
+            request_line
+        });
+
+        let endpoint = format!("http://{address}/");
+        let completion = timeout(
+            Duration::from_secs(1),
+            generate_summary(
+                &Client::new(),
+                &LLMProvider::Ollama,
+                "model",
+                "",
+                "system",
+                "user",
+                Some(&endpoint),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("generation should finish");
+        let request_line = server.await.unwrap();
+
+        assert_eq!(request_line, "POST /v1/chat/completions HTTP/1.1");
+        assert_eq!(completion.unwrap().content, "Meeting summary.");
     }
 
     #[test]
