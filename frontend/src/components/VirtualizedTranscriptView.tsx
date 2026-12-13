@@ -27,6 +27,8 @@ export interface VirtualizedTranscriptViewProps {
     showConfidence?: boolean;
     /** Completely disable auto-scroll behavior (for meeting details page) */
     disableAutoScroll?: boolean;
+    /** Whether the recording is being transcribed live (false = audio only) */
+    liveTranscription?: boolean;
 
     // Pagination props (infinite scroll)
     hasMore?: boolean;
@@ -119,6 +121,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     enableStreaming = false,
     showConfidence = true,
     disableAutoScroll = false,
+    liveTranscription = true,
     hasMore = false,
     isLoadingMore = false,
     totalCount = 0,
@@ -249,10 +252,14 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                 <div className={`w-3 h-3 rounded-full ${isPaused ? 'bg-orange-500' : 'bg-blue-500 animate-pulse'}`}></div>
                             </div>
                             <p className="text-sm text-gray-600">
-                                {isPaused ? 'Recording paused' : 'Listening for speech...'}
+                                {isPaused ? 'Recording paused' : liveTranscription ? 'Listening for speech...' : 'Recording audio only'}
                             </p>
                             <p className="text-xs mt-1 text-gray-400">
-                                {isPaused ? 'Click resume to continue recording' : 'Speak to see live transcription'}
+                                {isPaused
+                                    ? 'Click resume to continue recording'
+                                    : liveTranscription
+                                        ? 'Speak to see live transcription'
+                                        : 'Live transcription is off. After you stop, open the meeting to transcribe the recording.'}
                             </p>
                         </>
                     ) : (

@@ -6,6 +6,7 @@ import { EmptyStateSummary } from '@/components/EmptyStateSummary';
 import { ModelConfig } from '@/components/ModelSettingsModal';
 import { SummaryGeneratorButtonGroup } from './SummaryGeneratorButtonGroup';
 import { SummaryUpdaterButtonGroup } from './SummaryUpdaterButtonGroup';
+import { TranscribeRecordingPrompt } from './TranscribeRecordingPrompt';
 import Analytics from '@/lib/analytics';
 import { useEffect, useRef, useState, RefObject } from 'react';
 import { toast } from 'sonner';
@@ -27,6 +28,7 @@ interface SummaryPanelProps {
     id: string;
     title: string;
     created_at: string;
+    folder_path?: string | null;
   };
   meetingTitle: string;
   isSummaryDirty: boolean;
@@ -54,6 +56,7 @@ interface SummaryPanelProps {
   onTemplateSelect: (templateId: string, templateName: string) => void;
   isModelConfigLoading?: boolean;
   onOpenModelSettings?: (openFn: () => void) => void;
+  onRefetchTranscripts?: () => Promise<void>;
 }
 
 export function SummaryPanel({
@@ -84,6 +87,7 @@ export function SummaryPanel({
   onTemplateSelect,
   isModelConfigLoading = false,
   onOpenModelSettings,
+  onRefetchTranscripts,
 }: SummaryPanelProps) {
   const [summaryLang, setSummaryLang] = useState<string | null>(null);
   const [summaryLangStorage, setSummaryLangStorage] = useState<SummaryLanguageStorage>('metadata');
@@ -286,6 +290,12 @@ export function SummaryPanel({
             <p className="text-gray-600">Generating AI Summary...</p>
           </div>
         </div>
+      ) : !hasSummary && transcripts.length === 0 && meeting.folder_path ? (
+        <TranscribeRecordingPrompt
+          meetingId={meeting.id}
+          meetingFolderPath={meeting.folder_path}
+          onComplete={onRefetchTranscripts}
+        />
       ) : !hasSummary ? (
         <EmptyStateSummary
           onGenerate={() => onGenerateSummary(customPrompt)}

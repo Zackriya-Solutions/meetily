@@ -249,6 +249,7 @@ export default function PageContent({
               onTemplateSelect={templates.handleTemplateSelection}
               isModelConfigLoading={isModelConfigLoading}
               onOpenModelSettings={handleRegisterModalOpen}
+              onRefetchTranscripts={onRefetchTranscripts}
             />
           }
         />

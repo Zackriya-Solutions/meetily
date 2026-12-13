@@ -9,7 +9,8 @@ import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { usePermissionCheck } from '@/hooks/usePermissionCheck';
 import { ModalType } from '@/hooks/useModalState';
 import { useIsLinux } from '@/hooks/usePlatform';
-import { useMemo } from 'react';
+import { isLiveTranscriptionEnabled } from '@/lib/live-transcription';
+import { useEffect, useMemo, useState } from 'react';
 
 /**
  * TranscriptPanel Component
@@ -36,6 +37,19 @@ export function TranscriptPanel({
   const { isRecording, isPaused } = useRecordingState();
   const { checkPermissions, isChecking, hasSystemAudio, hasMicrophone } = usePermissionCheck();
   const isLinux = useIsLinux();
+
+  // Read when recording starts, like the Rust recording command.
+  const [liveTranscription, setLiveTranscription] = useState(true);
+  useEffect(() => {
+    if (!isRecording) return;
+    let cancelled = false;
+    isLiveTranscriptionEnabled()
+      .then(enabled => {
+        if (!cancelled) setLiveTranscription(enabled);
+      })
+      .catch(error => console.error('Failed to load recording preferences:', error));
+    return () => { cancelled = true; };
+  }, [isRecording]);
 
   // Convert transcripts to segments for virtualized view
   const segments = useMemo(() =>
@@ -113,6 +127,7 @@ export function TranscriptPanel({
               isStopping={isStopping}
               enableStreaming={isRecording}
               showConfidence={true}
+              liveTranscription={liveTranscription}
             />
           </div>
         </div>
