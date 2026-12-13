@@ -30,6 +30,14 @@ pub struct RecordingPreferences {
     #[cfg(target_os = "macos")]
     #[serde(default)]
     pub system_audio_backend: Option<String>,
+    /// Transcribe while recording. When false, only audio is captured and the
+    /// meeting can be transcribed later from its recording.
+    #[serde(default = "default_live_transcription")]
+    pub live_transcription: bool,
+}
+
+fn default_live_transcription() -> bool {
+    true
 }
 
 impl Default for RecordingPreferences {
@@ -45,6 +53,7 @@ impl Default for RecordingPreferences {
             preferred_system_device: None,
             #[cfg(target_os = "macos")]
             system_audio_backend: Some("coreaudio".to_string()),
+            live_transcription: true,
         }
     }
 }
@@ -118,6 +127,12 @@ fn unresolved_start_device(index: usize, id: String, linux: bool) -> Result<Opti
 }
 
 impl RecordingPreferences {
+    /// Live transcription can only be turned off while audio is being saved,
+    /// otherwise the meeting would end up with neither audio nor transcript.
+    pub(super) fn live_transcription_enabled(&self) -> bool {
+        self.live_transcription || !self.auto_save
+    }
+
     pub(super) fn start_device_selection(
         &self,
         mic: Option<String>,
@@ -940,5 +955,23 @@ mod device_preference_tests {
         normalize_device_preferences(&mut prefs, &[AudioDevice::new("BlackHole".into(), DeviceType::Output)]);
         assert_eq!(prefs.preferred_system_device.as_deref(), Some("BlackHole"));
         assert_eq!(prefs.device_selection_version[1], 1);
+    }
+}
+
+#[cfg(test)]
+mod live_transcription_tests {
+    use super::*;
+
+    #[test]
+    fn absent_live_transcription_defaults_on_and_requires_saved_audio_to_turn_off() {
+        let mut value = serde_json::to_value(RecordingPreferences::default()).unwrap();
+        value.as_object_mut().unwrap().remove("live_transcription");
+        let mut prefs: RecordingPreferences = serde_json::from_value(value).unwrap();
+        assert!(prefs.live_transcription);
+
+        prefs.live_transcription = false;
+        assert!(!prefs.live_transcription_enabled());
+        prefs.auto_save = false;
+        assert!(prefs.live_transcription_enabled());
     }
 }
