@@ -10,7 +10,7 @@ import { ParakeetModelManager } from './ParakeetModelManager';
 
 
 export interface TranscriptModelProps {
-    provider: 'localWhisper' | 'parakeet' | 'deepgram' | 'elevenLabs' | 'groq' | 'openai';
+    provider: 'localWhisper' | 'parakeet' | 'fonadalabs' | 'deepgram' | 'elevenLabs' | 'groq' | 'openai';
     model: string;
     apiKey?: string | null;
 }
@@ -27,6 +27,8 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
     const [isApiKeyLocked, setIsApiKeyLocked] = useState<boolean>(true);
     const [isLockButtonVibrating, setIsLockButtonVibrating] = useState<boolean>(false);
     const [uiProvider, setUiProvider] = useState<TranscriptModelProps['provider']>(transcriptModelConfig.provider);
+    const [isSaving, setIsSaving] = useState(false);
+    const [saveMessage, setSaveMessage] = useState<string | null>(null);
 
     // Sync uiProvider when backend config changes (e.g., after model selection or initial load)
     useEffect(() => {
@@ -34,36 +36,62 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
     }, [transcriptModelConfig.provider]);
 
     useEffect(() => {
+        setApiKey(transcriptModelConfig.apiKey || null);
+    }, [transcriptModelConfig.apiKey]);
+
+    useEffect(() => {
         if (transcriptModelConfig.provider === 'localWhisper' || transcriptModelConfig.provider === 'parakeet') {
             setApiKey(null);
         }
     }, [transcriptModelConfig.provider]);
 
-    const fetchApiKey = async (provider: string) => {
+    const fetchApiKey = async (provider: string): Promise<string> => {
         try {
 
             const data = await invoke('api_get_transcript_api_key', { provider }) as string;
 
-            setApiKey(data || '');
+            const key = data || '';
+            setApiKey(key);
+            return key;
         } catch (err) {
             console.error('Error fetching API key:', err);
             setApiKey(null);
+            return '';
         }
     };
     const modelOptions = {
         localWhisper: [], // Model selection handled by ModelManager component
         parakeet: [], // Model selection handled by ParakeetModelManager component
+        fonadalabs: ['kapture_v3_1'],
         deepgram: ['nova-2-phonecall'],
         elevenLabs: ['eleven_multilingual_v2'],
         groq: ['llama-3.3-70b-versatile'],
         openai: ['gpt-4o'],
     };
-    const requiresApiKey = transcriptModelConfig.provider === 'deepgram' || transcriptModelConfig.provider === 'elevenLabs' || transcriptModelConfig.provider === 'openai' || transcriptModelConfig.provider === 'groq';
+    const requiresApiKey = transcriptModelConfig.provider === 'fonadalabs' || transcriptModelConfig.provider === 'deepgram' || transcriptModelConfig.provider === 'elevenLabs' || transcriptModelConfig.provider === 'openai' || transcriptModelConfig.provider === 'groq';
 
     const handleInputClick = () => {
         if (isApiKeyLocked) {
             setIsLockButtonVibrating(true);
             setTimeout(() => setIsLockButtonVibrating(false), 500);
+        }
+    };
+
+    const saveTranscriptSettings = async () => {
+        setIsSaving(true);
+        setSaveMessage(null);
+        try {
+            await invoke('api_save_transcript_config', {
+                provider: transcriptModelConfig.provider,
+                model: transcriptModelConfig.model,
+                apiKey: transcriptModelConfig.apiKey ?? null,
+            });
+            setSaveMessage('Transcription settings saved.');
+        } catch (error) {
+            console.error('Failed to save transcription settings:', error);
+            setSaveMessage('Could not save transcription settings.');
+        } finally {
+            setIsSaving(false);
         }
     };
 
@@ -109,11 +137,17 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                         <div className="flex space-x-2 mx-1">
                             <Select
                                 value={uiProvider}
-                                onValueChange={(value) => {
+                                onValueChange={async (value) => {
                                     const provider = value as TranscriptModelProps['provider'];
                                     setUiProvider(provider);
-                                    if (provider !== 'localWhisper' && provider !== 'parakeet') {
-                                        fetchApiKey(provider);
+                                    if (provider === 'fonadalabs') {
+                                        const savedApiKey = await fetchApiKey(provider);
+                                        setTranscriptModelConfig({
+                                            ...transcriptModelConfig,
+                                            provider,
+                                            model: 'kapture_v3_1',
+                                            apiKey: savedApiKey,
+                                        });
                                     }
                                 }}
                             >
@@ -123,6 +157,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                                 <SelectContent>
                                     <SelectItem value="parakeet">⚡ Parakeet (Recommended - Real-time / Accurate)</SelectItem>
                                     <SelectItem value="localWhisper">🏠 Local Whisper (High Accuracy)</SelectItem>
+                                    <SelectItem value="fonadalabs">FonadaLabs Kapture 3.1 (Cloud)</SelectItem>
                                     {/* <SelectItem value="deepgram">☁️ Deepgram (Backup)</SelectItem>
                                     <SelectItem value="elevenLabs">☁️ ElevenLabs</SelectItem>
                                     <SelectItem value="groq">☁️ Groq</SelectItem>
@@ -184,7 +219,14 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                                     className={`pr-24 focus:ring-1 focus:ring-blue-500 focus:border-blue-500 ${isApiKeyLocked ? 'bg-gray-100 cursor-not-allowed' : ''
                                         }`}
                                     value={apiKey || ''}
-                                    onChange={(e) => setApiKey(e.target.value)}
+                                    onChange={(e) => {
+                                        const value = e.target.value;
+                                        setApiKey(value);
+                                        setTranscriptModelConfig({
+                                            ...transcriptModelConfig,
+                                            apiKey: value,
+                                        });
+                                    }}
                                     disabled={isApiKeyLocked}
                                     onClick={handleInputClick}
                                     placeholder="Enter your API key"
@@ -219,6 +261,23 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                             </div>
                         </div>
                     )}
+                    {transcriptModelConfig.provider === 'fonadalabs' && (
+                        <p className="mx-1 text-xs text-amber-700">
+                            FonadaLabs transcription sends VAD-selected meeting audio to the FonadaLabs cloud API. Speaker diarization is not provided by Kapture 3.1.
+                        </p>
+                    )}
+                    <div className="flex items-center gap-3 mx-1 pt-2">
+                        <Button
+                            type="button"
+                            onClick={saveTranscriptSettings}
+                            disabled={isSaving || (requiresApiKey && !transcriptModelConfig.apiKey?.trim())}
+                        >
+                            {isSaving ? 'Saving…' : 'Save Transcription Settings'}
+                        </Button>
+                        {saveMessage && (
+                            <span className="text-sm text-gray-600">{saveMessage}</span>
+                        )}
+                    </div>
                 </div>
             </div>
         </div >

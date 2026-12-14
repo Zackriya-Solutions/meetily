@@ -127,4 +127,7 @@ pub struct TranscriptSetting {
     #[sqlx(rename = "openaiApiKey")]
     #[serde(rename = "openaiApiKey")]
     pub openai_api_key: Option<String>,
+    #[sqlx(rename = "fonadalabsApiKey")]
+    #[serde(rename = "fonadalabsApiKey")]
+    pub fonadalabs_api_key: Option<String>,
 }
