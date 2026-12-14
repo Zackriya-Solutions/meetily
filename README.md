@@ -155,6 +155,8 @@ To build from source, see [Building on Linux](docs/building_in_linux.md) or [Gen
 
 Transcribe meetings entirely on your device using **Whisper** or **Parakeet** models. No cloud required.
 
+You can also opt in to **FonadaLabs Kapture 3.1** in Settings → Transcription. Add a FonadaLabs API key, save the settings, and choose Auto Detect or a supported language using the Language control. This provider sends speech selected from the meeting audio to the FonadaLabs cloud API for transcription. It does not provide speaker diarization. Continuous audio is divided into uploads of at most 60 seconds. The API key is saved in the local Meetily settings database.
+
 <p align="center">
     <img src="docs/home.png" width="650" style="border-radius: 10px;" alt="Meetily Demo" />
 </p>
@@ -183,7 +185,7 @@ Generate meeting summaries with your choice of AI provider. **Ollama** (local) i
 
 ### 🔒 Privacy-First Design
 
-All data stays on your machine. Transcription models, recordings, and transcripts are stored locally.
+Recordings and transcripts are stored locally. Local transcription providers keep meeting audio on your device. Cloud providers such as FonadaLabs receive selected meeting audio when you opt in to them.
 
 <p align="center">
     <img src="docs/settings.png" width="650" style="border-radius: 10px;" alt="Local Transcription and storage" />

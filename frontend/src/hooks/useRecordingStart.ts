@@ -27,6 +27,7 @@ interface UseRecordingStartReturn {
 
 interface TranscriptConfig {
   provider?: string;
+  apiKey?: string | null;
 }
 
 /**
@@ -82,6 +83,10 @@ export function useRecordingStart(
   const checkTranscriptionModelReady = useCallback(async (): Promise<boolean> => {
     try {
       const provider = await getTranscriptionProvider();
+      if (provider === 'fonadalabs') {
+        const config = await invoke<TranscriptConfig | null>('api_get_transcript_config');
+        return Boolean(config?.apiKey?.trim());
+      }
       const commands = getProviderCommands(provider);
 
       if (commands) {

@@ -73,4 +73,6 @@ For audio changes, start in the relevant subsystem:
 
 Local speech recognition is implemented through the Whisper and Parakeet providers under [audio/transcription/](../frontend/src-tauri/src/audio/transcription/). Whisper model discovery, downloads, loading, and cached context are managed by [whisper_engine.rs](../frontend/src-tauri/src/whisper_engine/whisper_engine.rs).
 
+The opt-in FonadaLabs provider uses the same VAD-selected 16 kHz mono speech path, encodes it as PCM WAV, and sends sequential multipart requests to the Kapture 3.1 cloud API. It divides long segments into 60-second pieces so each upload stays below 25 MiB. The recording output remains local and unchanged. The provider returns transcript text without speaker labels.
+
 Model directories and acceleration behavior depend on application configuration and the compiled backend. Use the current initialization and loading code as the source of truth rather than hardcoding storage paths or assuming runtime GPU fallback. See the [build instructions](BUILDING.md) and [GPU acceleration guide](GPU_ACCELERATION.md) for platform setup.
