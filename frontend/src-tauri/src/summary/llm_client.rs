@@ -238,6 +238,22 @@ impl LLMProvider {
     }
 }
 
+/// OpenRouter's optional app attribution headers, sent on OpenRouter requests
+/// only, so OpenRouter credits the usage to Meetily.
+/// See https://openrouter.ai/docs/app-attribution
+fn openrouter_attribution_headers() -> header::HeaderMap {
+    let mut headers = header::HeaderMap::new();
+    headers.insert(
+        "HTTP-Referer",
+        header::HeaderValue::from_static("https://meetily.ai"),
+    );
+    headers.insert(
+        "X-OpenRouter-Title",
+        header::HeaderValue::from_static("Meetily"),
+    );
+    headers
+}
+
 /// Generates a summary using the specified LLM provider
 ///
 /// # Arguments
@@ -309,7 +325,7 @@ pub(crate) async fn generate_summary(
         ),
         LLMProvider::OpenRouter => (
             "https://openrouter.ai/api/v1/chat/completions".to_string(),
-            header::HeaderMap::new(),
+            openrouter_attribution_headers(),
         ),
         LLMProvider::Ollama => {
             let host = ollama_endpoint
@@ -577,6 +593,14 @@ mod tests {
             .map(|position| position + 4)
             .expect("request should contain complete headers");
         serde_json::from_slice(&request[headers_end..]).expect("request body should be valid JSON")
+    }
+
+    #[test]
+    fn openrouter_attribution_headers_identify_meetily() {
+        let headers = openrouter_attribution_headers();
+        assert_eq!(headers["HTTP-Referer"], "https://meetily.ai");
+        assert_eq!(headers["X-OpenRouter-Title"], "Meetily");
+        assert_eq!(headers.len(), 2);
     }
 
     #[test]
