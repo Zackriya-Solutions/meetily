@@ -124,7 +124,7 @@ const PARAKEET_MODEL_SPECS: &[ModelSpec] = &[
         quantization: QuantizationType::Int8,
         speed: "Ultra Fast (v3)",
         description: "Real time on M4 Max, latest version with int8 quantization",
-        source_base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/676e7dfc730a954fba4463b3c03611ab513fa273",
+        source_base_url: "https://huggingface.co/buckets/zackriya/parakeet-tdt-0.6b-v3-onnx-bucket/resolve",
         artifacts: PARAKEET_V3_ARTIFACTS,
     },
     ModelSpec {
