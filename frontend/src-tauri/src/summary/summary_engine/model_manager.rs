@@ -368,6 +368,8 @@ impl ModelManager {
         let model_def = get_model_by_name(model_name)
             .ok_or_else(|| anyhow!("Unknown model: {}", model_name))?;
 
+        let download_url = crate::hugging_face::download_url(&model_def.download_url)?;
+
         // Add to active downloads
         {
             let mut active = self.active_downloads.write().await;
@@ -451,7 +453,6 @@ impl ModelManager {
             }
         }
 
-        log::info!("Downloading from: {}", model_def.download_url);
         log::info!("Saving to: {}", file_path.display());
 
         // Create models directory if needed
@@ -479,7 +480,7 @@ impl ModelManager {
             .map_err(|e| anyhow!("Failed to create HTTP client: {}", e))?;
 
         // Build request with Range header if resuming
-        let mut request = client.get(&model_def.download_url);
+        let mut request = client.get(download_url);
         if existing_size > 0 {
             log::info!(
                 "Resuming download from byte {} ({:.1} MB)",
