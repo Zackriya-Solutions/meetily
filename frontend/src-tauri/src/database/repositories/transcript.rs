@@ -89,7 +89,8 @@ impl TranscriptsRepository {
             return Ok(Vec::new());
         }
 
-        let search_query = format!("%{}%", query.to_lowercase());
+        let query = query.to_lowercase();
+        let search_query = format!("%{}%", query);
 
         let rows = sqlx::query_as::<_, (String, String, String, String)>(
             "SELECT m.id, m.title, t.transcript, t.timestamp
@@ -104,7 +105,7 @@ impl TranscriptsRepository {
         let results = rows
             .into_iter()
             .map(|(id, title, transcript, timestamp)| {
-                let match_context = Self::get_match_context(&transcript, query);
+                let match_context = Self::get_match_context(&transcript, &query);
                 TranscriptSearchResult {
                     id,
                     title,
@@ -117,15 +118,23 @@ impl TranscriptsRepository {
         Ok(results)
     }
 
-    /// Helper function to extract a snippet of text around the first match of a query.
-    fn get_match_context(transcript: &str, query: &str) -> String {
-        let transcript_lower = transcript.to_lowercase();
-        let query_lower = query.to_lowercase();
+    /// Extract context around the first match of the lowercased search query.
+    fn get_match_context(transcript: &str, query_lower: &str) -> String {
+        const CONTEXT_CHARS: usize = 100;
 
-        match transcript_lower.find(&query_lower) {
+        // Match SQLite's built-in LOWER without changing byte offsets in the transcript.
+        match transcript.to_ascii_lowercase().find(query_lower) {
             Some(match_index) => {
-                let start_index = match_index.saturating_sub(100);
-                let end_index = (match_index + query.len() + 100).min(transcript.len());
+                let match_end = match_index + query_lower.len();
+                let start_index = transcript[..match_index]
+                    .char_indices()
+                    .rev()
+                    .nth(CONTEXT_CHARS - 1)
+                    .map_or(0, |(i, _)| i);
+                let end_index = transcript[match_end..]
+                    .char_indices()
+                    .nth(CONTEXT_CHARS)
+                    .map_or(transcript.len(), |(i, _)| match_end + i);
 
                 let mut context = String::new();
                 if start_index > 0 {
@@ -139,5 +148,46 @@ impl TranscriptsRepository {
             }
             None => transcript.chars().take(200).collect(), // Fallback to the start of the transcript
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TranscriptsRepository;
+
+    #[test]
+    fn search_context_keeps_whole_characters_before_match() {
+        let text = format!("{}결정", "가".repeat(101));
+        assert_eq!(
+            TranscriptsRepository::get_match_context(&text, "결정"),
+            format!("...{}결정", "가".repeat(100))
+        );
+    }
+
+    #[test]
+    fn search_context_keeps_whole_characters_after_match() {
+        let text = format!("기한{}", "나".repeat(101));
+        assert_eq!(
+            TranscriptsRepository::get_match_context(&text, "기한"),
+            format!("기한{}...", "나".repeat(100))
+        );
+    }
+
+    #[test]
+    fn search_context_preserves_offsets_after_dotted_capital_i() {
+        let text = format!("İ{}TODO", "a".repeat(100));
+        assert_eq!(
+            TranscriptsRepository::get_match_context(&text, "todo"),
+            format!("...{}TODO", "a".repeat(100))
+        );
+    }
+
+    #[test]
+    fn search_context_omits_ellipses_when_both_sides_fit_exactly() {
+        let text = format!("{}TODO{}", "가".repeat(100), "📅".repeat(100));
+        assert_eq!(
+            TranscriptsRepository::get_match_context(&text, "todo"),
+            text
+        );
     }
 }
