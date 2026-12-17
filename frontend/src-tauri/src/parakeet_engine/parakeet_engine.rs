@@ -133,7 +133,7 @@ const PARAKEET_MODEL_SPECS: &[ModelSpec] = &[
         quantization: QuantizationType::Int8,
         speed: "Fast (v2)",
         description: "Previous version with int8 quantization, good balance of speed and accuracy",
-        source_base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/0bbb45a3365852604aef28b538a8f066f4ccaa85",
+        source_base_url: "https://huggingface.co/buckets/zackriya/parakeet-tdt-0.6b-v2-onnx-bucket/resolve",
         artifacts: PARAKEET_V2_ARTIFACTS,
     },
 ];
