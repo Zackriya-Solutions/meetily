@@ -635,10 +635,11 @@ impl ParakeetEngine {
         let spec = find_model_spec(model_name)
             .ok_or_else(|| anyhow!("Unsupported Parakeet model: {}", model_name))?;
 
+        let base_url = crate::hugging_face::download_url(spec.source_base_url)?;
         self.download_model_detailed_from_source(
             model_name,
             &model_info.path,
-            spec.source_base_url,
+            &base_url,
             spec.artifacts,
             progress_callback,
         )

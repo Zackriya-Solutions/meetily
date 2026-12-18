@@ -971,7 +971,8 @@ impl WhisperEngine {
             _ => return Err(anyhow!("Unsupported model: {}", model_name)),
         };
 
-        self.download_model_from_url(model_name, model_url, progress_callback).await
+        let url = crate::hugging_face::download_url(model_url)?;
+        self.download_model_from_url(model_name, &url, progress_callback).await
     }
 
     async fn download_model_from_url(
