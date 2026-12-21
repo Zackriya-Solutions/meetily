@@ -1,6 +1,7 @@
 use crate::database::repositories::{
     meeting::MeetingsRepository, setting::SettingsRepository, summary::SummaryProcessesRepository,
 };
+use crate::summary::export::{export_summary_markdown, load_stored_markdown};
 use crate::summary::llm_client::LLMProvider;
 use crate::summary::language_detection::detect_summary_language;
 use crate::summary::metadata::read_detected_summary_language_from_metadata;
@@ -595,6 +596,8 @@ impl SummaryService {
                     }
                 };
 
+                let previous_markdown = load_stored_markdown(&pool, &meeting_id).await;
+                let result_for_export = result_json.clone();
                 match SummaryProcessesRepository::update_process_completed(
                     &pool,
                     &meeting_id,
@@ -606,6 +609,13 @@ impl SummaryService {
                 .await
                 {
                     Ok(true) => {
+                        export_summary_markdown(
+                            &pool,
+                            &meeting_id,
+                            &result_for_export,
+                            previous_markdown.as_deref(),
+                        )
+                        .await;
                         if let Some(name) =
                             extract_meeting_name_from_markdown(&generated.final_markdown)
                                 .filter(|name| !name.is_empty())
