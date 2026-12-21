@@ -10,6 +10,7 @@ use crate::summary::metadata::{
 use crate::summary::language_detection::{
     detect_summary_language, SummaryLanguageDetection,
 };
+use crate::summary::export::{export_summary_markdown, load_stored_markdown};
 use crate::summary::processor::{clean_llm_markdown_detailed, contains_reasoning_marker};
 use crate::summary::service::SummaryService;
 use log::{error as log_error, info as log_info, warn as log_warn};
@@ -109,8 +110,10 @@ pub async fn api_save_meeting_summary<R: Runtime>(
     let pool = state.db_manager.pool();
 
 
+    let previous_markdown = load_stored_markdown(pool, &meeting_id).await;
     match SummaryProcessesRepository::update_meeting_summary(pool, &meeting_id, &summary).await {
         Ok(true) => {
+            export_summary_markdown(pool, &meeting_id, &summary, previous_markdown.as_deref()).await;
             log_info!("Summary saved successfully for meeting_id: {}", meeting_id);
             Ok(serde_json::json!({
                 "message": "Meeting summary saved successfully"
