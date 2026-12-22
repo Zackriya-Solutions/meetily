@@ -41,7 +41,7 @@ for (const result of ['stopped', 'already_stopping', 'not_active']) {
     const postprocess = mock(() => {});
     const initiate = mock(() => {});
     await act(async () => {
-      renderer = create(<RecordingControls isRecording barHeights={[]} onRecordingStop={postprocess}
+      renderer = create(<RecordingControls isRecording onRecordingStop={postprocess}
         onRecordingStart={() => {}} onTranscriptReceived={() => {}}
         isRecordingDisabled={false} isParentProcessing={false} onStopInitiated={initiate} />);
     });
@@ -61,7 +61,7 @@ test('owner completion waits for the native stop and preserves errors', async ()
     releaseStop = undefined;
     const postprocess = mock(() => {});
     await act(async () => {
-      renderer = create(<RecordingControls isRecording barHeights={[]} onRecordingStop={postprocess}
+      renderer = create(<RecordingControls isRecording onRecordingStop={postprocess}
         onRecordingStart={() => {}} onTranscriptReceived={() => {}}
         isRecordingDisabled={false} isParentProcessing={false} />);
     });
@@ -84,7 +84,7 @@ for (const message of [
 ]) {
   test(`Start preserves migration repair guidance: ${message}`, async () => {
     await act(async () => {
-      renderer = create(<RecordingControls isRecording={false} barHeights={[]} onRecordingStop={() => {}}
+      renderer = create(<RecordingControls isRecording={false} onRecordingStop={() => {}}
         onRecordingStart={() => { throw new Error(message); }} onTranscriptReceived={() => {}}
         isRecordingDisabled={false} isParentProcessing={false} />);
     });
@@ -97,7 +97,7 @@ test('global stopping keeps the processing indicator after a losing Stop', async
   outcome = 'already_stopping';
   globalStopping = false;
   const postprocess = mock(() => {});
-  const props = { isRecording: true, barHeights: [], onRecordingStop: postprocess,
+  const props = { isRecording: true, onRecordingStop: postprocess,
     onRecordingStart: () => {}, onTranscriptReceived: () => {},
     isRecordingDisabled: false, isParentProcessing: false };
   await act(async () => { renderer = create(<RecordingControls {...props} />); });

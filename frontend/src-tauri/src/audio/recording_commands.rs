@@ -541,6 +541,10 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
         #[cfg(target_os = "linux")]
         let _ = app_for_error.emit("linux-audio-notice", serde_json::json!({"error": true, "message": error.user_message()}));
     });
+    let app_for_levels = app.clone();
+    manager.set_level_callback(move |levels| {
+        let _ = app_for_levels.emit("recording-audio-level", levels);
+    });
 
     // Start recording with resolved devices (replaces start_recording_with_defaults_and_auto_save call)
     let transcription_receiver = manager
@@ -754,6 +758,10 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         let _ = app_for_error.emit("recording-error", error.user_message());
         #[cfg(target_os = "linux")]
         let _ = app_for_error.emit("linux-audio-notice", serde_json::json!({"error": true, "message": error.user_message()}));
+    });
+    let app_for_levels = app.clone();
+    manager.set_level_callback(move |levels| {
+        let _ = app_for_levels.emit("recording-audio-level", levels);
     });
 
     // Start recording with specified devices and auto_save setting
