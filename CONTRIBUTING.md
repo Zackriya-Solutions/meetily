@@ -151,7 +151,6 @@ Types:
 - [PR template](.github/pull_request_template.md)
 - [Issue forms](.github/ISSUE_TEMPLATE/)
 
-
 ## License
 
 By contributing, you agree that your contributions will be licensed under the project's MIT License.
