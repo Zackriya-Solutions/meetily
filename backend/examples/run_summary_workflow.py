@@ -9,7 +9,7 @@ import logging
 # --- Configuration ---
 DEFAULT_BASE_URL = "http://localhost:5167"
 DEFAULT_MODEL_PROVIDER = "openai"  # Or 'ollama', 'groq', 'openai' etc.
-DEFAULT_MODEL_NAME = "gpt-4o-2024-11-20" # Adjust if needed (example)
+DEFAULT_MODEL_NAME = "gpt-6-luna" # OpenAI's recommended replacement for the deprecated gpt-4o-2024-11-20
 DEFAULT_CHUNK_SIZE = 40000
 DEFAULT_OVERLAP = 1000
 DEFAULT_POLL_INTERVAL_SECONDS = 5  # How often to check the status
