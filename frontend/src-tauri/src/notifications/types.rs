@@ -15,6 +15,7 @@ pub struct Notification {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum NotificationType {
+    RecordingGuard,
     RecordingStarted,
     RecordingStopped,
     RecordingPaused,
@@ -28,6 +29,7 @@ pub enum NotificationType {
 impl NotificationType {
     pub fn log_label(&self) -> &'static str {
         match self {
+            Self::RecordingGuard => "recording_guard",
             Self::RecordingStarted => "recording_started",
             Self::RecordingStopped => "recording_stopped",
             Self::RecordingPaused => "recording_paused",

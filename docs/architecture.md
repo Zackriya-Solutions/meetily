@@ -69,6 +69,14 @@ For audio changes, start in the relevant subsystem:
 - Mixing and speech segmentation: [pipeline.rs](../frontend/src-tauri/src/audio/pipeline.rs) and [vad.rs](../frontend/src-tauri/src/audio/vad.rs).
 - Provider dispatch and transcript emission: [transcription/](../frontend/src-tauri/src/audio/transcription/).
 
+### Automatic stop
+
+Each live recording reads the optional `auto_stop` object in [recording preferences](../frontend/src-tauri/src/audio/recording_preferences.rs) once at startup. It holds `max_duration_enabled`, `max_duration_minutes`, `no_speech_enabled`, `no_speech_minutes` and `speech_sensitivity` (`low`, `normal` or `high`). Both timers default to off. Missing or invalid stored sensitivity falls back to Normal.
+
+[The guard](../frontend/src-tauri/src/audio/recording_guard.rs) measures active time in Rust. It credits quiet time only for processed frames with fresh input from the expected devices. Normal reuses live VAD transitions. Low and High use a separate Silero session on the same resampled frames, with start/end probability thresholds of 0.75/0.55 and 0.30/0.18 respectively. A failure of this extra detector suspends inactivity checks for the session. The maximum duration and transcription continue independently.
+
+[The recording UI](../frontend/src/components/RecordingGuard.tsx) listens for `recording-guard` snapshots and `recording-guard-error` messages. It calls `get_recording_guard` on focus and sends `keep_recording` with the session and warning IDs. Rust rechecks the deadline and session inside the normal stop path. Only the winning stop initiates post-processing. On macOS 14 and later the main WebView uses background throttling so the existing save handler can finish while hidden.
+
 ## Transcription and Model Management
 
 Local speech recognition is implemented through the Whisper and Parakeet providers under [audio/transcription/](../frontend/src-tauri/src/audio/transcription/). Whisper model discovery, downloads, loading, and cached context are managed by [whisper_engine.rs](../frontend/src-tauri/src/whisper_engine/whisper_engine.rs).

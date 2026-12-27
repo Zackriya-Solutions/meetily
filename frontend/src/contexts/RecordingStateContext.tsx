@@ -2,6 +2,7 @@
 
 import React, { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { recordingService } from '@/services/recordingService';
+import { RecordingGuard } from '@/components/RecordingGuard';
 import { toast } from 'sonner';
 import { listen } from '@tauri-apps/api/event';
 import { resolveDeviceLabel } from '@/lib/audioDevices';
@@ -375,6 +376,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
   return (
     <RecordingStateContext.Provider value={contextValue}>
       {children}
+      <RecordingGuard />
     </RecordingStateContext.Provider>
   );
 }

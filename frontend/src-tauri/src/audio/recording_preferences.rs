@@ -13,6 +13,8 @@ use crate::audio::capture::AudioCaptureBackend;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RecordingPreferences {
+    #[serde(default)]
+    pub auto_stop: Option<super::recording_guard::AutoStop>,
     pub save_folder: PathBuf,
     pub auto_save: bool,
     pub file_format: String,
@@ -35,6 +37,7 @@ pub struct RecordingPreferences {
 impl Default for RecordingPreferences {
     fn default() -> Self {
         Self {
+            auto_stop: Some(Default::default()),
             save_folder: get_default_recordings_folder(),
             auto_save: true,
             file_format: "mp4".to_string(),
@@ -282,6 +285,14 @@ pub fn generate_recording_filename(format: &str) -> String {
     format!("recording_{}.{}", timestamp, format)
 }
 
+// A malformed optional timer must not reset the selected devices or folder.
+fn stored_preferences(mut value: serde_json::Value) -> serde_json::Result<RecordingPreferences> {
+    let timers = value.as_object_mut().and_then(|o| o.remove("auto_stop"));
+    let mut prefs: RecordingPreferences = serde_json::from_value(value)?;
+    prefs.auto_stop = Some(timers.map(super::recording_guard::AutoStop::from_store).unwrap_or_default());
+    Ok(prefs)
+}
+
 /// Load recording preferences from store
 pub async fn load_recording_preferences<R: Runtime>(
     app: &AppHandle<R>,
@@ -299,7 +310,7 @@ pub async fn load_recording_preferences<R: Runtime>(
 
     // Try to get the preferences from store
     let mut prefs = if let Some(value) = store.get("preferences") {
-        match serde_json::from_value::<RecordingPreferences>(value.clone()) {
+        match stored_preferences(value.clone()) {
             Ok(mut p) => {
                 info!("Loaded recording preferences from store");
                 // Update macOS backend to current value if needed
@@ -356,7 +367,10 @@ pub async fn save_recording_preferences<R: Runtime>(
 
     let mut normalized = preferences.clone();
     if let Some(value) = store.get("preferences") {
-        if let Ok(saved) = serde_json::from_value::<RecordingPreferences>(value) {
+        if let Ok(saved) = stored_preferences(value) {
+            if normalized.auto_stop.is_none() {
+                normalized.auto_stop = saved.auto_stop;
+            }
             for (index, unchanged) in [
                 saved.preferred_mic_device == normalized.preferred_mic_device,
                 saved.preferred_system_device == normalized.preferred_system_device,
@@ -370,6 +384,7 @@ pub async fn save_recording_preferences<R: Runtime>(
             }
         }
     }
+    normalized.auto_stop.get_or_insert_with(Default::default).validate().map_err(anyhow::Error::msg)?;
     normalize_legacy_preferences(&mut normalized).await;
     let preferences = &normalized;
 
@@ -940,5 +955,29 @@ mod device_preference_tests {
         normalize_device_preferences(&mut prefs, &[AudioDevice::new("BlackHole".into(), DeviceType::Output)]);
         assert_eq!(prefs.preferred_system_device.as_deref(), Some("BlackHole"));
         assert_eq!(prefs.device_selection_version[1], 1);
+    }
+}
+
+#[cfg(test)]
+mod auto_stop_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_and_invalid_timers_preserve_devices_and_folder() {
+        let mut saved = serde_json::json!({
+            "save_folder": "recordings",
+            "preferred_mic_device": "test-microphone",
+            "auto_save": false,
+            "file_format": "mp4"
+        });
+        for timer in [serde_json::Value::Null, serde_json::json!({"max_duration_enabled": true, "max_duration_minutes": 4})] {
+            let prefs = stored_preferences(saved.clone()).unwrap();
+            assert_eq!(prefs.auto_stop, Some(Default::default()));
+            assert_eq!(prefs.save_folder, PathBuf::from("recordings"));
+            assert!(!prefs.auto_save);
+            assert_eq!(prefs.preferred_mic_device.as_deref(), Some("test-microphone"));
+            saved["auto_stop"] = timer;
+        }
+        assert_eq!(stored_preferences(saved).unwrap().auto_stop, Some(Default::default()));
     }
 }

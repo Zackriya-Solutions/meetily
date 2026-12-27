@@ -162,6 +162,8 @@ struct AudioMixerRingBuffer {
     system_buffer: VecDeque<PositionedAudio>,
     window_size_samples: usize,
     max_buffer_size: usize,
+    // Distinguish actual quiet input from a completely padded role.
+    window_inputs: [bool; 2],
     mic_dropped_samples: u64,
     system_dropped_samples: u64,
     #[cfg(target_os = "linux")]
@@ -208,6 +210,7 @@ impl AudioMixerRingBuffer {
             system_buffer: VecDeque::new(),
             window_size_samples,
             max_buffer_size,
+            window_inputs: [false; 2],
             mic_dropped_samples: 0,
             system_dropped_samples: 0,
             #[cfg(target_os = "linux")]
@@ -280,6 +283,8 @@ impl AudioMixerRingBuffer {
         if !flush && ends[0].min(ends[1]) < end && ends[0].max(ends[1]) < end + LINUX_MAX_STREAM_LEAD_SAMPLES {
             return None;
         }
+        self.window_inputs = [&self.mic_buffer, &self.system_buffer]
+            .map(|buffer| buffer.front().is_some_and(|packet| packet.start < end));
         let take = |buffer: &mut VecDeque<PositionedAudio>| {
             let mut samples = vec![0.0; count];
             while let Some(packet) = buffer.front_mut() {
@@ -320,6 +325,7 @@ impl AudioMixerRingBuffer {
             return None;
         }
 
+        self.window_inputs = [!self.mic_buffer.is_empty(), !self.system_buffer.is_empty()];
         // Extract mic window with zero-padding for incomplete buffers
         // Zero-padding (silence) is preferred over last-sample-hold to prevent artifacts
 
@@ -979,6 +985,9 @@ pub struct AudioPipeline {
     transcription_sender: mpsc::UnboundedSender<AudioChunk>,
     state: Arc<RecordingState>,
     vad_processor: ContinuousVadProcessor,
+    // Actual input timestamps, before the ring buffer pads missing roles.
+    last_input: [Option<f64>; 2],
+    last_error_count: u32,
     sample_rate: u32,
     chunk_id_counter: u64,
     last_summary_time: std::time::Instant,
@@ -1036,8 +1045,11 @@ impl AudioPipeline {
         // indefinitely and withheld live transcript emission, so live and batch
         // deliberately diverge. Bounded live segments under continuous speech
         // are tracked in #756.
-        let vad_processor =
+        let mut vad_processor =
             ContinuousVadProcessor::new(sample_rate, VAD_REDEMPTION_TIME_MS)?;
+        if let Some(&mode) = state.speech_sensitivity.get() {
+            vad_processor.configure_timer(mode);
+        }
         info!(
             "VAD-driven pipeline: segments dispatched per speech burst (redemption_time={}ms)",
             VAD_REDEMPTION_TIME_MS
@@ -1055,6 +1067,8 @@ impl AudioPipeline {
             transcription_sender,
             state,
             vad_processor,
+            last_input: [None; 2],
+            last_error_count: 0,
             sample_rate,
             chunk_id_counter: 0,
             last_summary_time: std::time::Instant::now(),
@@ -1095,11 +1109,20 @@ impl AudioPipeline {
                         self.emit_log_summary(false);
                     }
 
+                    let tracking = self.state.speech_sensitivity.get().is_some();
+                    let dropped = (self.ring_buffer.mic_dropped_samples, self.ring_buffer.system_dropped_samples);
+                    if tracking && !chunk.data.is_empty() {
+                        let role = usize::from(chunk.device_type == DeviceType::System);
+                        self.last_input[role] = Some(chunk.timestamp);
+                    }
                     #[cfg(target_os = "linux")]
                     self.ring_buffer.add_samples_at(chunk.device_type, chunk.data,
                         (chunk.timestamp * self.sample_rate as f64).round().max(0.0) as u64);
                     #[cfg(not(target_os = "linux"))]
                     self.ring_buffer.add_samples(chunk.device_type, chunk.data);
+                    if tracking && dropped != (self.ring_buffer.mic_dropped_samples, self.ring_buffer.system_dropped_samples) {
+                        super::recording_guard::record_activity(&self.state, None);
+                    }
                     self.mix_ready(false, chunk.timestamp);
 
                 }
@@ -1138,7 +1161,26 @@ impl AudioPipeline {
         let mixed_with_gain = mixed_clean;
 
         // STEP 3: Send mixed audio for transcription (VAD + Whisper)
-        match self.vad_processor.process_audio(&mixed_with_gain) {
+        let processed = self.vad_processor.process_audio(&mixed_with_gain);
+        if self.state.speech_sensitivity.get().is_some() && self.state.is_active() {
+            let errors = self.state.get_error_count();
+            #[cfg(target_os = "linux")]
+            let clock = self.state.get_active_recording_duration();
+            #[cfg(not(target_os = "linux"))]
+            let clock = self.state.get_recording_duration();
+            let expected = [self.state.get_microphone_device().is_some(), self.state.get_system_device().is_some()];
+            let healthy = errors == self.last_error_count
+                && expected.iter().zip(self.ring_buffer.window_inputs).all(|(&required, present)| !required || present)
+                && clock.is_some_and(|now| super::recording_guard::inputs_fresh(now, expected, self.last_input));
+            self.last_error_count = errors;
+            let activity = if healthy && processed.is_ok() {
+                self.vad_processor.last_activity()
+            } else {
+                None
+            };
+            super::recording_guard::record_activity(&self.state, activity);
+        }
+        match processed {
             Ok(speech_segments) => {
                 for segment in speech_segments {
                     let duration_ms = segment.end_timestamp_ms - segment.start_timestamp_ms;
@@ -1363,6 +1405,19 @@ impl AudioPipelineManager {
 #[cfg(test)]
 mod tests {
     use super::{PipelineLogStats, VadOperation};
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn timer_observes_real_silence_before_padding() {
+        let mut ring = super::AudioMixerRingBuffer::new(48000);
+        for role in [super::DeviceType::Microphone, super::DeviceType::System] {
+            let is_mic = role == super::DeviceType::Microphone;
+            ring.add_samples(role, vec![0.0; 28800]);
+            let (mic, system) = ring.extract_window().unwrap();
+            assert_eq!(mic, system);
+            assert_eq!(ring.window_inputs, [is_mic, !is_mic]);
+        }
+    }
 
     #[test]
     fn logging_pipeline_diagnostics_aggregate_and_reset() {
