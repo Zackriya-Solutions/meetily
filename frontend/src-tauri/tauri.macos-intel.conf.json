@@ -1,0 +1,10 @@
+{
+    "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+    "bundle": {
+        "targets": ["app"],
+        "createUpdaterArtifacts": false,
+        "macOS": {
+            "minimumSystemVersion": "15.0"
+        }
+    }
+}

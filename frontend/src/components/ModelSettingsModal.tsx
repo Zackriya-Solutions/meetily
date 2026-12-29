@@ -76,6 +76,7 @@ interface GroqModel {
 
 // Fallback models for when API fetch fails or no API key provided
 const OPENAI_FALLBACK_MODELS = [
+  'gpt-6-luna',
   'gpt-4o',
   'gpt-4o-mini',
   'gpt-4-turbo',
@@ -95,6 +96,8 @@ const CLAUDE_FALLBACK_MODELS = [
 ];
 
 const GROQ_FALLBACK_MODELS = [
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
   'llama-3.3-70b-versatile',
   'llama-3.1-70b-versatile',
   'mixtral-8x7b-32768',

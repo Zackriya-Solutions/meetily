@@ -3,6 +3,12 @@ import { Info } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { OnboardingContainer } from '../OnboardingContainer';
 import { useOnboarding } from '@/contexts/OnboardingContext';
+import { CloudTranscriptionSettings } from '@/components/CloudTranscriptionSettings';
+import {
+  CLOUD_TRANSCRIPTION_PROVIDERS,
+  CLOUD_TRANSCRIPTION_PROVIDER_IDS,
+  type CloudTranscriptionProviderId,
+} from '@/lib/cloud-transcription';
 import {
   Tooltip,
   TooltipContent,
@@ -11,7 +17,8 @@ import {
 } from "@/components/ui/tooltip";
 
 export function SetupOverviewStep() {
-  const { goNext } = useOnboarding();
+  const { goNext, goToStep, completeOnboarding } = useOnboarding();
+  const [cloudProvider, setCloudProvider] = useState<CloudTranscriptionProviderId | null>(null);
   const [isMac, setIsMac] = useState(false);
 
   useEffect(() => {
@@ -43,10 +50,60 @@ export function SetupOverviewStep() {
     goNext();
   };
 
+  // Cloud setup skips the model downloads: only the macOS permissions are left
+  const handleCloudSaved = async () => {
+    if (isMac) {
+      goToStep(4);
+      return;
+    }
+    await completeOnboarding();
+    window.location.reload();
+  };
+
+  if (cloudProvider) {
+    return (
+      <OnboardingContainer
+        title="Use a Cloud API"
+        description="Transcription and summaries run on the provider's servers with your API key. Nothing to download."
+        step={2}
+        totalSteps={isMac ? 4 : 3}
+      >
+        <div className="mx-auto w-full max-w-md space-y-6">
+          <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="Cloud provider">
+            {CLOUD_TRANSCRIPTION_PROVIDER_IDS.map((id) => (
+              <Button
+                key={id}
+                type="button"
+                role="radio"
+                aria-checked={cloudProvider === id}
+                variant={cloudProvider === id ? 'default' : 'outline'}
+                onClick={() => setCloudProvider(id)}
+              >
+                {CLOUD_TRANSCRIPTION_PROVIDERS[id].name}
+              </Button>
+            ))}
+          </div>
+          <CloudTranscriptionSettings
+            provider={cloudProvider}
+            saveLabel="Continue"
+            onSaved={handleCloudSaved}
+          />
+          <button
+            type="button"
+            onClick={() => setCloudProvider(null)}
+            className="text-sm text-gray-600 hover:underline"
+          >
+            Back to local models
+          </button>
+        </div>
+      </OnboardingContainer>
+    );
+  }
+
   return (
     <OnboardingContainer
       title="Setup Overview"
-      description="Meetily requires that you download the Transcription & Summarization AI models for the software to work."
+      description="Download the Transcription & Summarization AI models to run Meetily on this computer, or use a cloud API with your own key."
       step={2}
       totalSteps={isMac ? 4 : 3}
     >
@@ -95,6 +152,14 @@ export function SetupOverviewStep() {
             className="w-full h-11 bg-gray-900 hover:bg-gray-800 text-white"
           >
             Let's Go
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => setCloudProvider('openai')}
+            className="w-full h-11"
+          >
+            Use a cloud API instead
           </Button>
           <div className="text-center">
             <a

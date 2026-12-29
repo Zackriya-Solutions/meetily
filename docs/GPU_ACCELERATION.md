@@ -7,7 +7,7 @@ Meetily supports GPU acceleration for transcription, which can significantly imp
 Meetily uses the `whisper-rs` library, which supports several GPU acceleration backends:
 
 *   **CUDA:** For NVIDIA GPUs.
-*   **Metal:** For Apple Silicon and modern Intel-based Macs.
+*   **Metal:** For Apple Silicon Macs. Intel Macs use the CPU by default.
 *   **Core ML:** An additional acceleration layer for Apple Silicon.
 *   **Vulkan:** A cross-platform solution for modern AMD and Intel GPUs.
 *   **OpenBLAS:** A CPU-based optimization that can provide a significant speed-up over standard CPU processing.

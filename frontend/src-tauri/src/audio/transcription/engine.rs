@@ -2,6 +2,7 @@
 //
 // TranscriptionEngine enum and model initialization/validation logic.
 
+use super::cloud_provider::{is_cloud_provider, load_cloud_provider};
 use super::provider::TranscriptionProvider;
 use log::{info, warn};
 use std::sync::Arc;
@@ -135,10 +136,14 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>) 
                 }
             }
         }
+        cloud if is_cloud_provider(cloud) => {
+            info!("🔍 Validating cloud transcription settings...");
+            load_cloud_provider(app, cloud, Some(&config.model)).await.map(|_| ())
+        }
         other => {
-            warn!("❌ Unsupported transcription provider for local recording: {}", other);
+            warn!("❌ Unsupported transcription provider: {}", other);
             Err(format!(
-                "Provider '{}' is not supported for local transcription. Please select 'localWhisper' or 'parakeet'.",
+                "Transcription provider '{}' is not supported. Please choose another one in Settings > Transcription.",
                 other
             ))
         }
@@ -211,6 +216,10 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
                     Err("Parakeet engine not initialized. This should not happen after validation.".to_string())
                 }
             }
+        }
+        cloud if is_cloud_provider(cloud) => {
+            let provider = load_cloud_provider(app, cloud, Some(&config.model)).await?;
+            Ok(TranscriptionEngine::Provider(Arc::new(provider)))
         }
         "localWhisper" | _ => {
             info!("🎤 Initializing Whisper transcription engine");

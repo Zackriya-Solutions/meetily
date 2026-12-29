@@ -19,15 +19,15 @@ function commandExists(cmd) {
 function detectGPU() {
   const platform = os.platform();
 
-  // macOS: Metal is always available, check for Apple Silicon for CoreML
+  // macOS: Metal + CoreML on Apple Silicon, CPU on Intel
   if (platform === 'darwin') {
     const arch = os.arch();
     if (arch === 'arm64') {
       console.log('🍎 Apple Silicon detected - using Metal + CoreML');
       return 'coreml'; // CoreML includes Metal
     } else {
-      console.log('🍎 macOS Intel detected - using Metal');
-      return 'metal';
+      console.log('🍎 macOS Intel detected - using CPU-only mode');
+      return null;
     }
   }
 

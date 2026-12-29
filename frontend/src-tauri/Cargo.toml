@@ -20,7 +20,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 #
 # BUILD INSTRUCTIONS:
 # ===================
-# macOS:     cargo build --release              (Metal GPU auto-enabledon)
+# macOS:     cargo build --release              (Apple Silicon: Metal GPU auto-enabled; Intel: CPU)
 #
 # Windows:   cargo build --release              (CPU with OpenBLAS)
 #            cargo build --release --features cuda    (NVIDIA GPU)
@@ -173,9 +173,14 @@ cidre = { git = "https://github.com/yury/cidre", rev = "a9587fa", features = ["a
 dasp = "0.11.0"
 futures-channel = "0.3.31"
 
-# PERFORMANCE: Enable Metal GPU + CoreML acceleration automatically on macOS
-# CoreML provides additional acceleration for Apple Silicon chips
+# PERFORMANCE: Enable Metal GPU + CoreML acceleration automatically on Apple Silicon
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 whisper-rs = { version = "0.13.2", features = ["raw-api", "metal", "coreml"] }
+
+# Intel Macs: CPU build (Accelerate/AVX2). whisper.cpp's Metal kernels target Apple GPUs
+# and CoreML has no Neural Engine to use here.
+[target.'cfg(all(target_os = "macos", not(target_arch = "aarch64")))'.dependencies]
+whisper-rs = { version = "0.13.2", features = ["raw-api"] }
 
 # Windows-specific dependencies
 # Default: CPU-only build (no BLAS)
