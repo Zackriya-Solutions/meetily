@@ -32,7 +32,11 @@ fn detect_and_report_gpu_capabilities() {
 
     match target_os.as_str() {
         "macos" => {
-            println!("cargo:warning=✅ macOS: Metal GPU acceleration ENABLED by default");
+            if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+                println!("cargo:warning=✅ macOS: Metal GPU acceleration ENABLED by default");
+            } else {
+                println!("cargo:warning=ℹ️  macOS Intel: local Whisper runs on the CPU");
+            }
             #[cfg(feature = "coreml")]
             println!("cargo:warning=✅ CoreML acceleration ENABLED");
         }

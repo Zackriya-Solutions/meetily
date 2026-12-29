@@ -1,5 +1,10 @@
 import { useState, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import {
+  CLOUD_TRANSCRIPTION_PROVIDERS,
+  CLOUD_TRANSCRIPTION_PROVIDER_IDS,
+  type CloudTranscriptionProviderId,
+} from '@/lib/cloud-transcription';
 
 export interface RawModelInfo {
   name: string;
@@ -8,10 +13,11 @@ export interface RawModelInfo {
 }
 
 export interface ModelOption {
-  provider: 'whisper' | 'parakeet';
+  provider: 'whisper' | 'parakeet' | CloudTranscriptionProviderId;
   name: string;
   displayName: string;
-  size_mb: number;
+  /** Download size, only for local models */
+  size_mb?: number;
 }
 
 interface TranscriptModelConfig {
@@ -20,7 +26,7 @@ interface TranscriptModelConfig {
 }
 
 /**
- * Custom hook for fetching and managing transcription models (Whisper and Parakeet).
+ * Custom hook for fetching and managing transcription models (Whisper, Parakeet and cloud).
  *
  * This hook centralizes the model fetching logic that was previously duplicated
  * in ImportAudioDialog and RetranscribeDialog components.
@@ -77,6 +83,22 @@ export function useTranscriptionModels(transcriptModelConfig: TranscriptModelCon
       console.error('Failed to fetch Parakeet models:', err);
     }
 
+    // Cloud models are available once their provider has an API key
+    for (const provider of CLOUD_TRANSCRIPTION_PROVIDER_IDS) {
+      try {
+        if (await invoke<boolean>('cloud_transcription_is_configured', { provider })) {
+          const { name, models } = CLOUD_TRANSCRIPTION_PROVIDERS[provider];
+          allModels.push(...models.map((model) => ({
+            provider,
+            name: model,
+            displayName: `☁️ ${name}: ${model}`,
+          })));
+        }
+      } catch (err) {
+        console.error(`Failed to check ${provider} transcription settings:`, err);
+      }
+    }
+
     setAvailableModels(allModels);
 
     // Set default model based on user's saved configuration
@@ -88,7 +110,7 @@ export function useTranscriptionModels(transcriptModelConfig: TranscriptModelCon
     const configuredMatch = allModels.find(
       (m) =>
         (configuredProvider === 'localWhisper' && m.provider === 'whisper' && m.name === configuredModel) ||
-        (configuredProvider === 'parakeet' && m.provider === 'parakeet' && m.name === configuredModel)
+        (configuredProvider === m.provider && m.name === configuredModel)
     );
 
     // Only set default model if user hasn't manually selected one

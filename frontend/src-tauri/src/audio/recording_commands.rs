@@ -1072,6 +1072,9 @@ async fn stop_recording_for_session<R: Runtime>(
                 warn!("⚠️ No Parakeet engine found to unload model");
             }
         }
+        Some(cloud) if transcription::is_cloud_provider(cloud) => {
+            info!("☁️ Cloud transcription used, no local model to unload");
+        }
         _ => {
             // Default to Whisper
             info!("🎤 Unloading Whisper model...");

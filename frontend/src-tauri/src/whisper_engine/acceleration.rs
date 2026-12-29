@@ -17,7 +17,7 @@ impl WhisperCompiledBackend {
             Self::Vulkan
         } else if cfg!(feature = "hipblas") {
             Self::HipBlas
-        } else if cfg!(target_os = "macos") || cfg!(feature = "metal") {
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) || cfg!(feature = "metal") {
             Self::Metal
         } else {
             Self::Cpu
@@ -126,6 +126,12 @@ mod tests {
         assert!(high.flash_attn);
         assert!(ultra.use_gpu);
         assert!(ultra.flash_attn);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "macos", target_arch = "x86_64", not(feature = "metal")))]
+    fn acceleration_intel_mac_defaults_to_cpu_backend() {
+        assert_eq!(WhisperCompiledBackend::current(), WhisperCompiledBackend::Cpu);
     }
 
     #[test]

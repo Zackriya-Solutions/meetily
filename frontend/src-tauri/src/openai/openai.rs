@@ -39,6 +39,7 @@ const CACHE_TTL_SECS: u64 = 300;
 
 /// Fallback models when API fetch fails (matches frontend hardcoded values)
 const FALLBACK_MODELS: &[&str] = &[
+    "gpt-6-luna",
     "gpt-5",
     "gpt-5-mini",
     "gpt-4o",

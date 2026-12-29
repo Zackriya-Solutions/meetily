@@ -846,6 +846,8 @@ pub fn run() {
             api::api_get_transcript_config,
             api::api_save_transcript_config,
             api::api_get_transcript_api_key,
+            audio::transcription::cloud_provider::cloud_transcription_is_configured,
+            audio::transcription::cloud_provider::cloud_transcription_save,
             api::api_delete_meeting,
             api::api_get_meeting,
             api::api_get_meeting_metadata,
@@ -938,6 +940,7 @@ pub fn run() {
             onboarding::save_onboarding_status_cmd,
             onboarding::reset_onboarding_status_cmd,
             onboarding::complete_onboarding,
+            onboarding::complete_onboarding_cloud,
             // System settings commands
             #[cfg(target_os = "macos")]
             utils::open_system_settings,

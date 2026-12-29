@@ -12,6 +12,7 @@ import {
   hasDownloadingModel,
   type ModelWithStatus,
 } from '@/lib/transcription-model-readiness';
+import { isCloudTranscriptionProvider } from '@/lib/cloud-transcription';
 import { toast } from 'sonner';
 
 const TRANSCRIPTION_RUNTIME_START_ERROR_CODE = 'TRANSCRIPTION_RUNTIME_INITIALIZATION_FAILED';
@@ -78,12 +79,15 @@ export function useRecordingStart(
     }
   }, []);
 
-  // Check the selected local transcription provider, not a hardcoded engine.
+  // Check the selected transcription provider, not a hardcoded engine.
   const checkTranscriptionModelReady = useCallback(async (): Promise<boolean> => {
     try {
       const provider = await getTranscriptionProvider();
-      const commands = getProviderCommands(provider);
+      if (isCloudTranscriptionProvider(provider)) {
+        return await invoke<boolean>('cloud_transcription_is_configured', { provider });
+      }
 
+      const commands = getProviderCommands(provider);
       if (commands) {
         await invoke(commands.initialize);
         return await invoke<boolean>(commands.hasAvailableModels);
@@ -137,7 +141,7 @@ export function useRecordingStart(
           Analytics.trackButtonClick('start_recording_blocked_downloading', 'home_page');
         } else {
           toast.error('Transcription model not ready', {
-            description: 'Please download a transcription model before recording.',
+            description: 'Download a transcription model or add a cloud API key before recording.',
             duration: 5000,
           });
           showModal?.('modelSelector', 'Transcription model setup required');
@@ -229,7 +233,7 @@ export function useRecordingStart(
               Analytics.trackButtonClick('start_recording_blocked_downloading', 'sidebar_auto');
             } else {
               toast.error('Transcription model not ready', {
-                description: 'Please download a transcription model before recording.',
+                description: 'Download a transcription model or add a cloud API key before recording.',
                 duration: 5000,
               });
               showModal?.('modelSelector', 'Transcription model setup required');
@@ -328,7 +332,7 @@ export function useRecordingStart(
           Analytics.trackButtonClick('start_recording_blocked_downloading', 'sidebar_direct');
         } else {
           toast.error('Transcription model not ready', {
-            description: 'Please download a transcription model before recording.',
+            description: 'Download a transcription model or add a cloud API key before recording.',
             duration: 5000,
           });
           showModal?.('modelSelector', 'Transcription model setup required');

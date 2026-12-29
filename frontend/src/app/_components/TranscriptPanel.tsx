@@ -10,6 +10,7 @@ import { usePermissionCheck } from '@/hooks/usePermissionCheck';
 import { ModalType } from '@/hooks/useModalState';
 import { useIsLinux } from '@/hooks/usePlatform';
 import { useMemo } from 'react';
+import { isCloudTranscriptionProvider } from '@/lib/cloud-transcription';
 
 /**
  * TranscriptPanel Component
@@ -70,7 +71,7 @@ export function TranscriptPanel({
                     </span>
                   </Button>
                 )}
-                {transcriptModelConfig.provider === "localWhisper" &&
+                {(transcriptModelConfig.provider === "localWhisper" || isCloudTranscriptionProvider(transcriptModelConfig.provider)) &&
                   <Button
                     variant="outline"
                     size="sm"

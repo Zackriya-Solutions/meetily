@@ -21,6 +21,7 @@ use super::audio_processing::create_meeting_folder;
 use super::common::{create_transcript_segments, split_segment_at_silence, write_transcripts_json};
 use super::constants::AUDIO_EXTENSIONS;
 use super::recording_preferences::get_default_recordings_folder;
+use super::transcription::{is_cloud_provider, load_cloud_provider, TranscriptionProvider};
 
 /// Global flag to track if import is in progress
 static IMPORT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
@@ -331,6 +332,7 @@ async fn run_import<R: Runtime>(
 
     // Determine which provider to use (default to whisper)
     let use_parakeet = provider.as_deref() == Some("parakeet");
+    let cloud_provider = provider.as_deref().filter(|p| is_cloud_provider(p));
 
     emit_progress(&app, "copying", 5, "Creating meeting folder...");
 
@@ -509,7 +511,15 @@ async fn run_import<R: Runtime>(
     emit_progress(&app, "transcribing", 30, "Loading transcription engine...");
 
     // Initialize the appropriate engine
-    let whisper_engine = if !use_parakeet && total_segments > 0 {
+    let cloud_engine = match cloud_provider {
+        Some(name) if total_segments > 0 => Some(
+            load_cloud_provider(&app, name, model.as_deref())
+                .await
+                .map_err(|e| anyhow!(e))?,
+        ),
+        _ => None,
+    };
+    let whisper_engine = if !use_parakeet && cloud_provider.is_none() && total_segments > 0 {
         Some(get_or_init_whisper(&app, model.as_deref()).await?)
     } else {
         None
@@ -580,7 +590,13 @@ async fn run_import<R: Runtime>(
         }
 
         // Transcribe
-        let (text, conf) = if use_parakeet {
+        let (text, conf) = if let Some(engine) = &cloud_engine {
+            let result = engine
+                .transcribe(segment.samples.clone(), language.clone())
+                .await
+                .map_err(|e| anyhow!("Cloud transcription failed on segment {}: {}", i, e))?;
+            (result.text, result.confidence.unwrap_or(0.9))
+        } else if use_parakeet {
             let engine = parakeet_engine.as_ref().unwrap();
             let text = engine
                 .transcribe_audio(segment.samples.clone())

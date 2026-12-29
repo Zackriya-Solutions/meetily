@@ -221,9 +221,84 @@ pub async fn complete_onboarding<R: Runtime>(
     Ok(())
 }
 
+/// Pick the summary model for a cloud setup: the first preferred one the account offers,
+/// otherwise the first chat model it lists.
+fn choose_cloud_summary_model(preferred: &[&str], available: &[String]) -> Option<String> {
+    preferred
+        .iter()
+        .find(|name| available.iter().any(|model| model == *name))
+        .map(|name| name.to_string())
+        .or_else(|| available.first().cloned())
+}
+
+/// Finish onboarding without local models: summaries use the same cloud provider and key
+/// that `cloud_transcription_save` stored for transcription.
+#[tauri::command]
+pub async fn complete_onboarding_cloud<R: Runtime>(
+    app: AppHandle<R>,
+    state: tauri::State<'_, AppState>,
+    provider: String,
+) -> Result<(), String> {
+    let pool = state.db_manager.pool();
+    let api_key = SettingsRepository::get_transcript_api_key(pool, &provider)
+        .await
+        .map_err(|e| format!("Failed to read the API key: {}", e))?
+        .filter(|key| !key.trim().is_empty())
+        .ok_or_else(|| "Save an API key before finishing the setup".to_string())?;
+
+    let (preferred, available): (&[&str], Vec<String>) = match provider.as_str() {
+        "openai" => (
+            &["gpt-6-luna", "gpt-4.1-mini", "gpt-4o"],
+            crate::openai::openai::get_openai_models(Some(api_key.clone()))
+                .await?
+                .into_iter()
+                .map(|model| model.id)
+                .collect(),
+        ),
+        "groq" => (
+            &["openai/gpt-oss-120b", "openai/gpt-oss-20b"],
+            crate::groq::groq::get_groq_models(Some(api_key.clone()))
+                .await?
+                .into_iter()
+                .map(|model| model.id)
+                .collect(),
+        ),
+        other => return Err(format!("Unknown cloud provider: {}", other)),
+    };
+    let model = choose_cloud_summary_model(preferred, &available)
+        .ok_or_else(|| format!("No summary model available from {}", provider))?;
+
+    SettingsRepository::save_api_key(pool, &provider, &api_key)
+        .await
+        .map_err(|e| format!("Failed to save the summary API key: {}", e))?;
+    SettingsRepository::save_model_config(pool, &provider, &model, "large-v3", None)
+        .await
+        .map_err(|e| format!("Failed to save the summary model: {}", e))?;
+
+    let mut status = load_onboarding_status(&app)
+        .await
+        .map_err(|e| format!("Failed to load onboarding status: {}", e))?;
+    status.completed = true;
+    status.current_step = 4;
+    save_onboarding_status(&app, &status)
+        .await
+        .map_err(|e| format!("Failed to save completed onboarding status: {}", e))?;
+
+    info!("Onboarding completed with cloud provider {} (summary model {})", provider, model);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_summary_model_prefers_known_models_then_what_is_available() {
+        let available = vec!["model-a".to_string(), "model-b".to_string()];
+        assert_eq!(choose_cloud_summary_model(&["model-b"], &available).as_deref(), Some("model-b"));
+        assert_eq!(choose_cloud_summary_model(&["retired"], &available).as_deref(), Some("model-a"));
+        assert_eq!(choose_cloud_summary_model(&["retired"], &[]), None);
+    }
 
     #[test]
     fn onboarding_status_deserializes_without_selected_summary_model() {

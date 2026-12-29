@@ -1,0 +1,52 @@
+#!/bin/bash
+# Minimal `xcodebuild` stand-in for Macs that only have the Command Line Tools.
+#
+# The `cidre` crate builds a handful of one-file Objective-C static libraries
+# (cidre/pomace/<target>/<target>.m) through `xcodebuild`, which ships only with
+# full Xcode. This script accepts exactly the arguments cidre's build.rs passes
+# and builds the same archives with clang. build-macos-intel.sh puts it on PATH
+# only when no working xcodebuild is available.
+set -euo pipefail
+
+project="" sdk="macosx" arch="$(uname -m)" configuration="Release"
+symroot="" deployment_target="" targets=()
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -project) project="$2"; shift 2 ;;
+    -sdk) sdk="$2"; shift 2 ;;
+    -arch) arch="$2"; shift 2 ;;
+    -configuration) configuration="$2"; shift 2 ;;
+    -target) targets+=("$2"); shift 2 ;;
+    build) shift ;;
+    SYMROOT=*) symroot="${1#SYMROOT=}"; shift ;;
+    MACOSX_DEPLOYMENT_TARGET=*) deployment_target="${1#*=}"; shift ;;
+    *_DEPLOYMENT_TARGET=*) shift ;;
+    *) echo "xcodebuild stand-in: unsupported argument: $1" >&2; exit 64 ;;
+  esac
+done
+
+if [ "$sdk" != "macosx" ] || [ "$(basename "$project")" != "pomace.xcodeproj" ] || [ -z "$symroot" ]; then
+  echo "xcodebuild stand-in: only cidre's pomace project for macOS is supported. Install Xcode for anything else." >&2
+  exit 64
+fi
+
+source_dir="$(dirname "$project")"
+output_dir="$symroot/$configuration"
+object_dir="$symroot/objects/$configuration"
+mkdir -p "$output_dir" "$object_dir"
+
+optimization="-Os"
+[ "$configuration" = "Debug" ] && optimization="-O0"
+
+# Same settings as pomace.xcodeproj. -fmodules also records the frameworks to link.
+flags=(-arch "$arch" -isysroot "$(xcrun --sdk macosx --show-sdk-path)" "$optimization"
+  -std=gnu17 -fobjc-arc -fobjc-weak -fno-common
+  -fmodules "-fmodules-cache-path=$symroot/ModuleCache")
+[ -n "$deployment_target" ] && flags+=("-mmacosx-version-min=$deployment_target")
+
+for target in "${targets[@]}"; do
+  xcrun clang "${flags[@]}" -c "$source_dir/$target/$target.m" -o "$object_dir/$target.o"
+  rm -f "$output_dir/lib$target.a"
+  xcrun libtool -static -o "$output_dir/lib$target.a" "$object_dir/$target.o"
+done

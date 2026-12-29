@@ -79,6 +79,19 @@ Inspect the terminal's Rust logs and the desktop app's developer tools when diag
 The `clean_run.sh` and Windows wrapper scripts are alternative launch paths, but inspect them before use: clean-run scripts can remove frontend dependencies and generated output. After sidecar preparation, prefer the commands above when you do not need a clean rebuild.
 
 
+### Building on an Intel Mac
+
+There is no Intel installer, so build the app on the Mac that will run it. You need macOS 15 or later, the Command Line Tools (`xcode-select --install`), Rust 1.99.1, CMake, Node.js 20 or later and pnpm 9.15.9. Full Xcode is optional.
+
+```bash
+cd frontend
+./build-macos-intel.sh
+```
+
+The script builds `llama-helper`, then `meetily.app` in `target/release/bundle/macos/`. Without Xcode it uses [a small stand-in for `xcodebuild`](../frontend/scripts/macos-clt/xcodebuild) to build the Objective-C helpers of the `cidre` crate.
+
+Local Whisper, Parakeet and Built-in AI run on the CPU on Intel Macs. For live meetings, a cloud provider in **Settings > Transcription** is usually faster.
+
 <details>
 <summary>Linux</summary>
 

@@ -6,6 +6,7 @@ import { listen } from '@tauri-apps/api/event';
 import type { PermissionStatus, OnboardingPermissions } from '@/types/onboarding';
 import { resolveOnboardingSummaryModelStatus } from '@/lib/onboarding-summary-model';
 import type { ParakeetDownloadProgressEvent } from '@/lib/parakeet';
+import { isCloudTranscriptionProvider } from '@/lib/cloud-transcription';
 
 const PARAKEET_MODEL = 'parakeet-tdt-0.6b-v3-int8';
 
@@ -477,6 +478,15 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
       if (saveTimeoutRef.current) {
         clearTimeout(saveTimeoutRef.current);
         saveTimeoutRef.current = undefined;
+      }
+
+      // Cloud setup (saved in the setup step): no local models to download
+      const transcriptConfig = await invoke<{ provider?: string } | null>('api_get_transcript_config');
+      if (isCloudTranscriptionProvider(transcriptConfig?.provider)) {
+        await invoke('complete_onboarding_cloud', { provider: transcriptConfig.provider });
+        setCompleted(true);
+        isCompletingRef.current = false;
+        return;
       }
 
       let modelToSave = selectedSummaryModel;
