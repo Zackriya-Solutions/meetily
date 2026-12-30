@@ -135,10 +135,22 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>) 
                 }
             }
         }
+        "fonadalabs" => {
+            if config
+                .api_key
+                .as_deref()
+                .is_some_and(|key| !key.trim().is_empty())
+            {
+                info!("✅ FonadaLabs credentials are configured");
+                Ok(())
+            } else {
+                Err("FonadaLabs API key is required. Add it in Transcript Settings.".to_string())
+            }
+        }
         other => {
             warn!("❌ Unsupported transcription provider for local recording: {}", other);
             Err(format!(
-                "Provider '{}' is not supported for local transcription. Please select 'localWhisper' or 'parakeet'.",
+                "Provider '{}' is not supported for transcription. Please select localWhisper, parakeet, or fonadalabs.",
                 other
             ))
         }
@@ -212,11 +224,21 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
                 }
             }
         }
-        "localWhisper" | _ => {
+        "fonadalabs" => {
+            let api_key = config
+                .api_key
+                .filter(|key| !key.trim().is_empty())
+                .ok_or_else(|| "FonadaLabs API key is required".to_string())?;
+            let provider = super::FonadaLabsProvider::new(api_key)
+                .map_err(|error| error.to_string())?;
+            Ok(TranscriptionEngine::Provider(Arc::new(provider)))
+        }
+        "localWhisper" => {
             info!("🎤 Initializing Whisper transcription engine");
             let whisper_engine = get_or_init_whisper(app).await?;
             Ok(TranscriptionEngine::Whisper(whisper_engine))
         }
+        other => Err(format!("Unsupported transcription provider: {}", other)),
     }
 }
 

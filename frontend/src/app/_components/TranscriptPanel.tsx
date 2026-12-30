@@ -70,7 +70,8 @@ export function TranscriptPanel({
                     </span>
                   </Button>
                 )}
-                {transcriptModelConfig.provider === "localWhisper" &&
+                {(transcriptModelConfig.provider === "localWhisper" ||
+                  transcriptModelConfig.provider === "fonadalabs") &&
                   <Button
                     variant="outline"
                     size="sm"
