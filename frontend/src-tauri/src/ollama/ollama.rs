@@ -65,6 +65,23 @@ struct OllamaApiModel {
     size: i64,
 }
 
+pub(crate) const DEFAULT_OLLAMA_ENDPOINT: &str = "http://localhost:11434";
+
+/// Resolves the configured Ollama endpoint to a base URL that API paths can be
+/// appended to. Trailing slashes are removed so `http://host:11434/` does not
+/// produce `//api/...` request paths, which Ollama rejects with 404.
+pub(crate) fn ollama_base_url(endpoint: Option<&str>) -> String {
+    let trimmed = endpoint
+        .map(str::trim)
+        .unwrap_or_default()
+        .trim_end_matches('/');
+    if trimmed.is_empty() {
+        DEFAULT_OLLAMA_ENDPOINT.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 // Helper function to check if endpoint is localhost
 fn is_localhost_endpoint(endpoint: Option<&str>) -> bool {
     match endpoint {
@@ -160,7 +177,7 @@ async fn get_models_via_http_with_retry(endpoint: Option<&str>) -> Result<Vec<Ol
 
 async fn get_models_via_http_async(endpoint: Option<&str>) -> Result<Vec<OllamaModel>, String> {
     let client = Client::new();
-    let base_url = endpoint.unwrap_or("http://localhost:11434");
+    let base_url = ollama_base_url(endpoint);
     let url = format!("{}/api/tags", base_url);
 
     let response = client
@@ -279,7 +296,7 @@ pub async fn pull_ollama_model<R: Runtime>(
     }
 
     let client = Client::new();
-    let base_url = endpoint.as_deref().unwrap_or("http://localhost:11434");
+    let base_url = ollama_base_url(endpoint.as_deref());
     let url = format!("{}/api/pull", base_url);
 
     let payload = serde_json::json!({
@@ -438,7 +455,7 @@ pub async fn delete_ollama_model(
     endpoint: Option<String>,
 ) -> Result<(), String> {
     let client = Client::new();
-    let base_url = endpoint.as_deref().unwrap_or("http://localhost:11434");
+    let base_url = ollama_base_url(endpoint.as_deref());
     let url = format!("{}/api/delete", base_url);
 
     let payload = serde_json::json!({
@@ -510,5 +527,37 @@ pub async fn get_ollama_model_context(
             // Return default instead of error for better UX
             Ok(4000)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ollama_base_url_defaults_when_endpoint_is_missing_or_blank() {
+        assert_eq!(ollama_base_url(None), DEFAULT_OLLAMA_ENDPOINT);
+        assert_eq!(ollama_base_url(Some("")), DEFAULT_OLLAMA_ENDPOINT);
+        assert_eq!(ollama_base_url(Some("  ")), DEFAULT_OLLAMA_ENDPOINT);
+    }
+
+    #[test]
+    fn ollama_base_url_strips_trailing_slashes() {
+        assert_eq!(
+            ollama_base_url(Some("http://gpu-box:11434")),
+            "http://gpu-box:11434"
+        );
+        assert_eq!(
+            ollama_base_url(Some("http://gpu-box:11434/")),
+            "http://gpu-box:11434"
+        );
+        assert_eq!(
+            ollama_base_url(Some(" http://gpu-box:11434// ")),
+            "http://gpu-box:11434"
+        );
+        assert_eq!(
+            ollama_base_url(Some("https://proxy.example/ollama/")),
+            "https://proxy.example/ollama"
+        );
     }
 }
