@@ -1,7 +1,8 @@
+use std::ffi::CString;
 use std::io::{self, BufRead, Write};
 use std::num::NonZeroU32;
-use std::path::PathBuf;
-use std::pin::pin;
+use std::path::{Path, PathBuf};
+use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -147,7 +148,14 @@ fn detect_vram_gb() -> f32 {
         }
     }
 
-    /// TODO: Vulkan VRAM detection
+    #[cfg(feature = "vulkan")]
+    {
+        // Vulkan: an NVIDIA card can still be asked through nvidia-smi (other vendors fall back).
+        if let Some(vram) = detect_nvidia_smi_vram() {
+            eprintln!("Vulkan (NVIDIA) VRAM detected: {:.2} GB", vram);
+            return vram;
+        }
+    }
 
     eprintln!("VRAM detection not available, using conservative estimate");
     4.0 // Conservative fallback
@@ -174,6 +182,12 @@ fn detect_metal_vram() -> Option<f32> {
 
 #[cfg(feature = "cuda")]
 fn detect_cuda_vram() -> Option<f32> {
+    detect_nvidia_smi_vram()
+}
+
+/// Free memory of the first NVIDIA GPU, in GB, from nvidia-smi.
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+fn detect_nvidia_smi_vram() -> Option<f32> {
     // Use nvidia-smi to query VRAM
     if let Ok(output) = std::process::Command::new("nvidia-smi")
         .args(&["--query-gpu=memory.free", "--format=csv,noheader,nounits"])
@@ -258,8 +272,72 @@ fn calculate_gpu_layers(
     layers
 }
 
+/// Context parameters for a generation; the fit below sizes memory against these same values.
+fn context_params(context_size: u32) -> Result<LlamaContextParams> {
+    Ok(LlamaContextParams::default()
+        .with_n_ctx(Some(
+            NonZeroU32::new(context_size).context("Invalid ctx size")?,
+        ))
+        .with_n_batch(context_size))
+}
+
+/// GPU memory left free for other programs (Whisper, the desktop) when fitting, in MiB.
+const DEFAULT_FIT_MARGIN_MIB: usize = 1024;
+
+/// Model parameters fitted by llama.cpp to the free memory of the GPU(s), or `None` when this is
+/// not a CUDA/Vulkan build, `LLAMA_N_GPU_LAYERS` overrides the choice, or fitting fails.
+/// The margin can be changed with `LLAMA_FIT_MARGIN_MB`.
+fn fit_model_params(model_path: &Path, context_size: u32) -> Option<Pin<Box<LlamaModelParams>>> {
+    if !cfg!(any(feature = "cuda", feature = "vulkan"))
+        || std::env::var_os("LLAMA_N_GPU_LAYERS").is_some()
+    {
+        return None;
+    }
+    let margin_mib = std::env::var("LLAMA_FIT_MARGIN_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_FIT_MARGIN_MIB);
+    let path = CString::new(model_path.to_string_lossy().as_bytes()).ok()?;
+    let mut cparams = context_params(context_size).ok()?;
+    // SAFETY: plain query of a compile-time constant of the linked llama.cpp.
+    let devices = unsafe { llama_cpp_sys_2::llama_max_devices() };
+    let mut margins = vec![margin_mib * 1024 * 1024; devices.max(1)];
+    let mut params = Box::pin(LlamaModelParams::default());
+    match params.as_mut().fit_params(
+        &path,
+        &mut cparams,
+        &mut margins,
+        context_size, // never shrink the context the caller asked for
+        llama_cpp_sys_2::GGML_LOG_LEVEL_WARN,
+    ) {
+        Ok(_) => {
+            eprintln!(
+                "✅ GPU offload fitted to free memory: {} layers (margin {} MiB)",
+                params.n_gpu_layers(),
+                margin_mib
+            );
+            Some(params)
+        }
+        Err(e) => {
+            eprintln!(
+                "⚠️ Could not fit the model to GPU memory ({}), using the estimate",
+                e
+            );
+            None
+        }
+    }
+}
+
 /// Get default GPU layer count with smart detection
 fn get_default_gpu_layers(model_path: &PathBuf, context_size: u32) -> u32 {
+    // Explicit override, e.g. LLAMA_N_GPU_LAYERS=0 to force CPU or 999 for every layer.
+    if let Some(layers) = std::env::var("LLAMA_N_GPU_LAYERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+    {
+        eprintln!("GPU layers from LLAMA_N_GPU_LAYERS: {}", layers);
+        return layers;
+    }
     let vram = detect_vram_gb();
     // TODO: Use actual model metadata instead of heuristics
     // Heuristic: Estimate total layers based on file size
@@ -326,12 +404,15 @@ impl ModelState {
 
         eprintln!("📥 Loading model: {}", model_path.display());
 
-        // Detect GPU layers
-        let gpu_layers = get_default_gpu_layers(&model_path, context_size);
-
-        // Configure model parameters with GPU offload
-        let model_params = LlamaModelParams::default().with_n_gpu_layers(gpu_layers);
-        let model_params = pin!(model_params);
+        // GPU offload: llama.cpp's own fit (real per-tensor sizes against free GPU memory) when a
+        // GPU build has no explicit override; otherwise, or if fitting fails, the file-size heuristic.
+        let model_params = match fit_model_params(&model_path, context_size) {
+            Some(params) => params,
+            None => {
+                let gpu_layers = get_default_gpu_layers(&model_path, context_size);
+                Box::pin(LlamaModelParams::default().with_n_gpu_layers(gpu_layers))
+            }
+        };
 
         let model = LlamaModel::load_from_file(&self.backend, model_path.clone(), &model_params)
             .with_context(|| format!("unable to load model at {:?}", model_path))?;
@@ -364,11 +445,7 @@ impl ModelState {
             })
             .unwrap_or(2);
 
-        let ctx_params = LlamaContextParams::default()
-            .with_n_ctx(Some(
-                NonZeroU32::new(self.context_size).context("Invalid ctx size")?,
-            ))
-            .with_n_batch(self.context_size)
+        let ctx_params = context_params(self.context_size)?
             .with_n_threads(threads)
             .with_n_threads_batch(threads);
 
