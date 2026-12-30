@@ -149,6 +149,12 @@ Run it with `--help` to see all options.
 
 To build from source, see [Building on Linux](docs/building_in_linux.md) or [General Build Instructions](docs/BUILDING.md).
 
+### Download models through a Hugging Face mirror
+
+To download Whisper, Parakeet, and built-in summary models through a trusted mirror, set `HF_ENDPOINT` before starting Meetily. For example, run `export HF_ENDPOINT=https://mirror.example.org` in Bash or `$env:HF_ENDPOINT = "https://mirror.example.org"` in PowerShell, then launch Meetily from that shell. Replace the example URL with your mirror’s HTTP or HTTPS base URL. Use HTTPS for remote mirrors and omit credentials, query strings, and fragments.
+
+The mirror must serve the same files and revisions as Hugging Face. Leave `HF_ENDPOINT` unset or empty to use Hugging Face directly.
+
 ## Key Features in Action
 
 ### 🎯 Local Transcription
