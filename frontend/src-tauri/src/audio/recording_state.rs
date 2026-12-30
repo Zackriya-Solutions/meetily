@@ -128,6 +128,8 @@ pub struct RecordingState {
     recording_start: Mutex<Option<Instant>>,
     // Pause time tracking
     pause_start: Mutex<Option<Instant>>,
+    pub(super) speech_sensitivity: std::sync::OnceLock<super::recording_guard::SpeechSensitivity>,
+    pub(super) guard: std::sync::OnceLock<Mutex<super::recording_guard::Guard>>,
     total_pause_duration: Mutex<std::time::Duration>,
 }
 
@@ -149,6 +151,8 @@ impl RecordingState {
             stats: Mutex::new(RecordingStats::default()),
             recording_start: Mutex::new(None),
             pause_start: Mutex::new(None),
+            speech_sensitivity: std::sync::OnceLock::new(),
+            guard: std::sync::OnceLock::new(),
             total_pause_duration: Mutex::new(std::time::Duration::ZERO),
         })
     }
@@ -186,6 +190,9 @@ impl RecordingState {
             return Err(anyhow::anyhow!("Recording is already paused"));
         }
 
+        if let Some(guard) = self.guard.get() {
+            guard.lock().unwrap().pause(true);
+        }
         self.is_paused.store(true, Ordering::SeqCst);
         *self.pause_start.lock().unwrap() = Some(Instant::now());
         log::info!("Recording paused");
@@ -208,6 +215,9 @@ impl RecordingState {
         }
 
         self.is_paused.store(false, Ordering::SeqCst);
+        if let Some(guard) = self.guard.get() {
+            guard.lock().unwrap().pause(false);
+        }
         Ok(())
     }
 
@@ -225,10 +235,12 @@ impl RecordingState {
 
     // Device management
     pub fn set_microphone_device(&self, device: Arc<AudioDevice>) {
+        super::recording_guard::record_activity(self, None);
         *self.microphone_device.lock().unwrap() = Some(device);
     }
 
     pub fn set_system_device(&self, device: Arc<AudioDevice>) {
+        super::recording_guard::record_activity(self, None);
         *self.system_device.lock().unwrap() = Some(device);
     }
 
@@ -280,6 +292,9 @@ impl RecordingState {
         let supervisor_managed = false;
 
         let count = if supervisor_managed {
+            // These failures bypass the error counter watched by the mixer.
+            // Invalidate quiet time even if no more audio windows arrive.
+            super::recording_guard::record_activity(self, None);
             // Native recovery and total-loss shutdown belong to the Linux supervisor.
             log::warn!("Supervisor-managed audio error: {:?}", error);
             0
@@ -425,6 +440,8 @@ impl Default for RecordingState {
             stats: Mutex::new(RecordingStats::default()),
             recording_start: Mutex::new(None),
             pause_start: Mutex::new(None),
+            speech_sensitivity: std::sync::OnceLock::new(),
+            guard: std::sync::OnceLock::new(),
             total_pause_duration: Mutex::new(std::time::Duration::ZERO),
         }
     }

@@ -74,7 +74,7 @@ fn recording_live() -> bool {
 /// that lock (e.g. inside a `RECORDING_MANAGER.lock()` scope) — the std Mutex
 /// is non-reentrant and it would self-deadlock. All current callers invoke it
 /// outside any held lock; keep it that way.
-fn session_live(s: &Arc<super::RecordingState>) -> bool {
+pub(super) fn session_live(s: &Arc<super::RecordingState>) -> bool {
     recording_live()
         && RECORDING_MANAGER
             .lock()
@@ -480,7 +480,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     })).map_err(|e| e.to_string())?;
 
     // Load recording preferences to get auto_save AND device preferences
-    let (auto_save, preferred_mic_name, preferred_system_name) =
+    let (auto_save, preferred_mic_name, preferred_system_name, auto_stop) =
         match super::recording_preferences::load_recording_preferences(&app).await {
             Ok(prefs) => {
                 info!("📋 Loaded recording preferences: auto_save={}, preferred_mic={:?}, preferred_system={:?}",
@@ -490,7 +490,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
                     prefs.preferred_system_device.clone(),
                     cfg!(target_os = "linux"),
                 )?;
-                (prefs.auto_save, mic, system)
+                (prefs.auto_save, mic, system, prefs.auto_stop.unwrap_or_default())
             }
             Err(e) => {
                 return Err(format!("Failed to load recording preferences: {}", e));
@@ -527,6 +527,10 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
         )
     });
     manager.set_meeting_name(Some(effective_meeting_name));
+    if auto_stop.no_speech_enabled {
+        manager.get_state().speech_sensitivity.set(auto_stop.speech_sensitivity)
+            .map_err(|_| "Recording timer already configured".to_string())?;
+    }
 
     #[cfg(target_os = "linux")]
     {
@@ -578,12 +582,13 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
 
     // Spawn background device event processor (mic-disconnect fallback).
     if let Some(receiver) = device_event_receiver {
-        spawn_device_event_processor(app.clone(), receiver, session, (preferred_mic_name.is_none(), preferred_system_name.is_none()));
+        spawn_device_event_processor(app.clone(), receiver, session.clone(), (preferred_mic_name.is_none(), preferred_system_name.is_none()));
     }
 
     // Flip recording live + reset per-session flags (speech-detected latch,
     // mic-recovery budget). Shared with the other start path — see helper.
     finalize_recording_start();
+    super::recording_guard::start(app.clone(), session, auto_stop);
     drop(engine_lifecycle_guard);
 
     // Start optimized parallel transcription task and store handle
@@ -711,6 +716,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         .map_err(|e| format!("Failed to load recording preferences: {}", e))?;
     let (mic_device_name, system_device_name) = super::recording_preferences::resolve_start_devices(&prefs, mic_device_name, system_device_name).await?;
     let auto_save = prefs.auto_save;
+    let auto_stop = prefs.auto_stop.unwrap_or_default();
 
     #[cfg(target_os = "linux")]
     let (mic_device, system_device) = resolve_linux_devices_for_start(&app, mic_device_name.as_deref(), system_device_name.as_deref()).await?;
@@ -741,6 +747,10 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         )
     });
     manager.set_meeting_name(Some(effective_meeting_name));
+    if auto_stop.no_speech_enabled {
+        manager.get_state().speech_sensitivity.set(auto_stop.speech_sensitivity)
+            .map_err(|_| "Recording timer already configured".to_string())?;
+    }
 
     #[cfg(target_os = "linux")]
     {
@@ -792,12 +802,13 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
 
     // Spawn background device event processor (mic-disconnect fallback).
     if let Some(receiver) = device_event_receiver {
-        spawn_device_event_processor(app.clone(), receiver, session, (mic_device_name.is_none(), system_device_name.is_none()));
+        spawn_device_event_processor(app.clone(), receiver, session.clone(), (mic_device_name.is_none(), system_device_name.is_none()));
     }
 
     // Flip recording live + reset per-session flags (speech-detected latch,
     // mic-recovery budget). Shared with the other start path — see helper.
     finalize_recording_start();
+    super::recording_guard::start(app.clone(), session, auto_stop);
     drop(engine_lifecycle_guard);
 
     // Start optimized parallel transcription task and store handle
@@ -861,15 +872,19 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
 /// Stop recording with optimized graceful shutdown ensuring NO transcript chunks are lost
 pub async fn stop_recording<R: Runtime>(
     app: AppHandle<R>,
-    args: RecordingArgs,
+    _args: RecordingArgs,
 ) -> Result<StopOutcome, String> {
-    stop_recording_for_session(app, args, None).await
+    stop_recording_for_session(app, None, None).await
 }
 
-async fn stop_recording_for_session<R: Runtime>(
+pub(super) fn current_session() -> Option<Arc<super::RecordingState>> {
+    RECORDING_MANAGER.lock().unwrap().as_ref().map(|m| m.get_state().clone())
+}
+
+pub(super) async fn stop_recording_for_session<R: Runtime>(
     app: AppHandle<R>,
-    _args: RecordingArgs,
     expected_session: Option<&Arc<super::RecordingState>>,
+    reason: Option<super::recording_guard::Reason>,
 ) -> Result<StopOutcome, String> {
     let (manager_for_cleanup, _stopping_guard) = {
         let mut manager = RECORDING_MANAGER.lock().unwrap();
@@ -877,7 +892,8 @@ async fn stop_recording_for_session<R: Runtime>(
             &mut manager,
             &IS_RECORDING_STOPPING,
             IS_RECORDING.load(Ordering::SeqCst),
-            |m| expected_session.map_or(true, |s| Arc::ptr_eq(m.get_state(), s)),
+            |m| expected_session.map_or(true, |s| Arc::ptr_eq(m.get_state(), s))
+                && reason.map_or(true, |r| super::recording_guard::admit(m.get_state(), r)),
         )?;
         // Manual idle Stop still cancels pending Linux startup; stale automatic Stop must not.
         #[cfg(target_os = "linux")]
@@ -1706,7 +1722,7 @@ fn spawn_device_event_processor<R: Runtime>(
                             && !MIC_SWAP_IN_PROGRESS.load(Ordering::SeqCst)
                         {
                             let _ = app.emit("linux-audio-notice", serde_json::json!({"error": true, "message": "Audio capture is unavailable. Stopping and saving this recording."}));
-                            let result = stop_recording_for_session(app.clone(), RecordingArgs { save_path: String::new() }, Some(&session)).await;
+                            let result = stop_recording_for_session(app.clone(), Some(&session), None).await;
                             let result = result.and_then(|outcome| {
                                 if outcome == StopOutcome::Stopped { app.emit("recording-stop-complete", true).map_err(|e| e.to_string()) } else { Ok(()) }
                             });
@@ -1728,6 +1744,7 @@ fn spawn_device_event_processor<R: Runtime>(
 
             match event {
                 DeviceEvent::DeviceDisconnected { ref device_name, ref device_type } => {
+                    super::recording_guard::record_activity(&session, None);
                     info!("[DEVICE_EVENTS] Device disconnected: '{}' ({:?})", device_name, device_type);
                     // The only automatic mid-recording mic change allowed:
                     // when the active microphone dies, fall back to the

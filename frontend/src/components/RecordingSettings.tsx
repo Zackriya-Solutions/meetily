@@ -9,7 +9,11 @@ import { toast } from 'sonner';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { useConfig } from '@/contexts/ConfigContext';
 
+import { AutoStop, defaultAutoStop } from '@/lib/recording-guard';
+import { AutoStopSettings } from './AutoStopSettings';
+
 export interface RecordingPreferences {
+  auto_stop: AutoStop;
   device_selection_version: [number, number];
   save_folder: string;
   auto_save: boolean;
@@ -24,6 +28,7 @@ interface RecordingSettingsProps {
 
 export function RecordingSettings({ onSave }: RecordingSettingsProps) {
   const [preferences, setPreferences] = useState<RecordingPreferences>({
+    auto_stop: defaultAutoStop,
     save_folder: '',
     auto_save: true,
     file_format: 'mp4',
@@ -32,6 +37,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
     preferred_system_device: null
   });
   const [loading, setLoading] = useState(true);
+  const [preferencesVerified, setPreferencesVerified] = useState(false);
   const [saving, setSaving] = useState(false);
   const [showRecordingNotification, setShowRecordingNotification] = useState(true);
   const { isRecording } = useRecordingState();
@@ -43,6 +49,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
       try {
         const prefs = await invoke<RecordingPreferences>('get_recording_preferences');
         setPreferences(prefs);
+        setPreferencesVerified(true);
       } catch (error) {
         console.error('Failed to load recording preferences:', error);
         toast.error('Could not load recording preferences', { description: String(error) });
@@ -138,15 +145,25 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
     }
   };
 
-  const savePreferences = async (prefs: RecordingPreferences) => {
+  const savePreferences = async (prefs: RecordingPreferences, timerChange = false) => {
     setSaving(true);
+    let wrotePreferences = false;
     try {
-      await invoke('set_recording_preferences', { preferences: prefs });
+      // Leave the stored timers intact when editing a device or folder.
+      await invoke('set_recording_preferences', {
+        preferences: timerChange ? prefs : { ...prefs, auto_stop: undefined },
+      });
+      wrotePreferences = true;
       const saved = await invoke<RecordingPreferences>('get_recording_preferences');
+      setPreferencesVerified(true);
       setPreferences(saved);
       setSelectedDevices({ micDevice: saved.preferred_mic_device, systemDevice: saved.preferred_system_device });
       onSave?.(saved);
 
+      if (timerChange) {
+        toast.success('Automatic stop settings saved');
+        return;
+      }
       // Show success toast with device details
       const micDevice = prefs.preferred_mic_device ? cachedDeviceLabel(prefs.preferred_mic_device) : 'Default';
       const systemDevice = prefs.preferred_system_device ? cachedDeviceLabel(prefs.preferred_system_device) : 'Default';
@@ -155,7 +172,21 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
       });
     } catch (error) {
       console.error('Failed to save recording preferences:', error);
-      toast.error("Failed to save device preferences", {
+      if (timerChange) {
+        if (wrotePreferences) {
+          setPreferencesVerified(false);
+          toast.error('Could not verify the saved timer. Reopen settings to check.');
+          return;
+        }
+        try {
+          setPreferences(await invoke<RecordingPreferences>('get_recording_preferences'));
+        } catch {
+          setPreferencesVerified(false);
+          toast.error('Could not verify the saved timer. Reopen settings to check.');
+          return;
+        }
+      }
+      toast.error(timerChange ? 'Could not save the timer' : 'Failed to save device preferences', {
         description: error instanceof Error ? error.message : String(error)
       });
     } finally {
@@ -195,6 +226,13 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
           disabled={saving}
         />
       </div>
+
+      {preferencesVerified ? (
+        <AutoStopSettings value={preferences.auto_stop ?? defaultAutoStop} saving={saving}
+          save={auto_stop => savePreferences({ ...preferences, auto_stop }, true)} />
+      ) : (
+        <p role="alert">Automatic stop settings unavailable. Reopen settings to try again.</p>
+      )}
 
       {/* Folder Location - Only shown when auto_save is enabled */}
       {preferences.auto_save && (

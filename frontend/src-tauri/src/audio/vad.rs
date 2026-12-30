@@ -1,3 +1,4 @@
+use super::recording_guard::SpeechSensitivity;
 use anyhow::{anyhow, Context, Result};
 use silero_rs::{VadConfig, VadSession, VadTransition};
 use log::{debug, info, warn};
@@ -7,6 +8,93 @@ use std::time::Duration;
 /// Silero VAD only operates at 16kHz; input is resampled to this rate, and every
 /// sample count and timestamp inside this module is expressed in it.
 const VAD_SAMPLE_RATE: u32 = 16000;
+
+// Normal reuses the transcription transitions. Silero's process() does not
+// expose probabilities. For other presets use a separate recurrent state on
+// the same frames. forward() keeps no copy of a potentially hours-long utterance.
+enum TimerDetector {
+    Normal,
+    Custom(Box<VadSession>, SpeechGate),
+    Unavailable,
+}
+
+struct SpeechGate {
+    start: f32,
+    end: f32,
+    candidate: u8,
+    quiet: u8,
+    speaking: bool,
+}
+
+impl SpeechGate {
+    fn new(start: f32, end: f32) -> Self {
+        Self {
+            start,
+            end,
+            candidate: 0,
+            quiet: 0,
+            speaking: false,
+        }
+    }
+
+    fn observe(&mut self, probability: f32) -> bool {
+        // 30 ms frames. Match the live detector's ~250 ms confirmation and
+        // 500 ms hangover, with hysteresis between the two thresholds.
+        if self.speaking {
+            self.quiet = if probability < self.end {
+                self.quiet + 1
+            } else {
+                0
+            };
+            if self.quiet >= 17 {
+                self.speaking = false;
+                self.quiet = 0;
+            }
+            return true; // Include the closing frame, as in Normal.
+        }
+        if probability > self.start || (self.candidate > 0 && probability >= self.end) {
+            self.candidate += 1;
+            if self.candidate >= 10 {
+                self.speaking = true;
+                self.candidate = 0;
+            }
+        } else {
+            self.candidate = 0;
+        }
+        self.speaking
+    }
+}
+
+impl TimerDetector {
+    fn new(mode: SpeechSensitivity) -> Result<Self> {
+        let gate = match mode {
+            SpeechSensitivity::Normal => return Ok(Self::Normal),
+            SpeechSensitivity::Low => SpeechGate::new(0.75, 0.55),
+            SpeechSensitivity::High => SpeechGate::new(0.30, 0.18),
+        };
+        let config = VadConfig {
+            sample_rate: VAD_SAMPLE_RATE as usize,
+            ..VadConfig::default()
+        };
+        Ok(Self::Custom(Box::new(VadSession::new(config)?), gate))
+    }
+
+    fn observe(&mut self, frame: Vec<f32>, normal: bool) -> Result<bool> {
+        match self {
+            Self::Normal => Ok(normal),
+            Self::Unavailable => Ok(false), // last_activity returns Unknown.
+            Self::Custom(session, gate) => {
+                let output = session.forward(frame)?;
+                let score = *output
+                    .try_extract_array::<f32>()?
+                    .first()
+                    .context("Missing speech probability")?;
+                anyhow::ensure!((0.0..=1.0).contains(&score), "Invalid speech probability");
+                Ok(gate.observe(score))
+            }
+        }
+    }
+}
 
 /// Represents a complete speech segment detected by VAD
 #[derive(Debug, Clone)]
@@ -27,6 +115,10 @@ pub struct ContinuousVadProcessor {
     current_speech: Vec<f32>,
     in_speech: bool,
     processed_samples: usize,
+    // Per-call summary of complete VAD frames, independent of ASR segmentation.
+    timer: TimerDetector,
+    heard_speech: bool,
+    quiet_samples: usize,
     speech_start_sample: usize,
     last_logged_state: bool,
     large_speech_buffer_warned: bool,
@@ -81,6 +173,9 @@ impl ContinuousVadProcessor {
             current_speech: Vec::new(),
             in_speech: false,
             processed_samples: 0,
+            timer: TimerDetector::Normal,
+            heard_speech: false,
+            quiet_samples: 0,
             speech_start_sample: 0,
             last_logged_state: false,
             large_speech_buffer_warned: false,
@@ -90,6 +185,8 @@ impl ContinuousVadProcessor {
     /// Process incoming audio samples and return any complete speech segments
     /// Handles resampling from input sample rate to 16kHz for VAD processing
     pub fn process_audio(&mut self, samples: &[f32]) -> Result<Vec<SpeechSegment>> {
+        self.heard_speech = false;
+        self.quiet_samples = 0;
         // Resample to 16kHz if needed
         let resampled_audio = if self.sample_rate == 16000 {
             samples.to_vec()
@@ -103,7 +200,7 @@ impl ContinuousVadProcessor {
         // Process complete 30ms chunks (480 samples at 16kHz)
         while self.buffer.len() >= self.chunk_size {
             let chunk: Vec<f32> = self.buffer.drain(..self.chunk_size).collect();
-            self.process_chunk(&chunk)?;
+            self.process_chunk(chunk)?;
 
             // Extract any completed speech segments
             while let Some(segment) = self.speech_segments.pop_front() {
@@ -112,6 +209,25 @@ impl ContinuousVadProcessor {
         }
 
         Ok(completed_segments)
+    }
+
+    pub(super) fn configure_timer(&mut self, mode: SpeechSensitivity) {
+        self.timer = TimerDetector::new(mode).unwrap_or_else(|_| {
+            warn!("Could not initialize speech timer detector, suspending inactivity checks");
+            TimerDetector::Unavailable
+        });
+    }
+
+    pub(super) fn last_activity(&self) -> Option<(bool, Duration)> {
+        if matches!(self.timer, TimerDetector::Unavailable) {
+            return None;
+        }
+        (self.heard_speech || self.quiet_samples > 0).then(|| {
+            (
+                self.heard_speech,
+                Duration::from_secs_f64(self.quiet_samples as f64 / VAD_SAMPLE_RATE as f64),
+            )
+        })
     }
 
     /// Improved resampling from input sample rate to 16kHz with anti-aliasing
@@ -181,7 +297,7 @@ impl ContinuousVadProcessor {
                 padded_chunk.resize(self.chunk_size, 0.0);
             }
 
-            self.process_chunk(&padded_chunk)?;
+            self.process_chunk(padded_chunk)?;
         }
 
         // Force end any ongoing speech
@@ -234,16 +350,18 @@ impl ContinuousVadProcessor {
         Ok(completed_segments)
     }
 
-    fn process_chunk(&mut self, chunk: &[f32]) -> Result<()> {
+    fn process_chunk(&mut self, chunk: Vec<f32>) -> Result<()> {
         let current_speech_size = self.current_speech.len();
         if current_speech_size > 1_000_000 && !self.large_speech_buffer_warned {
             warn!("VAD speech buffer exceeded 1,000,000 samples");
             self.large_speech_buffer_warned = true;
         }
 
-        let transitions = self.session.process(chunk).context("VAD processing failed")?;
+        let transitions = self.session.process(&chunk).context("VAD processing failed")?;
 
-
+        // A start and end can both occur between timer ticks. Also count an
+        // ongoing utterance while the ASR queue still has no finished segment.
+        let normal = self.in_speech || !transitions.is_empty();
         // Handle VAD transitions
         for transition in transitions {
             match transition {
@@ -301,10 +419,22 @@ impl ContinuousVadProcessor {
 
         // Accumulate speech if we're currently in a speech state
         if self.in_speech {
-            self.current_speech.extend_from_slice(chunk);
+            self.current_speech.extend_from_slice(&chunk);
         }
 
-        self.processed_samples += chunk.len();
+        let frame_len = chunk.len();
+        self.processed_samples += frame_len;
+        let speech = self.timer.observe(chunk, normal).unwrap_or_else(|_| {
+            warn!("Speech timer inference failed, suspending inactivity checks");
+            self.timer = TimerDetector::Unavailable;
+            false
+        });
+        if speech {
+            self.heard_speech = true;
+            self.quiet_samples = 0;
+        } else {
+            self.quiet_samples += frame_len;
+        }
         Ok(())
     }
 }
@@ -436,6 +566,101 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timer_sensitivity_requires_sustained_speech_and_releases_after_quiet() {
+        for (mode, scores) in [
+            (SpeechSensitivity::Low, [false, false, true]),
+            (SpeechSensitivity::High, [false, true, true]),
+        ] {
+            let TimerDetector::Custom(_, mut gate) = TimerDetector::new(mode).unwrap() else {
+                panic!("expected an independent timer detector");
+            };
+            for (probability, expected) in [0.12, 0.45, 0.92].into_iter().zip(scores) {
+                for _ in 0..9 {
+                    assert!(!gate.observe(probability));
+                }
+                assert_eq!(gate.observe(probability), expected);
+                for _ in 0..17 {
+                    assert_eq!(gate.observe(0.0), expected);
+                }
+                assert!(!gate.observe(0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn timer_detector_unavailable_never_reports_silence_or_blocks_transcription() {
+        let mut processor = ContinuousVadProcessor::new(16000, 500).unwrap();
+        processor.timer = TimerDetector::Unavailable;
+        processor.process_audio(&[0.0; 480]).unwrap();
+        assert_eq!(processor.last_activity(), None);
+        assert_eq!(processor.processed_samples, 480);
+    }
+
+    #[test]
+    fn timer_presets_preserve_transcription_audio_and_timestamps() {
+        let audio = generate_test_audio_with_speech(13.0, 16000);
+        let run = |mode| {
+            let mut processor = ContinuousVadProcessor::new(16000, 500).unwrap();
+            processor.configure_timer(mode);
+            let mut segments = Vec::new();
+            for window in audio.chunks(9600) {
+                segments.extend(processor.process_audio(window).unwrap());
+                assert!(processor.last_activity().is_some());
+            }
+            segments.extend(processor.flush().unwrap());
+            segments
+        };
+        let baseline = run(SpeechSensitivity::Normal);
+        assert!(!baseline.is_empty());
+        for mode in [SpeechSensitivity::Low, SpeechSensitivity::High] {
+            let segments = run(mode);
+            assert_eq!(segments.len(), baseline.len());
+            for (actual, expected) in segments.iter().zip(&baseline) {
+                assert_eq!(actual.start_timestamp_ms, expected.start_timestamp_ms);
+                assert_eq!(actual.end_timestamp_ms, expected.end_timestamp_ms);
+                assert!(actual.samples == expected.samples);
+            }
+        }
+    }
+
+    #[test]
+    fn timer_activity_ignores_steady_noise_above_minus_50_dbfs() {
+        let mut processor = ContinuousVadProcessor::new(48000, 500).unwrap();
+        let mut seed = 21u32;
+        for _ in 0..10 {
+            let window: Vec<f32> = (0..28800)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed as f32 / u32::MAX as f32 - 0.5) * 0.020
+                })
+                .collect();
+            assert!(window.iter().map(|x| x * x).sum::<f32>() / 28800.0 > 0.00001);
+            assert!(processor.process_audio(&window).unwrap().is_empty());
+            assert_eq!(
+                processor.last_activity(),
+                Some((false, Duration::from_millis(600)))
+            );
+        }
+    }
+
+    #[test]
+    fn timer_activity_counts_real_frames_and_open_speech() {
+        let mut processor = ContinuousVadProcessor::new(16000, 2000).unwrap();
+        processor.process_audio(&[0.0; 479]).unwrap();
+        assert_eq!(processor.last_activity(), None);
+        processor.process_audio(&[0.0; 1]).unwrap();
+        assert_eq!(
+            processor.last_activity(),
+            Some((false, Duration::from_millis(30)))
+        );
+        let audio = generate_late_speech_audio(2.0, 3.0, 16000);
+        let segments = processor.process_audio(&audio).unwrap();
+        assert!(segments.is_empty());
+        assert_eq!(processor.last_activity(), Some((true, Duration::ZERO)));
+        assert_eq!(processor.flush().unwrap().len(), 1);
+    }
 
     /// Generate synthetic speech-like audio with alternating speech/silence
     fn generate_test_audio_with_speech(duration_seconds: f32, sample_rate: u32) -> Vec<f32> {

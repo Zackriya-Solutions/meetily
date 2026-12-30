@@ -203,6 +203,17 @@ Capture microphone and system audio simultaneously with intelligent ducking and 
     <img src="docs/audio.png" width="650" style="border-radius: 10px;" alt="Device selection" />
 </p>
 
+### Automatic recording stop
+
+In **Settings → Recordings → Automatic stop**, enable either timer or both. They are off by default. Changes apply to the next recording, and manual pauses freeze both timers.
+
+- **Maximum recording duration** limits active recording time to 5 minutes through 24 hours. The suggested limit is 2 hours.
+- **No speech detected** stops the recording after 2 minutes through 12 hours without detected speech. The suggested interval is 15 minutes. Speech from the microphone or system audio resets the timer, including background conversations. If an expected input drops out or speech detection becomes unavailable, the timer waits for a new uninterrupted interval.
+
+**Speech sensitivity** affects only the inactivity timer. Start with **Normal** (default). Try **Low** if background sounds keep restarting the timer. It can miss quiet speakers. Use **High** for faint voices. Clear background conversations can reset any preset. Low and High run an extra local speech detector. The recorded audio and transcription settings stay the same.
+
+The first timer to expire stops the recording using the usual save settings. During the last minute, open Meetily to extend the maximum by 30 minutes or restart the inactivity timer. Each action affects only its own timer for the current recording.
+
 ### ⚡ GPU Acceleration
 
 Acceleration depends on the platform and build you use:
