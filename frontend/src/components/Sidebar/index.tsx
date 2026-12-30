@@ -848,7 +848,8 @@ const Sidebar: React.FC = () => {
                   value={editingTitle}
                   onChange={(e) => setEditingTitle(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
+                    // WebKit can end composition before keydown but still report IME key code 229.
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) {
                       handleEditConfirm();
                     } else if (e.key === 'Escape') {
                       handleEditCancel();
