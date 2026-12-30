@@ -275,6 +275,7 @@ impl AudioStream {
                         capture.process_audio_data(&buffer);
                         buffer.clear();
                         frame_count = 0;
+                        tokio::task::consume_budget().await;
                     }
                 }
 
@@ -615,13 +616,18 @@ impl AudioStream {
     /// normal shutdown path must use `stop().await` instead.
     pub fn signal_stop_only(&self) {
         match &self.backend {
+            #[cfg(target_os = "macos")]
+            StreamBackend::CoreAudio { task } => {
+                if let Some(task) = task {
+                    task.abort();
+                }
+            }
             #[cfg(target_os = "linux")]
             StreamBackend::Pulse { should_stop, .. } => {
                 should_stop.store(true, std::sync::atomic::Ordering::Release);
             }
             _ => {
-                // CPAL/CoreAudio backends clean themselves up through their own
-                // Drop implementations; no explicit signal is needed here.
+                // CPAL stops when its stream is dropped.
             }
         }
     }
