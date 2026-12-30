@@ -2,6 +2,29 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Decorative recording-activity equalizer bars (not driven by real audio). */
+@keyframes meetily-eq {
+  0%,
+  100% {
+    height: 8px;
+  }
+  50% {
+    height: 22px;
+  }
+}
+
+.meetily-eq-bar {
+  height: 8px;
+  animation: meetily-eq 0.9s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .meetily-eq-bar {
+    animation: none;
+    height: 14px;
+  }
+}
+
 @keyframes vibrate {
   0% {
     transform: translate(0);
