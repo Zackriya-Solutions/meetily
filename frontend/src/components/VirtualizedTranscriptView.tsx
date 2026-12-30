@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useRef, useReducer, startTransition, useEffect, useState, memo } from "react";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { elementScroll, useVirtualizer } from "@tanstack/react-virtual";
 import { useAutoScroll } from "@/hooks/useAutoScroll";
 import { useTranscriptStreaming } from "@/hooks/useTranscriptStreaming";
 import { ConfidenceIndicator } from "./ConfidenceIndicator";
@@ -9,6 +9,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { RecordingStatusBar } from "./RecordingStatusBar";
 import { motion, AnimatePresence } from "framer-motion";
 import { TranscriptSegmentData } from "@/types";
+import { cn } from "@/lib/utils";
 
 export interface VirtualizedTranscriptViewProps {
     /** Transcript segments to display */
@@ -27,6 +28,8 @@ export interface VirtualizedTranscriptViewProps {
     showConfidence?: boolean;
     /** Completely disable auto-scroll behavior (for meeting details page) */
     disableAutoScroll?: boolean;
+    /** Classes for the content inside the scroll area (e.g. to center it) */
+    contentClassName?: string;
 
     // Pagination props (infinite scroll)
     hasMore?: boolean;
@@ -119,6 +122,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     enableStreaming = false,
     showConfidence = true,
     disableAutoScroll = false,
+    contentClassName,
     hasMore = false,
     isLoadingMore = false,
     totalCount = 0,
@@ -127,11 +131,15 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
 }) => {
     // Create scroll ref first - shared between virtualizer and auto-scroll hook
     const scrollRef = useRef<HTMLDivElement>(null);
+    const contentRef = useRef<HTMLDivElement>(null);
     // Ref for infinite scroll trigger element
     const loadMoreTriggerRef = useRef<HTMLDivElement>(null);
 
     // Force re-render without flushSync (avoids React warning)
     const [, rerender] = useReducer((x: number) => x + 1, 0);
+
+    // Custom hook for auto-scrolling (supports both virtualized and non-virtualized)
+    const isFollowingRef = useAutoScroll({ scrollRef, contentRef, disableAutoScroll });
 
     // Setup virtualizer for efficient rendering of large lists
     const virtualizer = useVirtualizer({
@@ -139,22 +147,15 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
         getScrollElement: () => scrollRef.current,
         estimateSize: () => 60, // Estimated height per segment
         overscan: 10, // Render extra items above/below viewport
+        // Measuring rows shifts the view to keep it steady, which would fight auto-scroll
+        scrollToFn: (offset, options, instance) => {
+            if (!isFollowingRef.current) elementScroll(offset, options, instance);
+        },
         onChange: () => {
             startTransition(() => {
                 rerender();
             });
         },
-    });
-
-    // Custom hook for auto-scrolling (supports both virtualized and non-virtualized)
-    useAutoScroll({
-        scrollRef,
-        segments,
-        isRecording,
-        isPaused,
-        virtualizer,
-        virtualizationThreshold: VIRTUALIZATION_THRESHOLD,
-        disableAutoScroll,
     });
 
     // Streaming text effect hook (typewriter animation for new transcripts)
@@ -224,7 +225,9 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     const useVirtualization = segments.length >= VIRTUALIZATION_THRESHOLD;
 
     return (
-        <div ref={scrollRef} className="flex flex-col h-full overflow-y-auto px-4 py-2">
+        // This must be the element that scrolls: the virtualizer renders the rows visible inside it
+        <div ref={scrollRef} className="h-full overflow-y-auto">
+            <div ref={contentRef} className={cn("px-4 py-2", contentClassName)}>
             {/* Recording Status Bar - Sticky at top, always visible when recording */}
             <AnimatePresence>
                 {isRecording && (
@@ -388,6 +391,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                     )}
                 </>
             )}
+            </div>
             </div>
         </div>
     );
