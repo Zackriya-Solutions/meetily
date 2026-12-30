@@ -7,6 +7,7 @@ import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateCon
 import { recordingService } from '@/services/recordingService';
 import Analytics from '@/lib/analytics';
 import { showRecordingNotification } from '@/lib/recordingNotification';
+import { isLiveTranscriptionEnabled } from '@/lib/live-transcription';
 import {
   getProviderCommands,
   hasDownloadingModel,
@@ -113,7 +114,16 @@ export function useRecordingStart(
   }, [getTranscriptionProvider]);
 
   // The Rust recording command validates the same provider again before capture.
-  const checkModelReady = checkTranscriptionModelReady;
+  // With live transcription off (only allowed while audio is saved), the model is
+  // needed only when the recording is transcribed later.
+  const checkModelReady = useCallback(async (): Promise<boolean> => {
+    try {
+      if (!(await isLiveTranscriptionEnabled())) return true;
+    } catch (error) {
+      console.error('Failed to load recording preferences:', error);
+    }
+    return checkTranscriptionModelReady();
+  }, [checkTranscriptionModelReady]);
 
   // Handle manual recording start (from button click)
   const handleRecordingStart = useCallback(async () => {

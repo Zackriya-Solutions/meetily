@@ -1138,7 +1138,13 @@ impl AudioPipeline {
         let mixed_with_gain = mixed_clean;
 
         // STEP 3: Send mixed audio for transcription (VAD + Whisper)
-        match self.vad_processor.process_audio(&mixed_with_gain) {
+        // A closed channel means nothing will transcribe (e.g. live transcription is off), so skip VAD.
+        let vad_result = if self.transcription_sender.is_closed() {
+            Ok(Vec::new())
+        } else {
+            self.vad_processor.process_audio(&mixed_with_gain)
+        };
+        match vad_result {
             Ok(speech_segments) => {
                 for segment in speech_segments {
                     let duration_ms = segment.end_timestamp_ms - segment.start_timestamp_ms;
@@ -1180,6 +1186,9 @@ impl AudioPipeline {
     fn flush_remaining_audio(&mut self) -> Result<()> {
         #[cfg(target_os = "linux")]
         self.mix_ready(true, 0.0);
+        if self.transcription_sender.is_closed() {
+            return Ok(());
+        }
         match self.vad_processor.flush() {
             Ok(final_segments) => {
                 for segment in final_segments {

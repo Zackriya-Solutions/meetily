@@ -182,6 +182,19 @@ fn map_recording_start_error<R: Runtime>(
     }
 }
 
+/// The transcription model is only required up front when transcribing live;
+/// otherwise the meeting is transcribed later from its recording.
+async fn validate_transcription_for_start<R: Runtime>(
+    app: &AppHandle<R>,
+    live_transcription: bool,
+) -> Result<(), String> {
+    if !live_transcription {
+        info!("Live transcription is off; skipping transcription model validation");
+        return Ok(());
+    }
+    transcription::validate_transcription_model_ready(app).await
+}
+
 // ============================================================================
 // DEVICE RESOLUTION
 // ============================================================================
@@ -456,9 +469,27 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
         ));
     }
 
+    // Load recording preferences to get auto_save, live transcription AND device preferences
+    let (auto_save, live_transcription, preferred_mic_name, preferred_system_name) =
+        match super::recording_preferences::load_recording_preferences(&app).await {
+            Ok(prefs) => {
+                info!("📋 Loaded recording preferences: auto_save={}, preferred_mic={:?}, preferred_system={:?}",
+                      prefs.auto_save, prefs.preferred_mic_device, prefs.preferred_system_device);
+                let (mic, system) = prefs.start_device_selection(
+                    prefs.preferred_mic_device.clone(),
+                    prefs.preferred_system_device.clone(),
+                    cfg!(target_os = "linux"),
+                )?;
+                (prefs.auto_save, prefs.live_transcription_enabled(), mic, system)
+            }
+            Err(e) => {
+                return Err(format!("Failed to load recording preferences: {}", e));
+            }
+        };
+
     // Validate that transcription models are available before starting recording
     info!("🔍 Validating transcription model availability before starting recording...");
-    if let Err(validation_error) = transcription::validate_transcription_model_ready(&app).await {
+    if let Err(validation_error) = validate_transcription_for_start(&app, live_transcription).await {
         error!("Model validation failed: {}", validation_error);
 
         // Emit error event for frontend - actionable: false to show toast instead of modal
@@ -478,24 +509,6 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     app.emit("recording-starting", serde_json::json!({
         "message": "Recording initialization started"
     })).map_err(|e| e.to_string())?;
-
-    // Load recording preferences to get auto_save AND device preferences
-    let (auto_save, preferred_mic_name, preferred_system_name) =
-        match super::recording_preferences::load_recording_preferences(&app).await {
-            Ok(prefs) => {
-                info!("📋 Loaded recording preferences: auto_save={}, preferred_mic={:?}, preferred_system={:?}",
-                      prefs.auto_save, prefs.preferred_mic_device, prefs.preferred_system_device);
-                let (mic, system) = prefs.start_device_selection(
-                    prefs.preferred_mic_device.clone(),
-                    prefs.preferred_system_device.clone(),
-                    cfg!(target_os = "linux"),
-                )?;
-                (prefs.auto_save, mic, system)
-            }
-            Err(e) => {
-                return Err(format!("Failed to load recording preferences: {}", e));
-            }
-        };
 
     #[cfg(target_os = "linux")]
     let (microphone_device, system_device) = resolve_linux_devices_for_start(&app, preferred_mic_name.as_deref(), preferred_system_name.as_deref()).await?;
@@ -586,11 +599,16 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     finalize_recording_start();
     drop(engine_lifecycle_guard);
 
-    // Start optimized parallel transcription task and store handle
-    let task_handle = transcription::start_transcription_task(app.clone(), transcription_receiver);
-    {
+    // Start optimized parallel transcription task and store handle.
+    // With live transcription off, dropping the receiver makes the pipeline skip VAD
+    // while the recording itself continues.
+    if live_transcription {
+        let task_handle = transcription::start_transcription_task(app.clone(), transcription_receiver);
         let mut global_task = TRANSCRIPTION_TASK.lock().unwrap();
         *global_task = Some(task_handle);
+    } else {
+        info!("Live transcription is off; recording audio only");
+        drop(transcription_receiver);
     }
 
     // CRITICAL: Listen for transcript-update events and save to recording manager
@@ -684,9 +702,13 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         ));
     }
 
+    let prefs = super::recording_preferences::load_recording_preferences(&app).await
+        .map_err(|e| format!("Failed to load recording preferences: {}", e))?;
+    let live_transcription = prefs.live_transcription_enabled();
+
     // Validate that transcription models are available before starting recording
     info!("🔍 Validating transcription model availability before starting recording...");
-    if let Err(validation_error) = transcription::validate_transcription_model_ready(&app).await {
+    if let Err(validation_error) = validate_transcription_for_start(&app, live_transcription).await {
         error!("Model validation failed: {}", validation_error);
 
         // Emit error event for frontend - actionable: false to show toast instead of modal
@@ -707,8 +729,6 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         "message": "Recording initialization started"
     })).map_err(|e| e.to_string())?;
 
-    let prefs = super::recording_preferences::load_recording_preferences(&app).await
-        .map_err(|e| format!("Failed to load recording preferences: {}", e))?;
     let (mic_device_name, system_device_name) = super::recording_preferences::resolve_start_devices(&prefs, mic_device_name, system_device_name).await?;
     let auto_save = prefs.auto_save;
 
@@ -800,11 +820,16 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     finalize_recording_start();
     drop(engine_lifecycle_guard);
 
-    // Start optimized parallel transcription task and store handle
-    let task_handle = transcription::start_transcription_task(app.clone(), transcription_receiver);
-    {
+    // Start optimized parallel transcription task and store handle.
+    // With live transcription off, dropping the receiver makes the pipeline skip VAD
+    // while the recording itself continues.
+    if live_transcription {
+        let task_handle = transcription::start_transcription_task(app.clone(), transcription_receiver);
         let mut global_task = TRANSCRIPTION_TASK.lock().unwrap();
         *global_task = Some(task_handle);
+    } else {
+        info!("Live transcription is off; recording audio only");
+        drop(transcription_receiver);
     }
 
     // CRITICAL: Listen for transcript-update events and save to recording manager
@@ -960,6 +985,8 @@ async fn stop_recording_for_session<R: Runtime>(
         let mut global_task = TRANSCRIPTION_TASK.lock().unwrap();
         global_task.take()
     };
+    // Lets the frontend skip waiting for transcripts when only audio was recorded
+    let live_transcription = transcription_task.is_some();
 
     if let Some(task_handle) = transcription_task {
         info!("⏳ Waiting for ALL transcription chunks to be processed (no timeout - preserving every chunk)");
@@ -1285,7 +1312,8 @@ async fn stop_recording_for_session<R: Runtime>(
         serde_json::json!({
             "message": "Recording stopped - frontend will save after all transcripts received",
             "folder_path": folder_path_str,
-            "meeting_name": meeting_name_str
+            "meeting_name": meeting_name_str,
+            "live_transcription": live_transcription
         }),
     )
     .map_err(|e| e.to_string())?;
