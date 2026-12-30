@@ -5,6 +5,7 @@
 # dependencies
 /node_modules
 **/models
+!vendor/silero-rs/models
 /.pnp
 .pnp.*
 .yarn/*

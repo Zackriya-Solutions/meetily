@@ -189,22 +189,39 @@ fn split_startup_logger<R: Runtime>(
 }
 static RECORDING_FLAG: AtomicBool = AtomicBool::new(false);
 
-#[cfg(target_os = "windows")]
-static ONNX_RUNTIME_INIT_ERROR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// The process's ONNX Runtime environment; ort allows one per process and
+/// every session is built from it. Windows sets it at startup from the
+/// bundled onnxruntime.dll; other platforms build it on first use.
+static ONNX_ENVIRONMENT: std::sync::OnceLock<Result<ort::environment::Environment, String>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn onnx_environment() -> anyhow::Result<&'static ort::environment::Environment> {
+    ONNX_ENVIRONMENT
+        .get_or_init(|| {
+            #[cfg(target_os = "windows")]
+            {
+                Err("ONNX Runtime was not initialized at startup".to_string())
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                ort::init()
+                    .with_telemetry(false)
+                    .build()
+                    .map_err(|error| format!("Failed to initialize ONNX Runtime: {error}"))
+            }
+        })
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("{error}"))
+}
 
 pub(crate) fn ensure_onnx_runtime_available() -> anyhow::Result<()> {
-    #[cfg(target_os = "windows")]
-    if let Some(error) = ONNX_RUNTIME_INIT_ERROR.get() {
-        anyhow::bail!("{error}");
-    }
-
-    Ok(())
+    onnx_environment().map(|_| ())
 }
 
 #[cfg(target_os = "windows")]
-fn catch_onnx_runtime_init<F, E>(init: F) -> Result<(), String>
+fn catch_onnx_runtime_init<T, F, E>(init: F) -> Result<T, String>
 where
-    F: FnOnce() -> Result<(), E>,
+    F: FnOnce() -> Result<T, E>,
     E: std::fmt::Display,
 {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(init)) {
@@ -223,7 +240,7 @@ where
 #[cfg(target_os = "windows")]
 fn record_onnx_runtime_failure(error: String) {
     log::error!("{error}");
-    let _ = ONNX_RUNTIME_INIT_ERROR.set(error);
+    let _ = ONNX_ENVIRONMENT.set(Err(error));
 }
 
 #[cfg(all(test, target_os = "windows"))]
@@ -604,14 +621,18 @@ pub fn run() {
                 Ok(runtime_path) => {
                     match catch_onnx_runtime_init(|| {
                         ort::init_from(runtime_path.to_string_lossy().into_owned())
+                            .map_err(|error| error.to_string())?
                             .with_telemetry(false)
-                            .commit()
-                            .map(|_| ())
+                            .build()
+                            .map_err(|error| error.to_string())
                     }) {
-                        Ok(()) => log::info!(
-                            "Initialized bundled ONNX Runtime from {}",
-                            runtime_path.display()
-                        ),
+                        Ok(environment) => {
+                            let _ = ONNX_ENVIRONMENT.set(Ok(environment));
+                            log::info!(
+                                "Initialized bundled ONNX Runtime from {}",
+                                runtime_path.display()
+                            )
+                        }
                         Err(error) => record_onnx_runtime_failure(format!(
                             "Failed to initialize bundled ONNX Runtime from {}: {}",
                             runtime_path.display(),

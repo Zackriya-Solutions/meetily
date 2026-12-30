@@ -1,8 +1,8 @@
 use ndarray::{Array, Array1, Array2, Array3, ArrayD, ArrayViewD, IxDyn};
 use once_cell::sync::Lazy;
-use ort::execution_providers::CPUExecutionProvider;
+use ort::ep::CPU as CPUExecutionProvider;
 use ort::inputs;
-use ort::session::builder::GraphOptimizationLevel;
+use ort::session::builder::{AutoDevicePolicy, GraphOptimizationLevel};
 use ort::session::Session;
 use ort::value::TensorRef;
 use regex::Regex;
@@ -91,9 +91,6 @@ impl ParakeetModel {
         intra_threads: Option<usize>,
         try_quantized: bool,
     ) -> Result<Session, ParakeetError> {
-        crate::ensure_onnx_runtime_available()
-            .map_err(|error| ParakeetError::RuntimeUnavailable(error.to_string()))?;
-
         let providers = vec![CPUExecutionProvider::default().build()];
 
         // Try quantized version first if requested, fallback to regular version
@@ -117,25 +114,33 @@ impl ParakeetModel {
             regular_name
         };
 
-        let mut builder = Session::builder()?
-            .with_optimization_level(GraphOptimizationLevel::Level3)?
-            .with_execution_providers(providers)?
-            .with_parallel_execution(true)?;
+        let environment = crate::onnx_environment()
+            .map_err(|error| ParakeetError::RuntimeUnavailable(error.to_string()))?;
+        let build = || -> ort::Result<Session> {
+            let mut builder = Session::builder(environment)?
+                // ort rc.15 defaults new sessions to a "max efficiency" device policy, which
+                // picks CoreML on macOS; keep inference on CPU as before.
+                .with_auto_device(AutoDevicePolicy::PreferCPU)?
+                .with_optimization_level(GraphOptimizationLevel::Level3)?
+                .with_execution_providers(providers)?
+                .with_parallel_execution(true)?;
 
-        if let Some(threads) = intra_threads {
-            builder = builder
-                .with_intra_threads(threads)?
-                .with_inter_threads(threads)?;
-        }
+            if let Some(threads) = intra_threads {
+                builder = builder
+                    .with_intra_threads(threads)?
+                    .with_inter_threads(threads)?;
+            }
 
-        let session = builder.commit_from_file(model_dir.as_ref().join(&model_filename))?;
+            Ok(builder.commit_from_file(model_dir.as_ref().join(&model_filename))?)
+        };
+        let session = build()?;
 
-        for input in &session.inputs {
+        for input in session.inputs() {
             log::info!(
                 "Parakeet Model '{}' input: name={}, type={:?}",
                 model_filename,
-                input.name,
-                input.input_type
+                input.name(),
+                input.dtype()
             );
         }
 
@@ -230,21 +235,21 @@ impl ParakeetModel {
 
     pub fn create_decoder_state(&self) -> Result<DecoderState, ParakeetError> {
         // Get input shapes from decoder model
-        let inputs = &self.decoder_joint.inputs;
+        let inputs = self.decoder_joint.inputs();
 
         let state1_shape = inputs
             .iter()
-            .find(|input| input.name == "input_states_1")
+            .find(|input| input.name() == "input_states_1")
             .ok_or_else(|| ParakeetError::InputNotFound("input_states_1".to_string()))?
-            .input_type
+            .dtype()
             .tensor_shape()
             .ok_or_else(|| ParakeetError::TensorShape("input_states_1".to_string()))?;
 
         let state2_shape = inputs
             .iter()
-            .find(|input| input.name == "input_states_2")
+            .find(|input| input.name() == "input_states_2")
             .ok_or_else(|| ParakeetError::InputNotFound("input_states_2".to_string()))?
-            .input_type
+            .dtype()
             .tensor_shape()
             .ok_or_else(|| ParakeetError::TensorShape("input_states_2".to_string()))?;
 
