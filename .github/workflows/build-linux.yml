@@ -243,7 +243,7 @@ jobs:
           echo "Build artifacts:"
           find target/x86_64-unknown-linux-gnu/${{ steps.build-profile.outputs.profile }}/bundle -type f
 
-      - name: Remove libwayland-client.so from AppImage
+      - name: Post-process Linux AppImage
         if: contains(steps.build-profile.outputs.args, 'appimage')
         run: |
           # Find the AppImage file
@@ -265,6 +265,7 @@ jobs:
             # Remove libwayland-client.so files
             echo "Removing libwayland-client.so files..."
             find squashfs-root -name "libwayland-client.so*" -type f -delete
+            bash "$GITHUB_WORKSPACE/.github/privatize-appimage-libsystemd.sh" squashfs-root
 
             # List what was removed for verification
             echo "Files remaining in lib directories:"
@@ -286,7 +287,7 @@ jobs:
             # Clean up
             rm -rf squashfs-root appimagetool-x86_64.AppImage runtime-x86_64
 
-            echo "libwayland-client.so removed from AppImage successfully"
+            echo "AppImage processed successfully"
           else
             echo "No AppImage found to process"
           fi
