@@ -192,46 +192,14 @@ pub fn get_windows_device(audio_device: &AudioDevice) -> Result<(cpal::Device, c
                     if name == base_name || name.contains(base_name) {
                         // info!("Found matching output device: {}", name);
 
-                        // For output devices, we want to use them in loopback mode
-                        if let Ok(supported_configs) = device.supported_output_configs() {
-                            let configs: Vec<_> = supported_configs.collect();
-                            if configs.is_empty() {
-                                warn!("No supported output configurations found for device: {}", name);
-                            } else {
-                                // info!("Found {} supported output configurations", configs.len());
-
-                                // Try to find a config that supports f32 format with 2 channels (stereo)
-                                for config in &configs {
-                                    if config.sample_format() == cpal::SampleFormat::F32 && config.channels() == 2 {
-                                        let config = config.with_max_sample_rate();
-                                        info!("Using stereo F32 output config: {:?}", config);
-                                        return Ok((device, config));
-                                    }
-                                }
-
-                                // Then try any F32 format
-                                for config in &configs {
-                                    if config.sample_format() == cpal::SampleFormat::F32 {
-                                        let config = config.with_max_sample_rate();
-                                        // info!("Using F32 output config: {:?}", config);
-                                        return Ok((device, config));
-                                    }
-                                }
-
-                                // Finally, use the first available config
-                                let config = configs[0].with_max_sample_rate();
-                                // info!("Using fallback output config: {:?}", config);
-                                return Ok((device, config));
-                            }
-                        } else {
-                            warn!("Could not enumerate supported configurations for device: {}", name);
-                        }
-
-                        // If we couldn't get supported configs, try default
-                        if let Ok(default_config) = device.default_output_config() {
-                            // info!("Using default output config: {:?}", default_config);
-                            return Ok((device, default_config));
-                        }
+                        // WASAPI loopback captures the shared mix of a render endpoint.
+                        // Playback format enumeration is not a guarantee of loopback
+                        // capture support (especially with automatic conversion).
+                        let config = device.default_output_config().map_err(|e| {
+                            anyhow!("Failed to get WASAPI loopback mix format for {}: {}", name, e)
+                        })?;
+                        info!("Using WASAPI loopback mix format: {:?}", config);
+                        return Ok((device, config));
                     }
                 }
             }
@@ -241,13 +209,11 @@ pub fn get_windows_device(audio_device: &AudioDevice) -> Result<(cpal::Device, c
             if let Some(default_device) = wasapi_host.default_output_device() {
                 if let Ok(name) = default_device.name() {
                     info!("Using default output device: {}", name);
-                    if let Ok(config) = default_device.default_output_config() {
-                        return Ok((default_device, config));
-                    } else if let Ok(supported_configs) = default_device.supported_output_configs() {
-                        if let Some(config) = supported_configs.into_iter().next() {
-                            return Ok((default_device, config.with_max_sample_rate()));
-                        }
-                    }
+                    let config = default_device.default_output_config().map_err(|e| {
+                        anyhow!("Failed to get WASAPI loopback mix format for {}: {}", name, e)
+                    })?;
+                    info!("Using WASAPI loopback mix format: {:?}", config);
+                    return Ok((default_device, config));
                 }
             }
         }
