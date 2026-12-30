@@ -51,12 +51,12 @@ export function getStatusColor(status: BuiltInModelStatus): string {
 
 export function getStatusLabel(status: BuiltInModelStatus): string {
   switch (status.type) {
-    case 'available': return 'Available';
-    case 'downloading': return `Downloading ${status.progress}%`;
-    case 'not_downloaded': return 'Not Downloaded';
-    case 'corrupted': return 'Corrupted';
+    case 'available': return 'Disponible';
+    case 'downloading': return `S'està baixant ${status.progress}%`;
+    case 'not_downloaded': return 'No baixat';
+    case 'corrupted': return 'Corromput';
     case 'error': return 'Error';
-    default: return 'Unknown';
+    default: return 'Desconegut';
   }
 }
 

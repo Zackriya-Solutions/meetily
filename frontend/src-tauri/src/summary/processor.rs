@@ -172,6 +172,7 @@ pub(crate) fn language_name_from_code(code: &str) -> Option<&'static str> {
         "zh" => Some("Chinese"),
         "de" => Some("German"),
         "es" => Some("Spanish"),
+        "ca" => Some("Catalan"),
         "ru" => Some("Russian"),
         "ko" => Some("Korean"),
         "fr" => Some("French"),
@@ -820,6 +821,13 @@ mod tests {
     #[test]
     fn valid_cache_french_target_returns_cache() {
         assert_eq!(resolve_cached_english(Some("body"), Some("fr")), Some("body"));
+    }
+
+    #[test]
+    fn valid_cache_catalan_target_returns_cache() {
+        assert_eq!(language_name_from_code("ca"), Some("Catalan"));
+        assert_eq!(language_name_from_code("ca-ES"), Some("Catalan"));
+        assert_eq!(resolve_cached_english(Some("body"), Some("ca")), Some("body"));
     }
 
     #[test]

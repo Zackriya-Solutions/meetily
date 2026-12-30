@@ -61,7 +61,7 @@ export function HomebrewDatabaseDetector({ onImportSuccess, onDecline }: Homebre
         legacyDbPath: detectedPath,
       });
 
-      toast.success('Database imported successfully! Reloading...');
+      toast.success("Base de dades importada. S'està tornant a carregar…");
 
       // Wait 1 second for user to see success, then reload window to refresh all data
       setTimeout(() => {
@@ -69,7 +69,7 @@ export function HomebrewDatabaseDetector({ onImportSuccess, onDecline }: Homebre
       }, 1000);
     } catch (error) {
       console.error('Error importing database:', error);
-      toast.error(`Import failed: ${error}`);
+      toast.error(`La importació ha fallat: ${error}`);
       setIsImporting(false);
     }
   };
@@ -97,7 +97,7 @@ export function HomebrewDatabaseDetector({ onImportSuccess, onDecline }: Homebre
           <div className="flex items-center gap-2 mb-1">
             <AlertCircle className="h-4 w-4 text-blue-600" />
             <h3 className="text-sm font-semibold text-blue-900">
-              Previous Meetily Installation Detected!
+              S'ha detectat una instal·lació anterior de Meetily!
             </h3>
           </div>
           <p className="text-sm text-blue-800 mb-2">
@@ -112,7 +112,7 @@ export function HomebrewDatabaseDetector({ onImportSuccess, onDecline }: Homebre
             </p>
           </div>
           <p className="text-sm text-blue-800 mb-3">
-            Would you like to import your previous meetings, transcripts, and summaries?
+            Vols importar les reunions, les transcripcions i els resums anteriors?
           </p>
           
           {/* Yes/No Buttons */}
@@ -125,12 +125,12 @@ export function HomebrewDatabaseDetector({ onImportSuccess, onDecline }: Homebre
               {isImporting ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>Importing...</span>
+                  <span>S'està important…</span>
                 </>
               ) : (
                 <>
                   <CheckCircle2 className="h-4 w-4" />
-                  <span>Yes, Import</span>
+                  <span>Sí, importa</span>
                 </>
               )}
             </button>
@@ -140,7 +140,7 @@ export function HomebrewDatabaseDetector({ onImportSuccess, onDecline }: Homebre
               disabled={isImporting}
               className="flex-1 px-4 py-2 border-2 border-blue-400 text-blue-700 rounded-lg hover:bg-blue-100 disabled:bg-gray-100 disabled:cursor-not-allowed transition-colors"
             >
-              No, Browse Manually
+              No, cerca manualment
             </button>
           </div>
         </div>

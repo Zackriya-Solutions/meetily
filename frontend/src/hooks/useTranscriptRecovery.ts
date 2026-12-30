@@ -64,7 +64,7 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
                 meetingFolder: meeting.folderPath
               });
 
-              // If no audio files, clear folderPath to show "No audio" in UI
+              // If no audio files, clear folderPath to show "Sense àudio" in UI
               return {
                 ...meeting,
                 folderPath: hasAudio ? meeting.folderPath : undefined
@@ -149,7 +149,7 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
             status: 'failed',
             chunk_count: 0,
             estimated_duration_seconds: 0,
-            message: error instanceof Error ? error.message : 'Unknown error'
+            message: error instanceof Error ? error.message : 'Error desconegut'
           };
         }
       } else {
@@ -188,8 +188,8 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         await applyPinnedSummaryLanguageToMeeting(savedMeetingId);
       } catch (error) {
         console.warn('Failed to apply pinned summary language to recovered meeting:', error);
-        toast.warning('Could not apply default summary language', {
-          description: 'The recovered meeting was saved, but the default summary language was not applied.',
+        toast.warning("No s'ha pogut aplicar l'idioma del resum per defecte", {
+          description: "La reunió recuperada s'ha desat, però no s'ha aplicat l'idioma del resum per defecte.",
         });
       }
 

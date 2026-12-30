@@ -103,12 +103,12 @@ fn normalize_device_preferences(
 /// audio records the default output. The saved preference is untouched, so it still migrates
 /// once the device is back.
 fn unresolved_start_device(index: usize, id: String, linux: bool) -> Result<Option<String>, String> {
-    let role = if index == 0 { "microphone" } else { "system-audio" };
     if linux {
-        return Err(format!(
-            "Your saved {} selection needs updating. Choose a device in Recording Settings.",
-            role
-        ));
+        return Err(if index == 0 {
+            "La selecció desada del micròfon s'ha d'actualitzar. Tria un dispositiu a la configuració de gravació.".to_string()
+        } else {
+            "La selecció desada de l'àudio del sistema s'ha d'actualitzar. Tria un dispositiu a la configuració de gravació.".to_string()
+        });
     }
     if index == 0 {
         return Ok(Some(id));
@@ -546,10 +546,10 @@ pub async fn set_audio_backend(backend: String) -> Result<(), String> {
                 }
 
                 return Err(
-                    "Core Audio requires Audio Capture permission. \
-                    The permission dialog will appear when you start recording. \
-                    If already denied, enable it in System Settings → Privacy & Security → Audio Capture, \
-                    then restart the app.".to_string()
+                    "Core Audio necessita el permís de captura d'àudio. \
+                    El diàleg de permís apareixerà quan comencis a gravar. \
+                    Si ja l'has denegat, activa'l a Configuració del sistema → Privadesa i seguretat → Captura d'àudio \
+                    i reinicia l'aplicació.".to_string()
                 );
             }
 
@@ -920,8 +920,8 @@ mod device_preference_tests {
         let saved = || (Some("AirPods (input)".to_string()), Some("BlackHole (output)".to_string()));
 
         let (mic, system) = saved();
-        assert!(prefs.start_device_selection(mic, system, true).unwrap_err().contains("microphone"));
-        assert!(prefs.start_device_selection(None, saved().1, true).unwrap_err().contains("system-audio"));
+        assert!(prefs.start_device_selection(mic, system, true).unwrap_err().contains("micròfon"));
+        assert!(prefs.start_device_selection(None, saved().1, true).unwrap_err().contains("àudio del sistema"));
 
         let (mic, system) = saved();
         assert_eq!(

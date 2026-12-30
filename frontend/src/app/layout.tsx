@@ -112,8 +112,8 @@ export default function RootLayout({
       console.log('[Layout] Received request-recording-toggle from tray');
 
       if (showOnboarding) {
-        toast.error("Please complete setup first", {
-          description: "You need to finish onboarding before you can start recording."
+        toast.error("Acaba primer la configuració", {
+          description: "Has d'acabar la configuració inicial abans de gravar."
         });
       } else {
         // If in main app, forward to useRecordingStart via window event
@@ -133,8 +133,8 @@ export default function RootLayout({
     const betaFeatures = loadBetaFeatures();
 
     if (!betaFeatures.importAndRetranscribe) {
-      toast.error('Beta feature disabled', {
-        description: 'Enable "Import Audio & Retranscribe" in Settings > Beta to use this feature.'
+      toast.error('Funció beta desactivada', {
+        description: 'Activa «Importa àudio i retranscriu» a Configuració > Beta per fer servir aquesta funció.'
       });
       return;
     }
@@ -150,7 +150,7 @@ export default function RootLayout({
       setImportFilePath(audioFile);
       setShowImportDialog(true);
     } else if (paths.length > 0) {
-      toast.error('Please drop an audio file', {
+      toast.error("Deixa anar un fitxer d'àudio", {
         description: `Supported formats: ${getAudioFormatsDisplayList()}`
       });
     }

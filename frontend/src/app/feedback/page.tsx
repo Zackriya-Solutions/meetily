@@ -7,18 +7,18 @@ import { toast } from 'sonner';
 
 const cards = [
   {
-    title: 'Report a bug or suggest a feature',
-    description: 'Report a bug or suggest a feature on GitHub. Your feedback helps shape Meetily.',
-    links: [{ label: 'Open GitHub issues', url: 'https://github.com/Zackriya-Solutions/meetily/issues/new/choose' }],
+    title: "Informa d'un error o proposa una funció",
+    description: "Informa d'un error o proposa una funció a GitHub. Els teus comentaris ajuden a fer Meetily.",
+    links: [{ label: 'Obre les incidències de GitHub', url: 'https://github.com/Zackriya-Solutions/meetily/issues/new/choose' }],
   },
   {
-    title: 'Join us on Discord',
-    description: 'Ask questions, get help, and share ideas with people using and building Meetily.',
-    links: [{ label: 'Join the server', url: 'https://discord.gg/crRymMQBFH' }],
+    title: 'Uneix-te al Discord',
+    description: 'Fes preguntes, demana ajuda i comparteix idees amb qui fa servir i construeix Meetily.',
+    links: [{ label: 'Entra al servidor', url: 'https://discord.gg/crRymMQBFH' }],
   },
   {
-    title: 'Find us on socials',
-    description: 'Follow Meetily for product updates and conversations with the community.',
+    title: 'Segueix-nos a les xarxes',
+    description: 'Segueix Meetily per a novetats i converses amb la comunitat.',
     links: [
       { label: 'X', url: 'https://x.com/meetilyai/', icon: 'x' },
       { label: 'Reddit', url: 'https://www.reddit.com/r/meetily/', icon: 'reddit' },
@@ -27,14 +27,14 @@ const cards = [
     ],
   },
   {
-    title: 'Evaluating Meetily for your team?',
-    description: 'Explore deployment and support options for using Meetily across your organization.',
-    links: [{ label: 'Explore team options', url: 'https://meetily.ai/enterprise?utm_source=open-source' }],
+    title: "Estàs avaluant Meetily per a l'equip?",
+    description: "Explora el desplegament i el suport per fer servir Meetily a l'organització.",
+    links: [{ label: 'Explora les opcions per a equips', url: 'https://meetily.ai/enterprise?utm_source=open-source' }],
   },
   {
-    title: 'Need more from Meetily?',
-    description: 'Get speaker identification, automatic meeting detection, and API, CLI, and MCP access with Meetily PRO.',
-    links: [{ label: 'Explore PRO', url: 'https://meetily.ai/pro?utm_source=open-source' }],
+    title: 'Necessites més de Meetily?',
+    description: "Identificació de qui parla, detecció automàtica de reunions i accés a l'API, la CLI i MCP amb Meetily PRO.",
+    links: [{ label: 'Explora PRO', url: 'https://meetily.ai/pro?utm_source=open-source' }],
   },
 ];
 
@@ -43,7 +43,7 @@ async function openExternalLink(url: string) {
     await invoke('open_external_url', { url });
   } catch (error) {
     console.error('Failed to open feedback link:', error);
-    toast.error('Could not open this link. Please check your default browser and try again.');
+    toast.error("No s'ha pogut obrir l'enllaç. Comprova el navegador per defecte i torna-ho a provar.");
   }
 }
 
@@ -59,9 +59,9 @@ export default function FeedbackPage() {
           className="flex items-center gap-2 rounded text-gray-600 transition-colors hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2"
         >
           <ArrowLeft aria-hidden="true" className="h-4 w-4" />
-          Back
+          Enrere
         </button>
-        <h1 className="mt-6 mb-8 text-2xl font-medium text-gray-900">Send Feedback</h1>
+        <h1 className="mt-6 mb-8 text-2xl font-medium text-gray-900">Envia comentaris</h1>
 
         <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,300px),1fr))] gap-5">
           {cards.map(card => (

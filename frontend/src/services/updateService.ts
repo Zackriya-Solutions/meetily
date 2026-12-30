@@ -41,7 +41,7 @@ export class UpdateService {
   async checkForUpdates(force = false): Promise<UpdateInfo> {
     // Prevent concurrent update checks
     if (this.updateCheckInProgress) {
-      throw new Error('Update check already in progress');
+      throw new Error("Ja s'està comprovant si hi ha actualitzacions");
     }
 
     // Skip if checked recently (unless forced)
@@ -78,7 +78,7 @@ export class UpdateService {
         currentVersion,
       };
     } catch (error) {
-      console.error('Failed to check for updates:', error);
+      console.error("No s'ha pogut comprovar si hi ha actualitzacions:", error);
       throw error;
     } finally {
       this.updateCheckInProgress = false;
