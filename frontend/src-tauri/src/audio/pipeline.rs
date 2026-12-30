@@ -8,6 +8,7 @@ use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolat
 
 use super::devices::AudioDevice;
 use super::recording_state::{AudioChunk, AudioError, RecordingState, DeviceType};
+use super::recording_levels::{RecordingLevelCallback, RecordingLevelMeter};
 use super::audio_processing::{audio_to_mono, LoudnessNormalizer, NoiseSuppressionProcessor, HighPassFilter};
 use super::vad::{ContinuousVadProcessor};
 
@@ -988,6 +989,7 @@ pub struct AudioPipeline {
     mixer: ProfessionalAudioMixer,
     // Recording sender for pre-mixed audio
     recording_sender_for_mixed: Option<mpsc::UnboundedSender<AudioChunk>>,
+    level_meter: Option<RecordingLevelMeter>,
 }
 
 impl AudioPipeline {
@@ -1063,6 +1065,7 @@ impl AudioPipeline {
             ring_buffer,
             mixer,
             recording_sender_for_mixed: None,  // Will be set by manager
+            level_meter: None,  // Will be set by manager
         })
     }
 
@@ -1075,6 +1078,11 @@ impl AudioPipeline {
         // Previous bug: Loop checked `while self.state.is_recording()` which caused early exit when
         // stop_recording() was called, losing flush signals and remaining chunks in the pipeline
         loop {
+            // The receive timeout keeps this running when no audio arrives, so a
+            // source that stops delivering falls to zero.
+            if let Some(meter) = &mut self.level_meter {
+                meter.update(self.state.is_active(), std::time::Instant::now());
+            }
             let wait = std::time::Duration::from_millis(50);
             // Receive audio chunks with timeout
             match tokio::time::timeout(
@@ -1093,6 +1101,10 @@ impl AudioPipeline {
 
                     if self.last_summary_time.elapsed() >= std::time::Duration::from_secs(60) {
                         self.emit_log_summary(false);
+                    }
+
+                    if let Some(meter) = &mut self.level_meter {
+                        meter.observe(&chunk.device_type, &chunk.data);
                     }
 
                     #[cfg(target_os = "linux")]
@@ -1232,6 +1244,7 @@ impl AudioPipeline {
 pub struct AudioPipelineManager {
     pipeline_handle: Option<JoinHandle<Result<()>>>,
     audio_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
+    level_callback: Option<RecordingLevelCallback>,
 }
 
 impl AudioPipelineManager {
@@ -1239,7 +1252,13 @@ impl AudioPipelineManager {
         Self {
             pipeline_handle: None,
             audio_sender: None,
+            level_callback: None,
         }
+    }
+
+    /// Report source levels from pipelines started after this call
+    pub fn set_level_callback(&mut self, callback: RecordingLevelCallback) {
+        self.level_callback = Some(callback);
     }
 
     /// Start the audio pipeline with device information for adaptive buffering
@@ -1281,6 +1300,7 @@ impl AudioPipelineManager {
         // CRITICAL FIX: Connect recording sender to receive pre-mixed audio
         // This ensures both mic AND system audio are captured in recordings
         pipeline.recording_sender_for_mixed = recording_sender;
+        pipeline.level_meter = self.level_callback.clone().map(RecordingLevelMeter::new);
 
         let handle = tokio::spawn(async move {
             pipeline.run().await
@@ -1392,6 +1412,69 @@ mod tests {
         assert_eq!(reset.vad_process_inference_failures, 0);
         assert_eq!(reset.vad_flush_invalid_data_failures, 0);
         assert_eq!(reset.vad_flush_inference_failures, 0);
+    }
+
+    #[tokio::test]
+    async fn running_pipeline_reports_levels_and_still_records_the_audio() {
+        use super::super::device_detection::InputDeviceKind;
+        use super::*;
+
+        let state = RecordingState::new();
+        let (transcription_sender, _transcription) = mpsc::unbounded_channel();
+        let (recording_sender, mut recording) = mpsc::unbounded_channel();
+        let (level_sender, mut levels) = mpsc::unbounded_channel();
+        let mut manager = AudioPipelineManager::new();
+        manager.set_level_callback(Arc::new(move |level| {
+            let _ = level_sender.send(level);
+        }));
+        manager
+            .start(
+                state.clone(),
+                transcription_sender,
+                0,
+                48_000,
+                Some(recording_sender),
+                "mic".to_string(),
+                InputDeviceKind::Unknown,
+                "system".to_string(),
+                InputDeviceKind::Unknown,
+            )
+            .unwrap();
+        state.start_recording().unwrap();
+        for (device_type, level) in [(DeviceType::Microphone, 0.5), (DeviceType::System, 0.25)] {
+            state
+                .send_audio_chunk(AudioChunk {
+                    data: vec![level; 48_000],
+                    sample_rate: 48_000,
+                    timestamp: 0.0,
+                    chunk_id: 0,
+                    device_type,
+                })
+                .unwrap();
+        }
+
+        let (mut microphone, mut system) = (0.0f32, 0.0f32);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            // On a slow machine the two sources can land in separate updates.
+            while (microphone, system) != (0.5, 0.25) {
+                let level = levels.recv().await.unwrap();
+                microphone = microphone.max(level.microphone);
+                system = system.max(level.system);
+            }
+            // Nothing else was captured, so the next update is silent.
+            let level = levels.recv().await.unwrap();
+            assert_eq!((level.microphone, level.system), (0.0, 0.0));
+        })
+        .await
+        .unwrap_or_else(|_| panic!("heard only {microphone} and {system}"));
+
+        state.stop_recording();
+        manager.stop().await.unwrap();
+        let mut recorded = 0;
+        while let Ok(chunk) = recording.try_recv() {
+            recorded += chunk.data.len();
+        }
+        assert!(recorded >= 45_000, "only {recorded} of 48000 samples were recorded");
     }
 }
 
