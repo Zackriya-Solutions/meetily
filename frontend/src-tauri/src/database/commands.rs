@@ -208,7 +208,8 @@ pub async fn initialize_fresh_database(app: AppHandle) -> Result<(), String> {
     if let Err(e) = crate::database::repositories::setting::SettingsRepository::save_transcript_config(
         pool,
         "parakeet",
-        crate::config::DEFAULT_PARAKEET_MODEL,
+        crate::parakeet_engine::commands::default_parakeet_model().await,
+        false,
     ).await {
         error!("Failed to set default transcription model config: {}", e);
     }

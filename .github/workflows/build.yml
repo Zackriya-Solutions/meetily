@@ -630,6 +630,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y fuse libfuse2
 
+      - name: Package Parakeet MLX
+        if: inputs.target == 'aarch64-apple-darwin'
+        uses: ./.github/actions/build-parakeet-mlx
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ inputs.sign-binaries && env.CERT_ID || '' }}
+
       - name: Build with Tauri
         id: tauri-build
         uses: tauri-apps/tauri-action@v0
@@ -657,7 +663,7 @@ jobs:
           tagName: ${{ inputs.release-id && runner.os != 'Linux' && format('v{0}', steps.get-version.outputs.version) || '' }}
           releaseName: ${{ inputs.release-id && runner.os != 'Linux' && format('v{0}', steps.get-version.outputs.version) || '' }}
           releaseId: ${{ runner.os != 'Linux' && inputs.release-id || '' }}
-          args: ${{ inputs.build-args }} ${{ steps.build-features.outputs.features }} ${{ steps.windows-portability.outputs.args }} ${{ steps.linux-portability.outputs.args }}
+          args: ${{ inputs.build-args }} ${{ inputs.target == 'aarch64-apple-darwin' && '--config src-tauri/tauri.parakeet-mlx.conf.json' || '' }} ${{ steps.build-features.outputs.features }} ${{ steps.windows-portability.outputs.args }} ${{ steps.linux-portability.outputs.args }}
 
       - name: Upload artifacts (macOS)
         if: inputs.upload-artifacts && contains(inputs.platform, 'macos')

@@ -4,7 +4,7 @@
 
 use super::engine::TranscriptionEngine;
 use super::provider::TranscriptionError;
-use crate::audio::AudioChunk;
+use crate::{audio::AudioChunk, parakeet_engine::PARAKEET_MLX_MODEL_NAME};
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,6 +27,18 @@ pub fn reset_speech_detected_flag() {
 /// Filters empty/whitespace-only text; no confidence gating is applied.
 fn should_emit_transcript(text: &str) -> bool {
     !text.trim().is_empty()
+}
+
+fn take_mlx_caption_failure_notice(uses_mlx: bool, reported: &mut bool) -> Option<serde_json::Value> {
+    if !uses_mlx || std::mem::replace(reported, true) {
+        return None;
+    }
+    Some(serde_json::json!({
+        "error": "Lightning (MLX) decoder stopped",
+        "userMessage": "Live captions stopped. Meetily will try again from the saved audio when you stop recording.",
+        "actionable": false,
+        "phase": "recoverable"
+    }))
 }
 
 fn should_log_transcript_snippet(accepted_count: u64) -> bool {
@@ -177,10 +189,15 @@ pub struct TranscriptUpdate {
 // NOTE: get_transcript_history and get_recording_meeting_name functions
 // have been moved to recording_commands.rs where they have access to RECORDING_MANAGER
 
+pub struct TranscriptionChunk {
+    pub(crate) audio: AudioChunk,
+    pub(crate) draft: bool,
+}
+
 /// Optimized parallel transcription task ensuring ZERO chunk loss
 pub fn start_transcription_task<R: Runtime>(
     app: AppHandle<R>,
-    transcription_receiver: tokio::sync::mpsc::UnboundedReceiver<AudioChunk>,
+    transcription_receiver: tokio::sync::mpsc::UnboundedReceiver<TranscriptionChunk>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         info!("Starting transcription worker task");
@@ -199,8 +216,15 @@ pub fn start_transcription_task<R: Runtime>(
             }
         };
 
+        let uses_mlx = match &transcription_engine {
+            TranscriptionEngine::Parakeet(engine) => {
+                engine.get_current_model().await.as_deref() == Some(PARAKEET_MLX_MODEL_NAME)
+            }
+            _ => false,
+        };
+
         const NUM_WORKERS: usize = 1;
-        let (work_sender, work_receiver) = tokio::sync::mpsc::unbounded_channel::<AudioChunk>();
+        let (work_sender, work_receiver) = tokio::sync::mpsc::unbounded_channel::<TranscriptionChunk>();
         let work_receiver = Arc::new(tokio::sync::Mutex::new(work_receiver));
         let chunks_queued = Arc::new(AtomicU64::new(0));
         let chunks_completed = Arc::new(AtomicU64::new(0));
@@ -219,6 +243,13 @@ pub fn start_transcription_task<R: Runtime>(
 
             worker_handles.push(tokio::spawn(async move {
                 let mut stats = WorkerLogStats::default();
+                let mut visible_draft = false;
+                let mut mlx_failure_reported = false;
+                let mut notify_mlx_failure = || {
+                    if let Some(notice) = take_mlx_caption_failure_notice(uses_mlx, &mut mlx_failure_reported) {
+                        let _ = app_clone.emit("transcription-error", notice);
+                    }
+                };
                 let mut last_summary = Instant::now();
 
                 while let Some(chunk) = {
@@ -232,14 +263,44 @@ pub fn start_transcription_task<R: Runtime>(
                         .max_queue_depth
                         .max(queued.saturating_sub(completed_before));
 
+                    let TranscriptionChunk { audio: chunk, draft } = chunk;
+                    if draft {
+                        // An older draft is expendable when newer audio is already waiting.
+                        if queued.saturating_sub(completed_before) <= 1 {
+                            if let TranscriptionEngine::Parakeet(engine) = &engine_clone {
+                                if engine.is_model_loaded().await {
+                                    match engine.transcribe_audio(chunk.data).await {
+                                        Ok(text) => {
+                                            visible_draft = !text.is_empty();
+                                            let _ = app_clone.emit("transcript-draft", text);
+                                        }
+                                        Err(error) => {
+                                            stats.record_failure(WorkerFailureCategory::EngineFailed);
+                                            warn!("Transcription engine failed: {}", error);
+                                            notify_mlx_failure();
+                                            let _ = app_clone.emit("transcript-draft", "");
+                                            visible_draft = false;
+                                        }
+                                    }
+                                } else {
+                                    notify_mlx_failure();
+                                }
+                            }
+                        }
+                        stats.completed += 1;
+                        chunks_completed_clone.fetch_add(1, Ordering::SeqCst);
+                        continue;
+                    }
+
                     let chunk_timestamp = chunk.timestamp;
                     let chunk_duration = chunk.data.len() as f64 / chunk.sample_rate as f64;
                     let processing_started = Instant::now();
 
                     if !engine_clone.is_model_loaded().await {
                         stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
+                        notify_mlx_failure();
                     } else {
-                        match transcribe_chunk_with_provider(&engine_clone, chunk, &app_clone).await {
+                        match transcribe_chunk_with_provider(&engine_clone, chunk, &app_clone, uses_mlx).await {
                             Ok((transcript, confidence_opt, is_partial)) => {
                                 if let Some(confidence) = confidence_opt {
                                     stats.confidence_total += confidence as f64;
@@ -308,8 +369,8 @@ pub fn start_transcription_task<R: Runtime>(
                             Err(error @ TranscriptionError::EngineFailed(_)) => {
                                 stats.record_failure(WorkerFailureCategory::EngineFailed);
                                 warn!("Transcription engine failed: {}", error);
-                                let _ =
-                                    app_clone.emit("transcription-warning", error.to_string());
+                                notify_mlx_failure();
+                                let _ = app_clone.emit("transcription-warning", error.to_string());
                             }
                             Err(error @ TranscriptionError::UnsupportedLanguage(_)) => {
                                 stats.record_failure(WorkerFailureCategory::UnsupportedLanguage);
@@ -319,6 +380,10 @@ pub fn start_transcription_task<R: Runtime>(
                         }
                     }
 
+                    if visible_draft {
+                        let _ = app_clone.emit("transcript-draft", "");
+                        visible_draft = false;
+                    }
                     stats.total_processing_duration += processing_started.elapsed();
                     stats.completed += 1;
                     let completed = chunks_completed_clone.fetch_add(1, Ordering::SeqCst) + 1;
@@ -406,6 +471,7 @@ async fn transcribe_chunk_with_provider<R: Runtime>(
     engine: &TranscriptionEngine,
     chunk: AudioChunk,
     app: &AppHandle<R>,
+    uses_mlx: bool,
 ) -> std::result::Result<(String, Option<f32>, bool), TranscriptionError> {
     let speech_samples = if chunk.sample_rate != 16000 {
         crate::audio::audio_processing::resample_audio(&chunk.data, chunk.sample_rate, 16000)
@@ -450,15 +516,17 @@ async fn transcribe_chunk_with_provider<R: Runtime>(
                 Ok(text) => Ok((text.trim().to_string(), None, false)),
                 Err(error) => {
                     let transcription_error = TranscriptionError::EngineFailed(error.to_string());
-                    let _ = app.emit(
-                        "transcription-error",
-                        &serde_json::json!({
-                            "error": transcription_error.to_string(),
-                            "userMessage": format!("Transcription failed: {}", transcription_error),
-                            "actionable": false,
-                            "phase": "active"
-                        }),
-                    );
+                    if !uses_mlx {
+                        let _ = app.emit(
+                            "transcription-error",
+                            &serde_json::json!({
+                                "error": transcription_error.to_string(),
+                                "userMessage": format!("Transcription failed: {}", transcription_error),
+                                "actionable": false,
+                                "phase": "active"
+                            }),
+                        );
+                    }
                     Err(transcription_error)
                 }
             }
@@ -514,6 +582,16 @@ fn format_recording_time(seconds: f64) -> String {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn mlx_failure_notifies_once_without_stopping_the_recording() {
+            let mut reported = false;
+            assert!(take_mlx_caption_failure_notice(false, &mut reported).is_none());
+            let notice = take_mlx_caption_failure_notice(true, &mut reported).unwrap();
+            assert_eq!(notice["phase"], "recoverable");
+            assert_eq!(notice["actionable"], false);
+            assert!(take_mlx_caption_failure_notice(true, &mut reported).is_none());
+        }
 
         #[test]
         fn keeps_short_acknowledgements() {

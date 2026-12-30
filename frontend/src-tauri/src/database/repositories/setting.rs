@@ -154,21 +154,43 @@ impl SettingsRepository {
         pool: &SqlitePool,
         provider: &str,
         model: &str,
+        model_selected_by_user: bool,
     ) -> std::result::Result<(), sqlx::Error> {
         sqlx::query(
             r#"
-            INSERT INTO transcript_settings (id, provider, model)
-            VALUES ('1', $1, $2)
+            INSERT INTO transcript_settings (id, provider, model, model_selected_by_user)
+            VALUES ('1', $1, $2, $3)
             ON CONFLICT(id) DO UPDATE SET
                 provider = excluded.provider,
-                model = excluded.model
+                model = excluded.model,
+                model_selected_by_user = excluded.model_selected_by_user
             "#,
         )
         .bind(provider)
         .bind(model)
+        .bind(model_selected_by_user)
         .execute(pool)
         .await?;
 
+        Ok(())
+    }
+
+    pub async fn upgrade_legacy_lightning_default(
+        pool: &SqlitePool,
+        ready_default: &str,
+    ) -> Result<(), sqlx::Error> {
+        use crate::{config::DEFAULT_PARAKEET_MODEL, parakeet_engine::PARAKEET_MLX_MODEL_NAME};
+
+        if ready_default == PARAKEET_MLX_MODEL_NAME {
+            sqlx::query(
+                "UPDATE transcript_settings SET model = ? \
+                 WHERE provider = 'parakeet' AND model = ? AND model_selected_by_user = 0",
+            )
+            .bind(PARAKEET_MLX_MODEL_NAME)
+            .bind(DEFAULT_PARAKEET_MODEL)
+            .execute(pool)
+            .await?;
+        }
         Ok(())
     }
 
@@ -344,5 +366,55 @@ impl SettingsRepository {
         .await?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::DEFAULT_PARAKEET_MODEL, parakeet_engine::PARAKEET_MLX_MODEL_NAME};
+
+    #[tokio::test]
+    async fn startup_prefers_ready_mlx_only_for_the_legacy_lightning_default() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let mut previous = sqlx::migrate!("./migrations");
+        previous.migrations = std::borrow::Cow::Owned(
+            previous.iter().filter(|m| m.version < 20261204000000).cloned().collect(),
+        );
+        previous.run(&pool).await.unwrap();
+
+        // Pre-existing rows have no record of how standard Lightning was selected.
+        sqlx::query("INSERT INTO transcript_settings (id, provider, model) VALUES ('1', 'parakeet', ?)")
+            .bind(DEFAULT_PARAKEET_MODEL)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+
+        for (ready_default, expected) in [
+            (DEFAULT_PARAKEET_MODEL, DEFAULT_PARAKEET_MODEL),
+            (PARAKEET_MLX_MODEL_NAME, PARAKEET_MLX_MODEL_NAME),
+            (PARAKEET_MLX_MODEL_NAME, PARAKEET_MLX_MODEL_NAME),
+        ] {
+            SettingsRepository::upgrade_legacy_lightning_default(&pool, ready_default).await.unwrap();
+            let config = SettingsRepository::get_transcript_config(&pool).await.unwrap().unwrap();
+            assert_eq!(config.model, expected);
+        }
+
+        for (provider, model, selected) in [
+            ("parakeet", DEFAULT_PARAKEET_MODEL, true),
+            ("parakeet", "parakeet-tdt-0.6b-v2-int8", false),
+            ("localWhisper", "base.en", true),
+        ] {
+            SettingsRepository::save_transcript_config(&pool, provider, model, selected).await.unwrap();
+            SettingsRepository::upgrade_legacy_lightning_default(&pool, PARAKEET_MLX_MODEL_NAME)
+                .await.unwrap();
+            let config = SettingsRepository::get_transcript_config(&pool).await.unwrap().unwrap();
+            assert_eq!((config.provider.as_str(), config.model.as_str()), (provider, model));
+        }
     }
 }
