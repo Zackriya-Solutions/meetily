@@ -1,0 +1,19 @@
+# Vendored from https://github.com/dkaraush/tinyasr at c2e03f26442ab2e4b9e14c3919a85eede2f86d84.
+# Sources are unmodified. Vendored because the upstream repository also holds >1 GB of models,
+# which a cargo git dependency would have to fetch.
+[package]
+name = "tinyasr"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Lightweight multilingual speech recognition library"
+repository = "https://github.com/dkaraush/tinyasr"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = ["std"]
+std = []
+c-api = []

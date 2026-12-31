@@ -22,6 +22,14 @@ describe('transcription model readiness', () => {
     });
   });
 
+  test('uses TinyASR commands when TinyASR is the configured provider', () => {
+    expect(getProviderCommands('tinyasr')).toEqual({
+      initialize: 'tinyasr_init',
+      hasAvailableModels: 'tinyasr_has_available_models',
+      getAvailableModels: 'tinyasr_get_available_models',
+    });
+  });
+
   test('does not silently treat an unsupported provider as Parakeet', () => {
     expect(getProviderCommands('deepgram')).toBeNull();
   });

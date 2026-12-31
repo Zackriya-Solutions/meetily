@@ -4,6 +4,7 @@ members = [
     "frontend/src-tauri",
     "llama-helper"
 ]
+exclude = ["vendor/tinyasr"]
 
 # Shared workspace settings
 [workspace.package]

@@ -19,6 +19,11 @@ const PROVIDER_COMMANDS: Record<string, ProviderCommands> = {
     hasAvailableModels: 'parakeet_has_available_models',
     getAvailableModels: 'parakeet_get_available_models',
   },
+  tinyasr: {
+    initialize: 'tinyasr_init',
+    hasAvailableModels: 'tinyasr_has_available_models',
+    getAvailableModels: 'tinyasr_get_available_models',
+  },
 };
 
 export function getProviderCommands(provider: string): ProviderCommands | null {

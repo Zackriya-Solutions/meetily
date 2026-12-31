@@ -135,10 +135,16 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>) 
                 }
             }
         }
+        "tinyasr" => {
+            let language = crate::get_language_preference_internal();
+            crate::tinyasr_engine::get_or_load(app, Some(&config.model), language.as_deref())
+                .await
+                .map(|_| ())
+        }
         other => {
             warn!("❌ Unsupported transcription provider for local recording: {}", other);
             Err(format!(
-                "Provider '{}' is not supported for local transcription. Please select 'localWhisper' or 'parakeet'.",
+                "Provider '{}' is not supported for local transcription. Please select 'localWhisper', 'parakeet' or 'tinyasr'.",
                 other
             ))
         }
@@ -211,6 +217,13 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
                     Err("Parakeet engine not initialized. This should not happen after validation.".to_string())
                 }
             }
+        }
+        "tinyasr" => {
+            let language = crate::get_language_preference_internal();
+            let engine =
+                crate::tinyasr_engine::get_or_load(app, Some(&config.model), language.as_deref())
+                    .await?;
+            Ok(TranscriptionEngine::Provider(engine))
         }
         "localWhisper" | _ => {
             info!("🎤 Initializing Whisper transcription engine");
