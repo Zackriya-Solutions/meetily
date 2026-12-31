@@ -17,7 +17,7 @@ pub(crate) async fn acquire_engine_lifecycle_lock() -> OwnedMutexGuard<()> {
 /// Unload the transcription engine after a batch job (import or retranscription).
 /// Skips unloading if a live recording is currently in progress, since recording
 /// uses the same global engine instances.
-pub(crate) async fn unload_engine_after_batch(use_parakeet: bool) {
+pub(crate) async fn unload_engine_after_batch(provider: Option<&str>) {
     let _engine_lifecycle_guard = acquire_engine_lifecycle_lock().await;
 
     if crate::audio::recording_commands::is_recording().await {
@@ -25,7 +25,9 @@ pub(crate) async fn unload_engine_after_batch(use_parakeet: bool) {
         return;
     }
 
-    if use_parakeet {
+    if provider == Some("tinyasr") {
+        crate::tinyasr_engine::TINYASR_ENGINE.unload_model();
+    } else if provider == Some("parakeet") {
         use crate::parakeet_engine::commands::PARAKEET_ENGINE;
         let engine = {
             let guard = PARAKEET_ENGINE.lock().unwrap_or_else(|e| e.into_inner());

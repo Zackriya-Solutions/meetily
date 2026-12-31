@@ -1047,6 +1047,10 @@ async fn stop_recording_for_session<R: Runtime>(
     };
 
     match config.as_deref() {
+        Some("tinyasr") => {
+            info!("Unloading TinyASR model...");
+            crate::tinyasr_engine::TINYASR_ENGINE.unload_model();
+        }
         Some("parakeet") => {
             info!("🦜 Unloading Parakeet model...");
             let engine_clone = {

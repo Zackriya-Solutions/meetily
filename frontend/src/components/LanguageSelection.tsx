@@ -118,7 +118,7 @@ interface LanguageSelectionProps {
   selectedLanguage: string;
   onLanguageChange: (language: string) => void;
   disabled?: boolean;
-  provider?: 'localWhisper' | 'parakeet' | 'deepgram' | 'elevenLabs' | 'groq' | 'openai';
+  provider?: 'localWhisper' | 'parakeet' | 'tinyasr' | 'deepgram' | 'elevenLabs' | 'groq' | 'openai';
 }
 
 export function LanguageSelection({
@@ -135,6 +135,7 @@ export function LanguageSelection({
   const availableLanguages = isParakeet
     ? LANGUAGES.filter(lang => lang.code === 'auto' || lang.code === 'auto-translate')
     : LANGUAGES;
+  const isTinyAsr = provider === 'tinyasr';
 
   const handleLanguageChange = async (languageCode: string) => {
     setSaving(true);
@@ -205,6 +206,13 @@ export function LanguageSelection({
           </div>
         )}
 
+        {isTinyAsr && (
+          <div className="p-2 bg-amber-50 border border-amber-200 rounded text-amber-800">
+            <p className="font-medium">ℹ️ TinyASR Language Support</p>
+            <p className="mt-1 text-xs">Pick a language included in your TinyASR pack, or Auto Detect to choose among the pack&apos;s languages. TinyASR cannot translate: speech is transcribed in the language spoken.</p>
+          </div>
+        )}
+
         {/* Info text */}
         <div className="text-xs space-y-2 pt-2">
           <p className="text-gray-600">
@@ -216,7 +224,7 @@ export function LanguageSelection({
               <p className="mt-1">For best accuracy, select your specific language (e.g., English, Spanish, etc.)</p>
             </div>
           )}
-          {selectedLanguage === 'auto-translate' && (
+          {selectedLanguage === 'auto-translate' && !isTinyAsr && (
             <div className="p-2 bg-blue-50 border border-blue-200 rounded text-blue-800">
               <p className="font-medium">🌐 Translation Mode Active</p>
               <p className="mt-1">All audio will be automatically translated to English. Best for multilingual meetings where you need English output.</p>

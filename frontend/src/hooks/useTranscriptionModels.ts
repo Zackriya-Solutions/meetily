@@ -8,7 +8,7 @@ export interface RawModelInfo {
 }
 
 export interface ModelOption {
-  provider: 'whisper' | 'parakeet';
+  provider: 'whisper' | 'parakeet' | 'tinyasr';
   name: string;
   displayName: string;
   size_mb: number;
@@ -20,7 +20,7 @@ interface TranscriptModelConfig {
 }
 
 /**
- * Custom hook for fetching and managing transcription models (Whisper and Parakeet).
+ * Custom hook for fetching and managing transcription models (Whisper, Parakeet and TinyASR).
  *
  * This hook centralizes the model fetching logic that was previously duplicated
  * in ImportAudioDialog and RetranscribeDialog components.
@@ -77,6 +77,22 @@ export function useTranscriptionModels(transcriptModelConfig: TranscriptModelCon
       console.error('Failed to fetch Parakeet models:', err);
     }
 
+    // Fetch TinyASR models
+    try {
+      const tinyAsrModels = await invoke<(RawModelInfo & { languages: string })[]>('tinyasr_get_available_models');
+      const availableTinyAsr = tinyAsrModels
+        .filter((m) => m.status === 'Available')
+        .map((m) => ({
+          provider: 'tinyasr' as const,
+          name: m.name,
+          displayName: `🪶 TinyASR: ${m.languages}`,
+          size_mb: m.size_mb,
+        }));
+      allModels.push(...availableTinyAsr);
+    } catch (err) {
+      console.error('Failed to fetch TinyASR models:', err);
+    }
+
     setAvailableModels(allModels);
 
     // Set default model based on user's saved configuration
@@ -88,7 +104,8 @@ export function useTranscriptionModels(transcriptModelConfig: TranscriptModelCon
     const configuredMatch = allModels.find(
       (m) =>
         (configuredProvider === 'localWhisper' && m.provider === 'whisper' && m.name === configuredModel) ||
-        (configuredProvider === 'parakeet' && m.provider === 'parakeet' && m.name === configuredModel)
+        (configuredProvider === 'parakeet' && m.provider === 'parakeet' && m.name === configuredModel) ||
+        (configuredProvider === 'tinyasr' && m.provider === 'tinyasr' && m.name === configuredModel)
     );
 
     // Only set default model if user hasn't manually selected one

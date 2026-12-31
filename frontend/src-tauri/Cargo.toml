@@ -104,6 +104,9 @@ silero_rs = { git = "https://github.com/emotechlab/silero-rs", rev = "26a6460", 
 
 # Parakeet (ONNX-based fast transcription) dependencies
 ort = { version = "2.0.0-rc.10" }  # ONNX Runtime for Parakeet models
+tinyasr = { path = "../../vendor/tinyasr" }  # Telegram's TinyASR (vendored)
+flate2 = "1.1"                      # TinyASR model packs are gzipped
+sha2 = "0.10"                       # TinyASR model pack verification
 thiserror = "2.0.16"                # Error handling for Parakeet
 
 # Async
