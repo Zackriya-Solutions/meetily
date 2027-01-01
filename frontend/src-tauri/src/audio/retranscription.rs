@@ -1,5 +1,6 @@
 // Retranscription module - allows re-processing stored audio with different settings
 
+use crate::api::TranscriptSegment;
 use crate::audio::decoder::decode_audio_file;
 use crate::audio::vad::get_speech_chunks_with_progress;
 use super::common::{create_transcript_segments, split_segment_at_silence, write_transcripts_json};
@@ -385,15 +386,20 @@ async fn run_retranscription<R: Runtime>(
             (text, conf)
         };
 
-        // Skip empty transcripts
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
+        // Skip empty transcripts; individual empty segments remain skippable
+        // as long as another segment produces usable text.
+        if push_usable_transcript(
+            &mut all_transcripts,
+            &text,
+            segment.start_timestamp_ms,
+            segment.end_timestamp_ms,
+        ) {
+            let trimmed = text.trim();
             debug!(
                 "Segment {}/{}: {:.1}s, conf={:.2}, text='{}'",
                 i + 1, processable_count, segment_duration_sec, conf,
                 if trimmed.len() > 80 { let mut end = 80; while !trimmed.is_char_boundary(end) { end -= 1; } &trimmed[..end] } else { trimmed }
             );
-            all_transcripts.push((text, segment.start_timestamp_ms, segment.end_timestamp_ms));
             total_confidence += conf;
         } else {
             debug!("Segment {}/{}: {:.1}s — empty transcription", i + 1, processable_count, segment_duration_sec);
@@ -417,54 +423,19 @@ async fn run_retranscription<R: Runtime>(
         return Err(anyhow!("Retranscription cancelled"));
     }
 
-    emit_progress(&app, &meeting_id, "saving", 80, "Saving transcripts...");
+    // Refuse an entirely empty ASR result before any destructive write so a
+    // model miss cannot delete the meeting's existing transcript.
+    ensure_usable_transcripts(&all_transcripts)?;
 
-    // Create transcript segments with proper timestamps from VAD
-    let segments = create_transcript_segments(&all_transcripts);
+    emit_progress(&app, &meeting_id, "saving", 80, "Saving transcripts...");
 
     // Save to database
     let app_state = app
         .try_state::<AppState>()
         .ok_or_else(|| anyhow!("App state not available"))?;
 
-    // Wrap delete+insert+update in a transaction to prevent data loss
-    let pool = app_state.db_manager.pool();
-    let mut conn = pool.acquire().await.map_err(|e| anyhow!("DB error: {}", e))?;
-    let mut tx = sqlx::Connection::begin(&mut *conn)
-        .await
-        .map_err(|e| anyhow!("Failed to start transaction: {}", e))?;
-
-    sqlx::query("DELETE FROM transcripts WHERE meeting_id = ?")
-        .bind(&meeting_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| anyhow!("Failed to delete existing transcripts: {}", e))?;
-
-    for segment in &segments {
-        sqlx::query(
-            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration)
-             VALUES (?, ?, ?, ?, ?, ?, ?)"
-        )
-        .bind(&segment.id)
-        .bind(&meeting_id)
-        .bind(&segment.text)
-        .bind(&segment.timestamp)
-        .bind(segment.audio_start_time)
-        .bind(segment.audio_end_time)
-        .bind(segment.duration)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| anyhow!("Failed to insert transcript: {}", e))?;
-    }
-
-    tx.commit().await
-        .map_err(|e| anyhow!("Failed to commit transaction: {}", e))?;
-
-    info!(
-        "Updated {} transcripts for meeting {} in transaction",
-        segments.len(),
-        meeting_id
-    );
+    let segments =
+        persist_transcripts(app_state.db_manager.pool(), &meeting_id, &all_transcripts).await?;
 
     // Write updated transcripts.json and metadata.json to the meeting folder
     emit_progress(&app, &meeting_id, "saving", 90, "Writing transcript files...");
@@ -497,6 +468,91 @@ async fn run_retranscription<R: Runtime>(
         duration_seconds,
         language,
     })
+}
+
+/// Reject an ASR run that produced no usable text before any destructive write.
+///
+/// A model miss can return empty or whitespace-only text for every VAD segment.
+/// Treating that as success would delete every existing transcript row, insert
+/// nothing, and overwrite `transcripts.json` with an empty list. Return a
+/// caller-visible error instead so the stored transcript is preserved.
+fn ensure_usable_transcripts(transcripts: &[(String, f64, f64)]) -> Result<()> {
+    if transcripts.is_empty() {
+        return Err(anyhow!(
+            "No transcribable speech: ASR produced no usable text; existing transcript preserved"
+        ));
+    }
+    Ok(())
+}
+
+/// Record a segment transcription when it contains usable text.
+/// Returns true when the text was kept; whitespace-only results are skipped.
+fn push_usable_transcript(
+    transcripts: &mut Vec<(String, f64, f64)>,
+    text: &str,
+    start_ms: f64,
+    end_ms: f64,
+) -> bool {
+    if text.trim().is_empty() {
+        return false;
+    }
+    transcripts.push((text.to_string(), start_ms, end_ms));
+    true
+}
+
+/// Validate and replace a meeting's transcript rows in one transaction.
+///
+/// Validation runs before the transaction opens, so an empty result leaves the
+/// database and the meeting-folder sidecars untouched.
+async fn persist_transcripts(
+    pool: &sqlx::SqlitePool,
+    meeting_id: &str,
+    transcripts: &[(String, f64, f64)],
+) -> Result<Vec<TranscriptSegment>> {
+    ensure_usable_transcripts(transcripts)?;
+
+    // Create transcript segments with proper timestamps from VAD
+    let segments = create_transcript_segments(transcripts);
+
+    // Wrap delete+insert+update in a transaction to prevent data loss
+    let mut conn = pool.acquire().await.map_err(|e| anyhow!("DB error: {}", e))?;
+    let mut tx = sqlx::Connection::begin(&mut *conn)
+        .await
+        .map_err(|e| anyhow!("Failed to start transaction: {}", e))?;
+
+    sqlx::query("DELETE FROM transcripts WHERE meeting_id = ?")
+        .bind(meeting_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| anyhow!("Failed to delete existing transcripts: {}", e))?;
+
+    for segment in &segments {
+        sqlx::query(
+            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration)
+             VALUES (?, ?, ?, ?, ?, ?, ?)"
+        )
+        .bind(&segment.id)
+        .bind(meeting_id)
+        .bind(&segment.text)
+        .bind(&segment.timestamp)
+        .bind(segment.audio_start_time)
+        .bind(segment.audio_end_time)
+        .bind(segment.duration)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| anyhow!("Failed to insert transcript: {}", e))?;
+    }
+
+    tx.commit().await
+        .map_err(|e| anyhow!("Failed to commit transaction: {}", e))?;
+
+    info!(
+        "Updated {} transcripts for meeting {} in transaction",
+        segments.len(),
+        meeting_id
+    );
+
+    Ok(segments)
 }
 
 /// Emit progress event
@@ -1050,5 +1106,136 @@ mod tests {
         assert_eq!(metadata["summary_language"], "fr");
         assert_eq!(metadata["custom_field"], "preserve me");
         assert!(metadata.get("detected_summary_language").is_none());
+    }
+
+    async fn migrated_test_pool() -> sqlx::SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        pool
+    }
+
+    async fn seed_existing_transcripts(pool: &sqlx::SqlitePool, meeting_id: &str) {
+        sqlx::query("INSERT INTO meetings (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)")
+            .bind(meeting_id)
+            .bind("Existing meeting")
+            .bind("2026-01-01T00:00:00Z")
+            .bind("2026-01-01T00:00:00Z")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        for (id, text) in [
+            ("existing-1", "Existing transcript one"),
+            ("existing-2", "Existing transcript two"),
+        ] {
+            sqlx::query(
+                "INSERT INTO transcripts (id, meeting_id, transcript, timestamp) VALUES (?, ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(meeting_id)
+            .bind(text)
+            .bind("2026-01-01T00:00:00Z")
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn retranscription_preserves_existing_transcripts_when_asr_returns_no_usable_text() {
+        let pool = migrated_test_pool().await;
+        seed_existing_transcripts(&pool, "meeting-1").await;
+
+        // Nonzero VAD output (two detected segments) whose ASR result is empty
+        // or whitespace-only for every segment.
+        let speech_segments = vec![
+            crate::audio::vad::SpeechSegment {
+                samples: vec![0.1; 1600],
+                start_timestamp_ms: 0.0,
+                end_timestamp_ms: 100.0,
+                confidence: 0.9,
+            },
+            crate::audio::vad::SpeechSegment {
+                samples: vec![0.1; 1600],
+                start_timestamp_ms: 200.0,
+                end_timestamp_ms: 300.0,
+                confidence: 0.9,
+            },
+        ];
+        let asr_results = ["", "   "];
+        let mut usable_transcripts: Vec<(String, f64, f64)> = Vec::new();
+        for (segment, asr_text) in speech_segments.iter().zip(asr_results.iter()) {
+            assert!(!push_usable_transcript(
+                &mut usable_transcripts,
+                asr_text,
+                segment.start_timestamp_ms,
+                segment.end_timestamp_ms,
+            ));
+        }
+        assert!(usable_transcripts.is_empty());
+
+        let err = persist_transcripts(&pool, "meeting-1", &usable_transcripts)
+            .await
+            .expect_err("all-empty ASR result must not replace the stored transcript");
+        assert!(
+            err.to_string().contains("No transcribable speech"),
+            "unexpected error: {}",
+            err
+        );
+
+        // Existing rows must survive untouched.
+        let rows: Vec<(String, String)> = sqlx::query_as::<_, (String, String)>(
+            "SELECT id, transcript FROM transcripts WHERE meeting_id = ? ORDER BY id",
+        )
+        .bind("meeting-1")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0],
+            ("existing-1".to_string(), "Existing transcript one".to_string())
+        );
+        assert_eq!(
+            rows[1],
+            ("existing-2".to_string(), "Existing transcript two".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn retranscription_still_replaces_transcripts_when_some_segments_are_usable() {
+        let pool = migrated_test_pool().await;
+        seed_existing_transcripts(&pool, "meeting-2").await;
+
+        // Nonzero VAD output where one segment is a whitespace false positive
+        // and another contains usable text.
+        let mut usable_transcripts: Vec<(String, f64, f64)> = Vec::new();
+        assert!(!push_usable_transcript(&mut usable_transcripts, "  ", 0.0, 100.0));
+        assert!(push_usable_transcript(
+            &mut usable_transcripts,
+            "Hello again",
+            200.0,
+            300.0
+        ));
+
+        let segments = persist_transcripts(&pool, "meeting-2", &usable_transcripts)
+            .await
+            .expect("usable transcript should replace stored rows");
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].text, "Hello again");
+
+        let rows: Vec<(String, String)> = sqlx::query_as::<_, (String, String)>(
+            "SELECT id, transcript FROM transcripts WHERE meeting_id = ?",
+        )
+        .bind("meeting-2")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, "Hello again");
     }
 }
